@@ -12,6 +12,24 @@ Prior controlled experiments using the same AGY binary exercised initialize, cre
 
 A follow-up verified the exact product ref independently and checked actual CLI groups, diagnostic version pin, and emitted bootstrap config, without making additional inference. Its product-mode turn was deliberately skipped: DSH Native and Preview write AGY overlays, and there was no already authenticated disposable profile. It did not mount the product with that loopback fixture. Production auth, profile or conversation files were not copied or relinked to bypass this constraint.
 
+## Final real-binary product smoke (loopback)
+The implementation at `df6bd70` ran its real AGY client against a local synthetic endpoint with isolated HOME and no OAuth material. All three product boundary checks returned `MOCK_AGY_BYOK_OK`: AGY Native, Optimized Preview, and the DSH LLM adapter. The last check does not boot the full ReactLoopAgent. Six matching loopback HTTP requests, exit 0, zero live model calls. This did not exercise real AGY permissions, tool effects, plans, rotation, or independent-model compaction.
+
+Reproduction with the preinstalled official binary (Linux, Node 24 and Python 3):
+
+```sh
+timeout 65s node test/fixtures/real-agy-loopback-smoke.mjs /path/to/official/agy-1.5.26
+```
+
+The harness uses a known synthetic placeholder and disposable configuration; it has no production account and forces non-loopback HTTP proxies to a black hole for this fixture.
+
+## Final DSH host and package checks
+
+- Standalone/offline exact implementation: 56 tests, 47 passed, 0 failed, 9 scoped skips. Real pinned DSH ecosystem tests independently passed the stock registry/ReactLoopAgent, third-party tool and scoped compaction mocks.
+- Real alpha.3 disposable Web host: local npm pack/install, live authenticated owner endpoint, no-cookie and disabled-install rejection, canonical/legacy session creation and listing, scoped profile override, and uninstall all passed. The real-model AGY probe was deliberately skipped during the Web host test.
+- Independent same-tarball reinstall: `pack → add → dump → remove → add same tarball → dump → remove → dump` all exit zero; the adapter's dump rows counted 18 after each install and 0 after final removal. Reused the existing runtime; no runtime installation or service deployment.
+- Release dry pack: 54 files, 145,067 compressed bytes. Includes generator/help, host action modules, and public operator docs. Excludes old compactor, private research evidence, and local test fixture code.
+
 ## Product release gates
 
 - The offline suite independently covers native and DSH adapter logic, DSH checkpoint rotation with rollback, strict permission/plan approval, scoped Standard tools, provider identity, host action guards and three filesystem edit configurations.

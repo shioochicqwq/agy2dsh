@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Loopback-only Gemini test double for AGY BYOK. Does not forward requests."""
+import argparse
+import json
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+MODEL = "gemini-byok-fixture"
+MARKER = "MOCK_AGY_BYOK_OK"
+MODEL_ROUTE = re.compile(r"/(?:v1|v1beta)/models/([A-Za-z0-9_.-]{1,100})(?::(generateContent|streamGenerateContent|countTokens))?")
+MAX_BYTES = 1024 * 1024
+
+def model(name):
+    return {"name": "models/" + name, "version": "fixture", "displayName": "Mock " + name,
+            "inputTokenLimit": 32768, "outputTokenLimit": 256,
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
+
+def response(part, stop):
+    item = {"index": 0, "content": {"role": "model", "parts": [part]}}
+    if stop:
+        item["finishReason"] = "STOP"
+    return {"candidates": [item], "usageMetadata": {"promptTokenCount": 16, "candidatesTokenCount": 4, "totalTokenCount": 20},
+            "modelVersion": MODEL}
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        # BaseHTTPRequestHandler otherwise prints query strings that can contain keys.
+        return
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path in ("/v1/models", "/v1beta/models"):
+            return self.emit(200, {"models": [model(MODEL)]})
+        match = MODEL_ROUTE.fullmatch(path)
+        if match and not match[2]:
+            return self.emit(200, model(match[1]))
+        self.error_response(404, "NOT_FOUND")
+
+    def error_response(self, status, reason):
+        self.emit(status, {"error": {"code": status, "status": reason, "message": "Mock: " + reason}})
+
+    def emit(self, status, obj):
+        data = json.dumps(obj, separators=(",", ":")).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        uri = urlsplit(self.path)
+        match = MODEL_ROUTE.fullmatch(uri.path)
+        if not match or not match[2]:
+            return self.error_response(404, "NOT_FOUND")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= MAX_BYTES:
+                return self.error_response(413, "RESOURCE_EXHAUSTED")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise ValueError("request")
+        except (ValueError, UnicodeError):
+            return self.error_response(400, "INVALID_ARGUMENT")
+        contents = body.get("contents", [])
+        if not isinstance(contents, list) or any(not isinstance(turn, dict) or not isinstance(turn.get("parts", []), list)
+                                                  or any(not isinstance(part, dict) for part in turn.get("parts", [])) for turn in contents):
+            return self.error_response(400, "INVALID_ARGUMENT")
+        parts = [part for turn in contents for part in turn.get("parts", [])]
+        declared = [fn["name"] for tool in body.get("tools", []) if isinstance(tool, dict)
+                    for fn in tool.get("functionDeclarations", tool.get("function_declarations", []))
+                    if isinstance(fn, dict) and isinstance(fn.get("name"), str)] if isinstance(body.get("tools", []), list) else []
+        action = match[2]
+        with self.server.request_lock:
+            self.server.requests += 1
+            if self.server.requests > self.server.max_requests:
+                return self.error_response(400, "FIXTURE_REQUEST_LIMIT")
+        sse = parse_qs(uri.query).get("alt") == ["sse"]
+        roundtripped = any("functionResponse" in part or "function_response" in part for part in parts)
+        logged = {"method": "POST", "path": uri.path, "sse": sse, "bodyKeys": sorted(body),
+                  "roles": [t.get("role") if t.get("role") in ("user", "model", "function") else "other" for t in contents],
+                  "toolCount": len(declared), "functionResponse": roundtripped}
+        print(json.dumps(logged, separators=(",", ":")), file=sys.stderr, flush=True)
+        if action == "countTokens":
+            return self.emit(200, {"totalTokens": 16})
+        fn = self.server.fixture_tool
+        if fn and fn in declared and not roundtripped:
+            chunks = [response({"functionCall": {"name": fn, "args": self.server.fixture_args}}, True)]
+        elif action == "streamGenerateContent":
+            chunks = [response({"text": "MOCK_AGY_"}, False), response({"text": "BYOK_OK"}, True)]
+        else:
+            chunks = [response({"text": MARKER}, True)]
+        if action != "streamGenerateContent":
+            return self.emit(200, chunks[0])
+        if not sse:
+            return self.emit(200, chunks)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for chunk in chunks:
+            self.wfile.write(("data: " + json.dumps(chunk, separators=(",", ":")) + "\n\n").encode())
+            self.wfile.flush()
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--fixture-tool", help="Only call this exact declared test tool")
+    parser.add_argument("--fixture-args", default="{}", help="JSON args for the test tool; supply only safe scratch paths")
+    parser.add_argument("--max-requests", type=int, default=12)
+    args = parser.parse_args()
+    fixture_args = json.loads(args.fixture_args)
+    if not isinstance(fixture_args, dict):
+        parser.error("--fixture-args must be an object")
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.max_requests = args.max_requests
+        server.requests = 0
+        server.request_lock = threading.Lock()
+        server.fixture_tool = args.fixture_tool
+        server.fixture_args = fixture_args
+        print("http://127.0.0.1:" + str(server.server_port), flush=True)
+        server.serve_forever()
+
+if __name__ == "__main__":
+    main()
