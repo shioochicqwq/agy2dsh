@@ -32,7 +32,7 @@
         id: agy-native
         order: 10
         name: 'AGY Native'
-        description: 'Unmodified Antigravity harness, native prompt, native tools, and native ACP behavior (baseline control).'
+        description: 'Native Antigravity loop, prompt and tools with DSH host compaction and permission requests.'
         plugins:
           - id: compaction
             name: cordis:group
