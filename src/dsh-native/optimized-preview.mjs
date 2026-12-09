@@ -18,10 +18,10 @@ export const OPTIMIZED_POLICY = [
   'Preserve unrelated work and repository conventions. Do not deploy, publish, or make irreversible changes unless the user authorized them. Finish with the verified result, tests run, and any remaining blocker.',
 ].join('\n')
 
-export function renderOptimizedAgentMarkdown() {
+export function renderOptimizedAgentMarkdown(identity = '') {
   return [
     '---',
-    `name: ${OPTIMIZED_AGENT_NAME}`,
+    `name: ${OPTIMIZED_AGENT_NAME}${identity ? '-gemini' : ''}`,
     'description: Experimental AGY preset with evidence, tool selection and validation guidance.',
     'mainAgent: true',
     'subagent: false',
@@ -29,7 +29,8 @@ export function renderOptimizedAgentMarkdown() {
     'tools: [read_file]',
     '---',
     '',
-    OPTIMIZED_POLICY,
+    ...(identity ? [identity, ''] : []),
+    identity ? OPTIMIZED_POLICY.split('\n').slice(2).join('\n') : OPTIMIZED_POLICY,
     '',
   ].join('\n')
 }

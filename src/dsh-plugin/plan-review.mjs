@@ -10,7 +10,7 @@ export function isNativePlanPermission(params) {
 const select = (option) => ({ outcome: { outcome: 'selected', optionId: option.optionId } })
 
 /** Only translate a live upstream permission request. Metadata is never approval. */
-export async function reviewNativePlan({ params, artifacts, ask, signal, isCurrent, readAgain, startedAt }) {
+export async function reviewNativePlan({ params, artifacts, ask, signal, isCurrent, readAgain }) {
   const options = Array.isArray(params.options)
     ? params.options.filter((o) => typeof o?.optionId === 'string' && o.optionId.length > 0)
     : []
@@ -21,8 +21,10 @@ export async function reviewNativePlan({ params, artifacts, ask, signal, isCurre
 
   const raw = params.toolCall?.rawInput
   const explicit = typeof raw?.plan === 'string' ? raw.plan.trim() : undefined
+  const reference = raw?.planName ?? raw?.plan_name
   const candidates = artifacts.filter((file) => file.requestFeedback && (
-    explicit ? file.markdown.trim() === explicit : file.modifiedAt >= startedAt
+    explicit ? file.markdown.trim() === explicit
+      : typeof reference === 'string' && file.name === reference
   ))
   // Do not guess which plan to approve if the request and current artifact
   // observations disagree, or if there are multiple plausible artifacts.

@@ -102,6 +102,7 @@ export function resolveHarnessAcpOverlay(presetId, {
   model = 'current',
   nodeBin = process.execPath,
   rawSystemPrompt,
+  optimizedIdentity = '',
 } = {}) {
   const preset = parsePresetId(presetId)
   if (preset.group === 'agy-native') {
@@ -115,8 +116,8 @@ export function resolveHarnessAcpOverlay(presetId, {
       presetId: preset.presetId,
       group: preset.group,
       experimental: true,
-      agentName: preset.frozenArm ? FROZEN_E2_AGENT_NAME : OPTIMIZED_AGENT_NAME,
-      agentMarkdown: preset.frozenArm ? renderFrozenE2AgentMarkdown() : renderOptimizedAgentMarkdown(),
+      agentName: preset.frozenArm ? FROZEN_E2_AGENT_NAME : OPTIMIZED_AGENT_NAME + (optimizedIdentity ? '-gemini' : ''),
+      agentMarkdown: preset.frozenArm ? renderFrozenE2AgentMarkdown() : renderOptimizedAgentMarkdown(optimizedIdentity),
       mcpServerName: serverName,
       mcpTools: tools,
       mcpToolEagerness: Object.fromEntries(tools.map((t) => [t, { eager: true }])),

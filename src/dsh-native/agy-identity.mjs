@@ -11,9 +11,14 @@ export const ANTIGRAVITY_IDENTITY = [
 const DSH_OPENER = 'You are an AI agent powered by DeepSeek Harness.'
 const CREATOR_ADDENDUM = 'You help the user customize DeepSeek Harness itself.'
 
+export function antigravityIdentityFor({ provider, model, enabled = true } = {}) {
+  return enabled && provider === 'antigravity-acp' && /^gemini(?:[-_.]|$)/i.test(model ?? '')
+    ? ANTIGRAVITY_IDENTITY : undefined
+}
+
 /** Replace exactly a stock persona; never infer persona from the selected preset. */
 export function withAgyIdentity(system, { provider, model, enabled = true } = {}) {
-  if (!enabled || provider !== 'antigravity-acp' || !/^gemini(?:[-_.]|$)/i.test(model ?? '')) return system
+  if (!antigravityIdentityFor({ provider, model, enabled })) return system
   if (typeof system !== 'string' || !system || /<identity\b/i.test(system)) return system
 
   const head = system.startsWith(`${DSH_OPENER}\n\n`)

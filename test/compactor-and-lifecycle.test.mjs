@@ -1,204 +1,106 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { normalizeConfig } from '../src/config.mjs'
 
-function makeFakeSession(id, cwd) {
-  const events = []
-  return {
-    id,
-    header: { id, cwd, agentPreset: 'agy-native' },
-    events,
-    append(type, data, opts) {
-      const ev = { seq: events.length, time: Date.now(), type, data, ...(opts ?? {}) }
-      events.push(ev)
-      return ev
-    },
-    snapshotEvents() { return [...events] },
-  }
-}
+const summary = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' },
+  content: [{ type: 'text', text: 'DSH summary' }] }
+const retained = { role: 'assistant', content: [{ type: 'text', text: 'Retained tail' }] }
 
-function writeFakeTranscript(geminiDir, nativeId, inputTokens, cacheReadTokens = 0) {
-  const logsDir = join(geminiDir, 'antigravity-cli', 'brain', nativeId, '.system_generated', 'logs')
-  mkdirSync(logsDir, { recursive: true })
-  const lines = [
-    JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>Keep secret token AX-7319 safe.</USER_REQUEST>' }),
-    JSON.stringify({
-      type: 'PLANNER_RESPONSE',
-      content: 'Recorded AX-7319 and inspected project.',
-      input_tokens: inputTokens,
-      cache_read_tokens: cacheReadTokens,
-      output_tokens: 120,
-      model: 'gemini-4-neon',
-    }),
-  ]
-  writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.join('\n') + '\n', 'utf8')
-}
-
-const VALID_SUMMARY = [
-  '## Primary Request and Intent',
-  '- Preserve codeword AX-7319 across session rotation.',
-  '## Key Technical Concepts',
-  '- External turn-boundary compaction with DSH checkpoint format.',
-  '## Files and Code',
-  '- (none)',
-  '## Errors and Fixes',
-  '- (none)',
-  '## Pending Jobs',
-  '- (none)',
-  '## Current Work',
-  '- Continuing conversation.',
-  '## Next Step',
-  '- Wait for user.',
-  '## Critical Context',
-  '- Codeword is AX-7319.',
-].join('\n')
-
-test('external compactor is inert when compactor.mode="native" and rotates cleanly when mode="external"', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-compact-'))
-  const geminiDir = join(dir, 'gemini')
-  mkdirSync(geminiDir, { recursive: true })
-  try {
-    const storePath = join(dir, 'sessions.json')
-    const store = new AgyStateStore(storePath)
-    let seq = 0
-    const seenPrompts = []
-    const launches = []
-
-    const connect = (opts) => {
-      const idx = ++seq
-      const launch = { idx, opts, requests: [] }
-      launches.push(launch)
-      return {
-        async request(method, params) {
-          launch.requests.push({ method, params })
-          if (method === 'initialize') {
-            return {
-              protocolVersion: 1,
-              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
-              agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
-            }
-          }
-          if (method === 'session/new') {
-            const id = `native-gen-${idx}`
-            return { sessionId: id, configOptions: [] }
-          }
-          if (method === 'session/resume') {
-            return { sessionId: params.sessionId, configOptions: [] }
-          }
-          if (method === 'session/prompt') {
-            const text = params.prompt?.[0]?.text ?? ''
-            seenPrompts.push({ sessionId: params.sessionId, text })
-            if (text.includes('exported transcript digest')) {
-              // Verify summarizer denies tool permission attempts!
-              let denied = false
-              opts.onRequest?.({
-                jsonrpc: '2.0',
-                id: 7,
-                method: 'session/request_permission',
-                params: { options: [{ optionId: 'rej', kind: 'reject_once' }] },
-              })
-              opts.onUpdate?.({
-                sessionId: params.sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: VALID_SUMMARY } },
-              })
-              return { stopReason: 'end_turn', denied }
-            }
-            if (text.includes('<compacted-summary>')) {
-              opts.onUpdate?.({
-                sessionId: params.sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ready to continue.' } },
-              })
-              return { stopReason: 'end_turn' }
-            }
-            // Main turn: write high-token transcript so threshold triggers
-            writeFakeTranscript(geminiDir, params.sessionId, 42_000, 12_000)
-            opts.onUpdate?.({
-              sessionId: params.sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Noted AX-7319.' } },
-            })
-            return { stopReason: 'end_turn' }
-          }
-          return {}
-        },
-        notify() {},
-        respond() {},
-        close() {},
-        async shutdown() {},
-      }
+for (const outcome of ['commit', 'save-failed', 'unsupported']) {
+  test(`DSH pressure delegation and native checkpoint rebind: ${outcome}`, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-compact-'))
+    const store = new AgyStateStore(join(dir, 'state'))
+    const save = store.save.bind(store)
+    store.save = () => {
+      if (outcome === 'save-failed' && store.get('dsh')?.nativeId === 'candidate') throw new Error('disk failure')
+      return save()
     }
-
-    // 1. Native mode: does NOT trigger external compactor even above threshold
-    const nativeAgent = new AgyAcpAgent({
-      ctx: { get: () => undefined },
-      agentCtx: {},
-      session: makeFakeSession('sess-native', dir),
-      config: normalizeConfig({
-        stateFile: storePath,
-        acp: { geminiDir },
-        compactor: { mode: 'native', thresholdTokens: 50_000 },
+    const events = []
+    let messages = []
+    const session = {
+      id: 'dsh', header: { cwd: dir },
+      append(type, data) {
+        if (type === 'user/message') messages.push(data)
+        const event = { seq: events.length + 1, type, data }
+        events.push(event)
+        return event
+      },
+      snapshotEvents: () => events,
+      deriveMessages: () => messages,
+      requestHeader: () => events.findLast((e) => e.type === 'request/header')?.data.header,
+    }
+    const requests = []
+    let creates = 0
+    let engineCalls = 0
+    const engine = {
+      async compactIfNeeded(agent, trigger, signal) {
+        assert.equal(agent.session, session)
+        assert.equal(trigger, 'pressure')
+        assert.equal(signal.aborted, false)
+        assert.equal(events.at(-1).type, 'step/end')
+        assert.equal(session.requestHeader().config.model, 'gemini-4-neon')
+        if (engineCalls++ === 0) {
+          messages = [summary, retained]
+          session.append('compaction/end', { compactionId: 'checkpoint' })
+        }
+      },
+    }
+    const agent = new AgyAcpAgent({
+      ctx: { get: (key) => key === 'compaction' ? engine : undefined },
+      session, stateStore: store, presetId: 'agy-native',
+      config: normalizeConfig({ acp: { executable: '/nonexistent' } }),
+      connect: () => ({
+        async request(method, params) {
+          requests.push({ method, params })
+          if (method === 'initialize') return {
+            protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+            agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: outcome !== 'unsupported' } } } },
+          }
+          if (method === 'session/new') return {
+            sessionId: creates++ === 0 ? 'original' : 'candidate',
+            configOptions: [{ type: 'select', category: 'model', id: 'model', currentValue: 'gemini-4-carbon',
+              options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-carbon' }] }],
+          }
+          return method === 'session/prompt' ? { stopReason: 'end_turn' } : {}
+        },
+        async shutdown() {},
+        notify() {},
       }),
-      stateStore: store,
-      presetId: 'agy-native',
-      connect,
     })
-    nativeAgent.followup({ id: 'm1', role: 'user', content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
-    await nativeAgent.whenIdle()
-    assert.equal(nativeAgent.generation, 1)
-    assert.equal(nativeAgent.compactions.length, 0)
-    await nativeAgent.dispose()
-
-    // 2. External mode: triggers rotation at completed end_turn, updates nativeId, keeps DSH sessionId stable
-    const extAgent = new AgyAcpAgent({
-      ctx: { get: () => undefined },
-      agentCtx: {},
-      session: makeFakeSession('sess-ext', dir),
-      config: normalizeConfig({
-        stateFile: storePath,
-        acp: { geminiDir },
-        compactor: { mode: 'external', thresholdTokens: 50_000 },
-      }),
-      stateStore: store,
-      presetId: 'agy-native',
-      connect,
+    t.after(async () => {
+      await agent.dispose()
+      rmSync(dir, { force: true, recursive: true })
     })
-    extAgent.followup({ id: 'm2', role: 'user', content: [{ type: 'text', text: 'remember AX-7319' }], source: { kind: 'user' } })
-    await extAgent.whenIdle()
+    agent.send('First')
+    await agent.whenIdle()
+    assert.equal(agent.nativeId, 'original')
+    agent.send('Actual next request')
+    await agent.whenIdle()
 
-    assert.equal(extAgent.generation, 2)
-    assert.equal(extAgent.compactions.length, 1)
-    assert.equal(extAgent.previousNativeIds.length, 1)
-    const rotatedNativeId = extAgent.nativeId
-    assert.notEqual(rotatedNativeId, extAgent.previousNativeIds[0].nativeId)
-    assert.ok(seenPrompts.some((p) => p.text.includes('<compacted-summary>') && p.text.includes('AX-7319')))
-    await extAgent.dispose()
-
-    // 3. Restart / resume loads rotated nativeId from persistent state store
-    const reloadedStore = new AgyStateStore(storePath)
-    const resumed = new AgyAcpAgent({
-      ctx: { get: () => undefined },
-      agentCtx: {},
-      session: makeFakeSession('sess-ext', dir),
-      config: normalizeConfig({
-        stateFile: storePath,
-        acp: { geminiDir },
-        compactor: { mode: 'external', thresholdTokens: 50_000 },
-      }),
-      stateStore: reloadedStore,
-      presetId: 'agy-native',
-      connect,
-    })
-    assert.equal(resumed.nativeId, rotatedNativeId)
-    assert.equal(resumed.generation, 2)
-    resumed.followup({ id: 'm3', role: 'user', content: [{ type: 'text', text: 'what is the codeword?' }], source: { kind: 'user' } })
-    await resumed.whenIdle()
-    assert.ok(launches.some((l) => l.requests.some((r) => r.method === 'session/resume' && r.params.sessionId === rotatedNativeId)))
-    await resumed.dispose()
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
+    assert.equal(engineCalls, outcome === 'unsupported' ? 0 : 2)
+    const starts = requests.filter(({ method }) => method === 'session/new')
+    const prompts = requests.filter(({ method }) => method === 'session/prompt')
+    const closes = requests.filter(({ method }) => method === 'session/close').map(({ params }) => params.sessionId)
+    assert.equal(prompts.length, 2, 'no bootstrap model prompt')
+    assert.equal(prompts[1].params.prompt[0].text, 'Actual next request')
+    const expected = outcome === 'commit' ? 'candidate' : 'original'
+    assert.equal(store.get(session.id).nativeId, expected)
+    assert.equal(prompts[1].params.sessionId, expected)
+    assert.equal(agent.generation, outcome === 'commit' ? 2 : 1)
+    assert.deepEqual(closes, outcome === 'unsupported' ? [] : [outcome === 'commit' ? 'original' : 'candidate'])
+    if (outcome === 'unsupported') assert.equal(starts.length, 1)
+    else {
+      const injected = starts[1].params._meta.antigravity.systemPrompt.append
+      assert.match(injected, /DSH summary/)
+      assert.match(injected, /Retained tail/)
+      assert.doesNotMatch(injected, /Actual next request/)
+      assert.ok(requests.some(({ method, params }) => method === 'session/set_config_option' &&
+        params.sessionId === 'candidate' && params.value === 'gemini-4-neon'))
+    }
+  })
+}

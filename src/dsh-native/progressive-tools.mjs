@@ -199,7 +199,7 @@ export function apply(ctx, config = {}) {
   const disposeTool = ctx.tools.register({
     name: 'discover_tools',
     description:
-      'Search and activate deferred built-in Standard-mode tools (such as subagent, workflow, schedule, goal, web, cordis, skill, or document tools) on demand.',
+      'Search and activate tools that explicitly opted into delayed loading.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -248,7 +248,7 @@ export function apply(ctx, config = {}) {
       const list = typeof ctx.tools.getAll === 'function' ? ctx.tools.getAll(scope) : []
       const matchedNames = []
       const matches = list
-        .filter((t) => t.deferLoading === true || isDeferredInMode('standard', t.name, { onlyKnownBuiltins: true }))
+        .filter((t) => t.deferLoading === true)
         .filter((t) => !q || t.name.toLowerCase().includes(q) || String(t.description ?? '').toLowerCase().includes(q))
         .map((t) => {
           matchedNames.push(t.name)

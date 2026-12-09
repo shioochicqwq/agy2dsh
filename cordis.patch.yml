@@ -9,19 +9,6 @@
     # Routing AgentFactory (AGY ACP presets -> AgyAcpAgent; non-AGY -> native dsh-agent-loop)
     - id: agy2dsh-agent-factory
       name: 'agy2dsh/agent-factory'
-      config:
-        defaultPreset: agy-native
-        permission:
-          defaultPreset: workspace-write
-          sandbox:
-            enabled: false
-        compactor:
-          mode: native
-          thresholdTokens: 50000
-          maxDigestChars: 180000
-          tailTurns: 1
-          maxRotations: 32
-          timeoutMs: 420000
     # Self row so DSH plugin manager detects agy2dsh as active/healthy.
     - id: agy2dsh
       name: 'agy2dsh'
@@ -31,9 +18,6 @@
           defaultPreset: workspace-write
           sandbox:
             enabled: false
-        compactor:
-          mode: native
-          thresholdTokens: 50000
         remote:
           dshGoCompat: true
 
@@ -49,7 +33,24 @@
         order: 10
         name: 'AGY Native'
         description: 'Unmodified Antigravity harness, native prompt, native tools, and native ACP behavior (baseline control).'
-        plugins: []
+        plugins:
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: 'agy2dsh/compaction'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
 
     # ── Group 3: AGY Optimized (Experimental · Frozen E2 placeholder) ────────
     - id: preset-agy-optimized-e2
@@ -67,7 +68,24 @@
         order: 21
         name: 'AGY Optimized · Preview'
         description: 'Experimental candidate with richer evidence, editing and verification guidance. Same tool roster as E2 for a controlled comparison.'
-        plugins: []
+        plugins:
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: 'agy2dsh/compaction'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
 
 # BEGIN GENERATED NATIVE PRESETS
 # Generated from @deepseek-ai/dsh-web-app@0.2.3-alpha.3. Do not edit by hand.

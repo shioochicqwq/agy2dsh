@@ -69,7 +69,11 @@ export class AgyStateStore {
       updatedAt: now,
     }
     this.sessions.set(dshSessionId, next)
-    this.save()
+    try { this.save() } catch (error) {
+      if (prev) this.sessions.set(dshSessionId, prev)
+      else this.sessions.delete(dshSessionId)
+      throw error
+    }
     return next
   }
 

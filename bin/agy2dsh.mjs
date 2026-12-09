@@ -131,8 +131,8 @@ function cmdPatchSnippet(flags) {
   const preset = parsePresetId(flags.preset || 'agy-native')
   const permissionPreset = flags.permission || 'workspace-write'
   const sandboxEnabled = flags.sandbox === true || flags.sandbox === 'true'
-  const compactorMode = flags.compactor || 'native'
-  const thresholdTokens = Number(flags.threshold) || 50000
+  const summarizationProvider = flags['summary-provider'] || ''
+  const summarizationModel = flags['summary-model'] || ''
   const executable = flags['agy-bin'] || DEFAULT_CONFIG.acp.executable
   const autoInstall = flags['auto-install'] === true || flags['auto-install'] === 'true'
 
@@ -140,15 +140,12 @@ function cmdPatchSnippet(flags) {
     defaultPreset: preset.presetId,
     acp: { executable, autoInstall },
     permission: { defaultPreset: permissionPreset, sandbox: { enabled: sandboxEnabled } },
-    compactor: { mode: compactorMode, thresholdTokens },
+    compactor: { summarizationProvider, summarizationModel },
   })
-  const eff = resolveEffectiveSessionPolicy(cfg, { presetId: preset.presetId })
+
 
   console.log(`# Append to ~/.dsh/profiles/web/cordis.patch.yml (after installing agy2dsh)`)
-  if (eff.baseline) {
-    console.log(`# AGY Native baseline: ${eff.baseline.isPureNativeBaseline ? 'PURE NATIVE BASELINE' : 'EXPLICIT OVERRIDES: ' + eff.baseline.explicitOverrides.join(', ')}`)
-  }
-  console.log(`- id: agy2dsh-agent-factory
+  console.log(`- id: agy2dsh
   config:
     defaultPreset: ${cfg.defaultPreset}
     acp:${cfg.acp.executable ? `\n      executable: ${JSON.stringify(cfg.acp.executable)}` : ''}
@@ -158,8 +155,8 @@ function cmdPatchSnippet(flags) {
       sandbox:
         enabled: ${cfg.permission.sandbox.enabled}
     compactor:
-      mode: ${cfg.compactor.mode}
-      thresholdTokens: ${cfg.compactor.thresholdTokens}
+      summarizationProvider: ${JSON.stringify(cfg.compactor.summarizationProvider)}
+      summarizationModel: ${JSON.stringify(cfg.compactor.summarizationModel)}
 `)
 }
 
@@ -191,8 +188,8 @@ Usage:
       --preset <id>                       agy-native | standard | ptc | minimal | cordis | agy-optimized-e2 | agy-optimized-preview
       --permission <mode>                 workspace-write | danger-full-access | read-only
       --sandbox                           Enable optional bubblewrap OS confinement
-      --compactor <mode>                  native | external
-      --threshold <tokens>                External compactor threshold (default: 50000)
+      --summary-provider <id>             DSH summary provider for AGY product presets
+      --summary-model <id>                DSH summary model for AGY product presets
       --agy-bin <path>                    Explicit path to official agy binary
       --auto-install                      Opt into automatic managed agy install if absent
   agy2dsh remote-guide                  Print unmodified ccch1mneyyy/dsh-Go connection steps

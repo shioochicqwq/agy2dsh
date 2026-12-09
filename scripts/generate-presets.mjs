@@ -79,6 +79,17 @@ export function renderNativePresetPatch(webRoot) {
   ].join('\n') + '\n'
 }
 
+/** Emit a post-bundle profile overlay for hosts that want stock edit. The
+ *  whole row is necessary under alpha.3's replace-only config semantics. */
+export function renderStockEditOverlay(webRoot) {
+  renderNativePresetPatch(webRoot) // validate the pinned mode shape first
+  return ['standard', 'ptc', 'cordis'].map((mode) => {
+    const path = resolve(webRoot, `presets/${mode}.patch.yml`)
+    return readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
+      .split('- insert:\n')[1].replace(/^ {4}/gm, '').trimEnd()
+  }).join('\n') + '\n'
+}
+
 export function buildPatch(current, webRoot) {
   const start = current.indexOf(begin)
   const finish = current.indexOf(end)
@@ -90,13 +101,15 @@ export function buildPatch(current, webRoot) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [webRoot, check] = process.argv.slice(2)
-  if (!webRoot || (check && check !== '--check')) {
-    throw new Error('Usage: node scripts/generate-presets.mjs <installed dsh-web-app package dir> [--check]')
+  if (!webRoot || (check && !['--check','--stock-edit-overlay'].includes(check))) {
+    throw new Error('Usage: node scripts/generate-presets.mjs <installed dsh-web-app package dir> [--check | --stock-edit-overlay]')
   }
   const path = resolve(root, 'cordis.patch.yml')
   const current = readFileSync(path, 'utf8')
   const generated = buildPatch(current, webRoot)
-  if (check) {
+  if (check === '--stock-edit-overlay') {
+    process.stdout.write(renderStockEditOverlay(webRoot))
+  } else if (check === '--check') {
     if (current !== generated) throw new Error('Bundled DSH presets are stale; regenerate and review the diff')
   } else {
     writeFileSync(path, generated)

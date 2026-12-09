@@ -25,7 +25,7 @@ import {
   applyProgressiveDisclosure,
   getStandardActivatedTools,
 } from '../dsh-native/progressive-tools.mjs'
-import { AGY_PROVIDER_ID, normalizeConfig } from '../config.mjs'
+import { AGY_PROVIDER_ID, resolveSharedConfig } from '../config.mjs'
 
 export const name = 'agy2dsh-llm-provider'
 export const inject = ['llm']
@@ -206,7 +206,7 @@ export function createAgyLlmAdapter(
     hostOptions = {},
   } = {},
 ) {
-  const config = normalizeConfig(rawConfig)
+  const readConfig = () => resolveSharedConfig(ctx, rawConfig)
   let cachedModels = null
   let cachedAt = 0
   const sessionHosts = new Map()
@@ -222,6 +222,7 @@ export function createAgyLlmAdapter(
   }
 
   async function resolveCatalog() {
+    const config = readConfig()
     if (cachedModels && Date.now() - cachedAt < CATALOG_TTL_MS) {
       return cachedModels
     }
@@ -297,6 +298,7 @@ export function createAgyLlmAdapter(
   }
 
   function projectToolsForSession(options) {
+    const config = readConfig()
     if (!Array.isArray(options?.tools) || options.tools.length === 0) return options
     // DSH 0.2.3-alpha.3's `projectToolUpdates` strips `deferLoading: true` before
     // invoking adapters whose `model.toolUpdate` is undefined (so active tool lists
@@ -331,7 +333,10 @@ export function createAgyLlmAdapter(
     const projected = applyProgressiveDisclosure('standard', rehydrated, activated, {
       onlyKnownBuiltins: true,
       preserveExplicitDefer: true,
-      defaultDefer: config.acp.standardAutoDefer,
+      // alpha.3 exposes winning definitions and their schemas, not the
+      // declaring plugin. Do not mistake a third-party replacement of a stock
+      // tool name for that stock tool; explicit schema deferral is authoritative.
+      defaultDefer: false,
     })
     return { ...options, tools: projected }
   }
@@ -361,6 +366,7 @@ export function createAgyLlmAdapter(
   }
 
   function buildHost() {
+    const config = readConfig()
     if (typeof createHost === 'function') return createHost()
     return new AgyBridgeHost({
       geminiDir: config.acp.geminiDir,
@@ -426,6 +432,7 @@ export function createAgyLlmAdapter(
       }
     },
     async *stream(options) {
+      const config = readConfig()
       const projected = projectToolsForSession(options)
       const effectiveOptions = {
         ...projected,

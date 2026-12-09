@@ -703,7 +703,8 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     thirdPartyToolsPlugin.apply(ctx)
     ctx.tools.register({
       name: 'web_search',
-      description: 'Built-in secondary Standard web search tool.',
+      description: 'Explicitly deferred web search tool.',
+      deferLoading: true,
       parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
       async execute(args) {
@@ -760,7 +761,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     disposePtc = ptcCreated.dispose
     ptcAgent.send(mods.createUserMessage({ content: [{ type: 'text', text: 'PTC_PING' }], source: { kind: 'user' } }), 'next-turn', true)
     await ptcAgent.whenIdle()
-    assert.ok(observed.advertisedToolsHistory.at(-1).includes('web_search'), 'non-Standard preset keeps web_search eager')
+    assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('web_search'), 'non-Standard preset respects explicit web_search deferral')
     assert.ok(!observed.advertisedToolsHistory.at(-1).includes('acme_deferred_lookup'), 'non-Standard preset still respects explicit third-party deferLoading')
     assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('acme_deferred_lookup'))
   } finally {
@@ -816,7 +817,8 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
     thirdPartyToolsPlugin.apply(ctx)
     ctx.tools.register({
       name: 'web_search',
-      description: 'Built-in secondary Standard web search tool.',
+      description: 'Explicitly deferred web search tool.',
+      deferLoading: true,
       parameters: { type: 'object', properties: { q: { type: 'string' } } },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
       async execute() { return 'ok' },

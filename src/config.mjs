@@ -13,8 +13,6 @@
  */
 import { isValidPermissionPreset } from './acp/agy-sandbox.mjs'
 import {
-  DEFAULT_MAX_DIGEST_CHARS,
-  DEFAULT_THRESHOLD_TOKENS,
   NATIVE_COMPACT_MAX_OVERRIDE,
   isValidAutoCompactOverride,
 } from './acp/agy-compactor.mjs'
@@ -24,7 +22,6 @@ import { DSH_NATIVE_MODES, isValidPresetId, parsePresetId } from './harness-grou
 export const DSH_PINNED_VERSION = '0.2.3-alpha.3'
 export const AGY_PROVIDER_ID = 'antigravity-acp'
 
-export const COMPACTOR_MODES = Object.freeze(['native', 'external'])
 export const PROGRESSIVE_DISCLOSURE_MODES = Object.freeze(['native', 'fallback'])
 export const MCP_CHANNEL_MODES = Object.freeze(['auto', 'unified', 'dual'])
 
@@ -61,17 +58,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     }),
   }),
   compactor: Object.freeze({
-    // Default 'native' keeps AGY Native on its unmodified native baseline.
-    mode: 'native',
-    // Optional explicit per-group override: e.g. { 'agy-native': 'native', 'dsh-native': 'external' }
-    groupOverrides: Object.freeze({}),
-    thresholdTokens: DEFAULT_THRESHOLD_TOKENS,
-    maxDigestChars: DEFAULT_MAX_DIGEST_CHARS,
-    tailTurns: 1,
-    maxRotations: 32,
-    timeoutMs: 420_000,
-    // Applied ONLY when host/external compaction is active (never on AGY Native baseline).
+    // A hint consumed by AGY where supported; not a proven ACP disabler.
     nativeAutoCompactOverride: NATIVE_COMPACT_MAX_OVERRIDE,
+    summarizationProvider: '',
+    summarizationModel: '',
   }),
   remote: Object.freeze({
     // Upstream ccch1mneyyy/dsh-Go connects via native dsh web HTTP/WS or ds-harness-remote plugin.
@@ -139,28 +129,15 @@ export function normalizeConfig(raw = {}) {
   }
 
   const rawComp = input.compactor && typeof input.compactor === 'object' ? input.compactor : {}
-  const compMode = COMPACTOR_MODES.includes(rawComp.mode) ? rawComp.mode : DEFAULT_CONFIG.compactor.mode
-  const groupOverrides = {}
-  if (rawComp.groupOverrides && typeof rawComp.groupOverrides === 'object') {
-    for (const [group, mode] of Object.entries(rawComp.groupOverrides)) {
-      if (['agy-native', 'dsh-native', 'agy-optimized'].includes(group) && COMPACTOR_MODES.includes(mode)) {
-        groupOverrides[group] = mode
-      }
-    }
-  }
-  const rawOverride = rawComp.nativeAutoCompactOverride
-  const nativeAutoCompactOverride = rawOverride === ''
+  const nativeAutoCompactOverride = rawComp.nativeAutoCompactOverride === ''
     ? ''
-    : (isValidAutoCompactOverride(rawOverride) ? rawOverride.trim() : DEFAULT_CONFIG.compactor.nativeAutoCompactOverride)
+    : (isValidAutoCompactOverride(rawComp.nativeAutoCompactOverride) ? rawComp.nativeAutoCompactOverride.trim() : DEFAULT_CONFIG.compactor.nativeAutoCompactOverride)
+  const summarizeProvider = typeof rawComp.summarizationProvider === 'string' ? rawComp.summarizationProvider.trim() : ''
+  const summarizeModel = typeof rawComp.summarizationModel === 'string' ? rawComp.summarizationModel.trim() : ''
   const compactor = {
-    mode: compMode,
-    groupOverrides,
-    thresholdTokens: clampInt(rawComp.thresholdTokens, DEFAULT_THRESHOLD_TOKENS, 1_000, 10_000_000),
-    maxDigestChars: clampInt(rawComp.maxDigestChars, DEFAULT_MAX_DIGEST_CHARS, 4_000, 180_000),
-    tailTurns: clampInt(rawComp.tailTurns, 1, 0, 8),
-    maxRotations: clampInt(rawComp.maxRotations, 32, 0, 32),
-    timeoutMs: clampInt(rawComp.timeoutMs, 420_000, 30_000, 1_800_000),
     nativeAutoCompactOverride,
+    summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',
+    summarizationModel: summarizeProvider && summarizeModel ? summarizeModel : '',
   }
 
   const rawRemote = input.remote && typeof input.remote === 'object' ? input.remote : {}
@@ -188,34 +165,15 @@ export function normalizeConfig(raw = {}) {
 }
 
 /**
- * Resolve effective orthogonal policy for a specific session and report
- * explicitly whether an AGY Native session is on its pure native baseline or
- * has explicit overrides active.
+ * E2 is the frozen experimental entry. Product AGY-backed agents use DSH's
+ * compaction and deployed Permission service; only the OS adapter remains here.
  */
-export function resolveEffectiveSessionPolicy(config, { presetId, permissionPreset, compactorMode } = {}) {
+export function resolveEffectiveSessionPolicy(config, { presetId, permissionPreset } = {}) {
   const parsed = parsePresetId(presetId ?? config.defaultPreset)
+  const frozen = parsed.frozenArm === 'e2'
   const effectivePermission = isValidPermissionPreset(permissionPreset)
     ? permissionPreset
     : config.permission.defaultPreset
-
-  const groupCompactor = config.compactor.groupOverrides?.[parsed.group]
-  const effectiveCompactorMode = COMPACTOR_MODES.includes(compactorMode)
-    ? compactorMode
-    : (groupCompactor ?? config.compactor.mode)
-
-  const overrides = []
-  if (parsed.group === 'agy-native') {
-    if (effectiveCompactorMode !== 'native') {
-      overrides.push(`compactor:${effectiveCompactorMode}`)
-    }
-    if (effectivePermission !== 'workspace-write') {
-      overrides.push(`permission:${effectivePermission}`)
-    }
-    if (config.permission.sandbox.enabled) {
-      overrides.push('sandbox:bwrap')
-    }
-  }
-
   return {
     presetId: parsed.presetId,
     group: parsed.group,
@@ -224,28 +182,17 @@ export function resolveEffectiveSessionPolicy(config, { presetId, permissionPres
     permissionPreset: effectivePermission,
     sandbox: config.permission.sandbox,
     compactor: {
-      mode: effectiveCompactorMode,
-      enabled: effectiveCompactorMode === 'external',
-      thresholdTokens: config.compactor.thresholdTokens,
-      maxDigestChars: config.compactor.maxDigestChars,
-      tailTurns: config.compactor.tailTurns,
-      maxRotations: config.compactor.maxRotations,
-      timeoutMs: config.compactor.timeoutMs,
-      nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
+      mode: frozen ? 'frozen-native' : 'dsh',
+      enabled: !frozen,
+      nativeAutoCompactOverride: frozen ? '' : config.compactor.nativeAutoCompactOverride,
     },
-    baseline: parsed.group === 'agy-native'
-      ? {
-          isPureNativeBaseline: overrides.length === 0,
-          defaultBaseline: {
-            harness: 'agy-native',
-            compactor: 'native',
-            permission: 'workspace-write',
-            sandbox: 'native-only',
-          },
-          explicitOverrides: overrides,
-        }
-      : null,
   }
+}
+
+/** Production Cordis consumers use the single root config. Direct test/SDK
+ * construction can still provide a standalone config without that service. */
+export function resolveSharedConfig(ctx, fallback = {}) {
+  return ctx?.get?.('agy2dsh')?.config ?? normalizeConfig(fallback)
 }
 
 export { DSH_NATIVE_MODES }

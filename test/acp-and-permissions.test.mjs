@@ -169,7 +169,7 @@ test('AgyAcpAgent streams deltas, projects tool calls/diffs, and routes approval
           return {
             async request(req) {
               approvalCalls.push(req)
-              return 'allow-once'
+              return 'allowed-once'
             },
           }
         }
@@ -193,7 +193,7 @@ test('AgyAcpAgent streams deltas, projects tool calls/diffs, and routes approval
     await agent.whenIdle()
 
     assert.equal(approvalCalls.length, 1)
-    assert.equal(approvalCalls[0].tool, 'edit_file')
+    assert.equal(approvalCalls[0].toolName, 'edit_file')
     assert.ok(streams.includes('start'))
     assert.ok(streams.includes('chunk'))
     assert.ok(streams.includes('end'))
@@ -363,4 +363,64 @@ test('native ACP turn publishes the user-facing artifact and returns the real pl
   assert.ok(delivered > 0)
   assert.ok(delivered < session.events.findIndex((event) => event.type === 'turn/end'))
   assert.deepEqual(session.events[delivered].data.files, [{ path: '/attachments/plan.md' }])
+})
+
+test('native launch resolves the host sandbox and rejects stale or out-of-session approvals', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-host-permission-'))
+  t.after(() => rmSync(dir, { force: true, recursive: true }))
+  const session = makeFakeSession('permission-host', dir)
+  let hostMode = 'workspace-write'
+  let asks = 0
+  let makeLate = false
+  const outcomes = []
+  const services = {
+    sandboxPolicy: { resolve({ session: selected }) {
+      assert.equal(selected, session)
+      return { mode: hostMode, workspaceRoot: dir, additionalWritableRoots: ['/extra'] }
+    } },
+    approval: {
+      effectivePolicy: () => 'ask',
+      async request({ toolName }) {
+        asks++
+        assert.equal(toolName, 'write_file')
+        if (makeLate) agent._activeTurn = null
+        return 'allowed-once'
+      },
+    },
+  }
+  const agent = new AgyAcpAgent({
+    ctx: { get: (name) => services[name] }, session,
+    config: normalizeConfig({ acp: { executable: '/nonexistent' } }),
+    stateStore: new AgyStateStore(join(dir, 'state')),
+  })
+  assert.equal(agent._resolveLaunchPolicy().mode, 'workspace-write')
+  assert.deepEqual(agent._resolveLaunchPolicy().sandbox.extraWritable, ['/extra'])
+  hostMode = 'danger-full-access'
+  assert.equal(agent._resolveLaunchPolicy().mode, 'workspace-write', 'combined full-filesystem + ask does not become no-ask')
+  hostMode = 'read-only'
+  assert.throws(() => agent._resolveLaunchPolicy(), /requires a configured OS sandbox/)
+  agent.nativeId = 'selected-native'
+  agent.conn = { respond(_id, result) { outcomes.push(result.outcome) } }
+  const event = {
+    id: 1, method: 'session/request_permission',
+    params: {
+      sessionId: 'other-native', toolCall: { name: 'write_file' },
+      options: [
+        { optionId: 'once', kind: 'allow_once' },
+        { optionId: 'always', kind: 'allow_always' },
+        { optionId: 'no', kind: 'reject_once' },
+      ],
+    },
+  }
+  agent._activeTurn = {}
+  await agent._handlePermissionRequest(event)
+  assert.equal(asks, 0)
+  event.params.sessionId = agent.nativeId
+  makeLate = true
+  await agent._handlePermissionRequest(event)
+  assert.equal(asks, 1)
+  assert.deepEqual(outcomes, [
+    { outcome: 'selected', optionId: 'no' },
+    { outcome: 'cancelled' },
+  ])
 })

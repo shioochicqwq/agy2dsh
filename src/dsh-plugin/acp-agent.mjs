@@ -18,11 +18,8 @@ import { defaultGeminiDir, resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
-import {
-  compactNativeSession,
-  measureNativeContext,
-  readTranscript,
-} from '../acp/agy-compactor.mjs'
+import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
+import { latestNativeCheckpoint, nativeBindingKey, nativeCheckpointAppend } from './native-checkpoint.mjs'
 import {
   buildElicitationResponse,
   createQuotaErrorFilter,
@@ -120,15 +117,15 @@ export class AgyAcpAgent {
     const saved = this.stateStore.get(this.id)
     const effectivePresetId = presetId || saved?.presetId || session.header?.agentPreset || config.defaultPreset
     const savedPerm = saved?.permissionPreset || config.permission.defaultPreset
-    const savedCompactor = saved?.compactorMode
 
     this.policy = resolveEffectiveSessionPolicy(config, {
       presetId: effectivePresetId,
       permissionPreset: savedPerm,
-      compactorMode: savedCompactor,
     })
 
     this.nativeId = saved?.nativeId || null
+    this.appliedCompactionId = saved?.appliedCompactionId ?? null
+    this.launchPolicy = undefined
     this.generation = saved?.generation || 1
     this.previousNativeIds = Array.isArray(saved?.previousNativeIds) ? [...saved.previousNativeIds] : []
     this.compactions = Array.isArray(saved?.compactions) ? [...saved.compactions] : []
@@ -151,7 +148,8 @@ export class AgyAcpAgent {
     this._lastContextWindow = undefined
     this._cancelTimer = null
 
-    this._selectedModel = {
+    const lastSelection = this.session.snapshotEvents?.().findLast((e) => e.type === 'model/selection')?.data
+    this._selectedModel = lastSelection?.provider && lastSelection?.model ? lastSelection : {
       provider: this.options.provider || AGY_PROVIDER_ID,
       model: this.options.model || 'gemini-4-neon',
       ...(this.options.reasoningEffort ? { reasoningEffort: this.options.reasoningEffort } : {}),
@@ -164,6 +162,10 @@ export class AgyAcpAgent {
     this.model = {
       current: () => ({ ...this._selectedModel }),
       select: (selection) => {
+        if (this.policy.presetId === 'agy-optimized-preview' && this.nativeId &&
+            this._previewIdentityFor(this._selectedModel) !== this._previewIdentityFor(selection)) {
+          throw new Error('Start a new Optimized Preview session to change the identity family')
+        }
         this._selectedModel = { ...selection }
         try {
           this.session.append('model/selection', { ...selection })
@@ -235,6 +237,7 @@ export class AgyAcpAgent {
       dshNativeMode: this.policy.dshNativeMode,
       experimental: this.policy.experimental,
       permissionPreset: this.policy.permissionPreset,
+      appliedCompactionId: this.appliedCompactionId,
       compactorMode: this.policy.compactor.mode,
       generation: this.generation,
       previousNativeIds: this.previousNativeIds,
@@ -264,23 +267,23 @@ export class AgyAcpAgent {
     await new Promise((resolve) => this._idleWaiters.push(resolve))
   }
 
-  async runMaintenance(task) {
-    if (this.status === 'running' || this.maintenancePromise) {
+  runMaintenance(task) {
+    if (this.status === 'running' || this.activeTurnPromise || this.maintenancePromise || this.disposed) {
       throw new Error('agy2dsh: agent is busy')
     }
     const abort = new AbortController()
     this.activeAbort = abort
-    const promise = (async () => {
-      try {
-        return await task(abort.signal)
-      } finally {
-        this.maintenancePromise = null
-        if (this.activeAbort === abort) this.activeAbort = null
-        if (this.status === 'idle') this._flushIdleWaiters()
+    const promise = Promise.resolve().then(() => task(abort.signal)).finally(() => {
+      this.maintenancePromise = null
+      if (this.activeAbort === abort) this.activeAbort = null
+      if (this.wakeAfterMaintenance) {
+        this.wakeAfterMaintenance = false
+        void this._wakeDriver()
       }
-    })()
+      if (this.status === 'idle') this._flushIdleWaiters()
+    })
     this.maintenancePromise = promise
-    return await promise
+    return promise
   }
 
   send(message, target = 'next-turn', wakeup = true) {
@@ -352,6 +355,14 @@ export class AgyAcpAgent {
    * Never silently escalates confirmation mode to danger-full-access.
    */
   async setPermissionPreset(nextPreset, { confirmDanger = false } = {}) {
+    const presets = this.policy.compactor.enabled ? this._service('permissionPresets') : undefined
+    if (typeof presets?.set === 'function') {
+      if (nextPreset === 'danger-full-access' && !confirmDanger) {
+        throw new Error('agy2dsh: danger-full-access requires explicit confirmDanger: true')
+      }
+      presets.set(this.session, nextPreset)
+      return { ...this.policy, permissionPreset: presets.current(this.session) }
+    }
     if (!isValidPermissionPreset(nextPreset)) {
       throw new Error(`agy2dsh: invalid permission preset "${nextPreset}"`)
     }
@@ -371,7 +382,6 @@ export class AgyAcpAgent {
     this.policy = resolveEffectiveSessionPolicy(this.config, {
       presetId: this.policy.presetId,
       permissionPreset: nextPreset,
-      compactorMode: this.policy.compactor.mode,
     })
 
     const hadLiveConn = Boolean(this.conn)
@@ -392,29 +402,40 @@ export class AgyAcpAgent {
     }
   }
 
-  /**
-   * Switch compactor mode orthogonally ('native' vs 'external') without losing
-   * session state or changing harness group.
-   */
-  setCompactorMode(mode) {
-    if (mode !== 'native' && mode !== 'external') {
-      throw new Error(`agy2dsh: invalid compactor mode "${mode}" (expected "native" or "external")`)
-    }
-    this.policy = resolveEffectiveSessionPolicy(this.config, {
-      presetId: this.policy.presetId,
-      permissionPreset: this.policy.permissionPreset,
-      compactorMode: mode,
-    })
-    this._persistState()
-    return this.policy
+  _service(name) {
+    return this.ctx?.get?.(name) ?? this.rootCtx?.get?.(name)
   }
 
-  _buildOverlay() {
+  _resolveLaunchPolicy() {
+    const fallback = this.policy.permissionPreset
+    const host = this.policy.compactor.enabled ? this._service('sandboxPolicy')?.resolve({ session: this.session }) : undefined
+    const pendingMode = host?.mode ?? fallback
+    const approval = this._service('approval')?.effectivePolicy?.(this.session)
+    // AGY's full-access flag also suppresses interactive asks. Never use it
+    // for a custom DSH full-filesystem + ask combination.
+    const mode = pendingMode === 'danger-full-access' && host && approval !== 'never'
+      ? 'workspace-write' : pendingMode
+    const configured = this.config.permission.sandbox
+    if (mode === 'read-only' && configured.enabled !== true) {
+      throw new Error('AGY read-only requires a configured OS sandbox (bubblewrap); not launching without confinement')
+    }
+    const cwd = host?.workspaceRoot ?? this.cwd
+    const extraWritable = host ? [...(host.additionalWritableRoots ?? [])] : configured.extraWritable
+    const sandbox = { ...configured, extraWritable }
+    return { mode, cwd, sandbox, key: nativeBindingKey({ mode, cwd, extraWritable }) }
+  }
+
+  _previewIdentityFor(selection) {
+    return antigravityIdentityFor({ ...selection, enabled: this.config.prompt.identity.enabled }) ?? ''
+  }
+
+  _buildOverlay(cwd = this.cwd) {
     const overlay = resolveHarnessAcpOverlay(this.policy.presetId, {
-      cwd: this.cwd,
+      cwd,
       dshHome: process.env.DSH_HOME,
       permissionPreset: this.policy.permissionPreset,
       model: this._selectedModel.model,
+      optimizedIdentity: this._previewIdentityFor(this._selectedModel),
     })
     if (overlay) {
       const bundleBase = this.config.acp.geminiDir || defaultGeminiDir()
@@ -430,21 +451,22 @@ export class AgyAcpAgent {
   }
 
   async _ensureConnected() {
-    if (this.conn) return this.conn
-    const overlay = this._buildOverlay()
+    const launch = this._resolveLaunchPolicy()
+    if (this.conn && this.launchPolicy?.key === launch.key) return this.conn
+    if (this.conn) await this._closeAcp()
+    const overlay = this._buildOverlay(launch.cwd)
     const executable = await this._resolveExecutable()
-    // Apply AGY_CLI_AUTO_COMPACT_OVERRIDE ONLY when external compaction is explicitly enabled.
-    // Preserves unmodified AGY Native baseline & user's own env when compactor.mode === 'native'.
+    // Best-effort hint; AGY may still compact internally on ACP.
     const extraEnv = this.policy.compactor.enabled && this.policy.compactor.nativeAutoCompactOverride
       ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: this.policy.compactor.nativeAutoCompactOverride }
       : undefined
     const conn = this.connect({
       executable,
-      cwd: this.cwd,
+      cwd: launch.cwd,
       geminiDir: this.config.acp.geminiDir,
       agent: overlay?.agentName,
-      permissionPreset: this.policy.permissionPreset,
-      sandbox: this.config.permission.sandbox,
+      permissionPreset: launch.mode,
+      sandbox: launch.sandbox,
       ...(extraEnv ? { extraEnv } : {}),
       onUpdate: (params) => this._onAcpUpdate(params),
       onRequest: (msg) => this._onAcpRequest(msg),
@@ -453,6 +475,7 @@ export class AgyAcpAgent {
       },
     })
     this.conn = conn
+    this.launchPolicy = launch
     try {
       const hello = await conn.request('initialize', INIT_PARAMS, 20_000)
       if (!isCompatibleAgyAgent(hello)) {
@@ -466,20 +489,28 @@ export class AgyAcpAgent {
       if (this.nativeId && this.acpCaps?.sessionCapabilities?.resume) {
         sessionRes = await conn.request('session/resume', {
           sessionId: this.nativeId,
-          cwd: this.cwd,
+          cwd: launch.cwd,
           mcpServers,
         }, 30_000)
+      } else if (this.nativeId && this.acpCaps.loadSession === true) {
+        sessionRes = await conn.request('session/load', {
+          sessionId: this.nativeId,
+          cwd: launch.cwd,
+          mcpServers,
+        }, 30_000)
+      } else if (this.nativeId) {
+        throw new Error('AGY ACP cannot safely reopen the existing session')
       } else if (!this.nativeId && parentSaved?.nativeId && this.acpCaps?.sessionCapabilities?.fork) {
         sessionRes = await conn.request('session/fork', {
           sessionId: parentSaved.nativeId,
-          cwd: this.cwd,
+          cwd: launch.cwd,
           mcpServers,
         }, 30_000)
         this.nativeId = sessionRes.sessionId
         this._persistState()
       } else {
         sessionRes = await conn.request('session/new', {
-          cwd: this.cwd,
+          cwd: launch.cwd,
           mcpServers,
         }, 30_000)
         this.nativeId = sessionRes.sessionId
@@ -559,7 +590,6 @@ export class AgyAcpAgent {
         signal: req.signal,
         isCurrent,
         readAgain: () => this._readArtifacts(nativeId),
-        startedAt: turnState?.nativePromptStartedAt,
       })
       conn.respond(msg.id, reply)
     } catch {
@@ -569,10 +599,11 @@ export class AgyAcpAgent {
     }
   }
 
-  async _syncModelToLiveAcp() {
-    if (!this.conn || !this.nativeId) return
-    const modelOpt = this.configOptions.find((o) => o.category === 'model')
-    const effortOpt = this.configOptions.find((o) => o.category === 'thought_level')
+  async _syncModelToLiveAcp(conn = this.conn, nativeId = this.nativeId, configOptions = this.configOptions, { strict = false } = {}) {
+    if (!conn || !nativeId) return
+    const modelOpt = configOptions.find((o) => o.category === 'model')
+    const effortOpt = configOptions.find((o) => o.category === 'thought_level')
+    if (strict && !modelOpt) throw new Error('AGY did not advertise a model selector for the replacement session')
     if (modelOpt && this._selectedModel.model) {
       const advertised = modelOpt.options.map((o) => o.value)
       const resolvedModel = resolveAgyModelValue(
@@ -581,20 +612,25 @@ export class AgyAcpAgent {
         advertised,
         effortOpt?.currentValue,
       )
+      if (strict && !advertised.includes(resolvedModel)) throw new Error('AGY could not preserve the original model')
       if (advertised.includes(resolvedModel) && modelOpt.currentValue !== resolvedModel) {
-        await this.conn.request('session/set_config_option', {
-          sessionId: this.nativeId,
+        await conn.request('session/set_config_option', {
+          sessionId: nativeId,
           configId: modelOpt.id,
           value: resolvedModel,
         }, 15_000)
         modelOpt.currentValue = resolvedModel
       }
     }
+    if (strict && this._selectedModel.reasoningEffort && (!effortOpt ||
+        !effortOpt.options.some((o) => o.value === this._selectedModel.reasoningEffort))) {
+      throw new Error('AGY could not preserve the original reasoning effort')
+    }
     if (effortOpt && this._selectedModel.reasoningEffort && effortOpt.currentValue !== this._selectedModel.reasoningEffort) {
       const valid = effortOpt.options.some((o) => o.value === this._selectedModel.reasoningEffort)
       if (valid) {
-        await this.conn.request('session/set_config_option', {
-          sessionId: this.nativeId,
+        await conn.request('session/set_config_option', {
+          sessionId: nativeId,
           configId: effortOpt.id,
           value: this._selectedModel.reasoningEffort,
         }, 15_000)
@@ -618,6 +654,7 @@ export class AgyAcpAgent {
   }
 
   async _wakeDriver() {
+    if (this.maintenancePromise) { this.wakeAfterMaintenance = true; return }
     if (this.activeTurnPromise || this.disposed) return
     const p = this._drainLoop()
     this.activeTurnPromise = p
@@ -669,7 +706,6 @@ export class AgyAcpAgent {
     this.session.append('turn/start', { turn })
     let step = 1
     this.session.append('step/start', { turn, step })
-    this.session.append('user/message', userMessage, { surfaceOp: 'append' })
 
     const quotaFilter = createQuotaErrorFilter()
     const toolTracker = createToolTracker()
@@ -694,8 +730,14 @@ export class AgyAcpAgent {
 
     let stopReason = 'end_turn'
     let stopTrackingArtifacts
+    let admitted = false
     try {
       const conn = await this._ensureConnected()
+      await this._rebindCompactedSession(conn, abort.signal)
+      abort.signal.throwIfAborted()
+      this._recordRequestHeader()
+      this.session.append('user/message', userMessage, { surfaceOp: 'append' })
+      admitted = true
       turnState.nativePromptStartedAt = Date.now()
       stopTrackingArtifacts = this._trackNativeArtifacts(turnState, conn)
       const blocks = toAcpPromptBlocks(userMessage)
@@ -721,6 +763,7 @@ export class AgyAcpAgent {
         throw turnState.error
       }
     } catch (err) {
+      if (!admitted) this.session.append('user/message', userMessage, { surfaceOp: 'append' })
       stopReason = abort.signal.aborted ? 'cancelled' : 'error'
       turnState.error = err
     } finally {
@@ -734,6 +777,7 @@ export class AgyAcpAgent {
         this._appendToolResult(turnState, item)
       }
       this.session.append('step/end', { turn, step: turnState.step })
+      if (stopReason === 'end_turn') await this._considerDshCompaction(abort.signal)
       const dshEndReason = stopReason === 'cancelled'
         ? 'cancelled'
         : stopReason === 'error'
@@ -744,16 +788,6 @@ export class AgyAcpAgent {
       if (this.activeAbort === abort) this.activeAbort = null
     }
 
-    // External compactor: ONLY at safe completed end_turn boundaries when enabled.
-    if (
-      stopReason === 'end_turn' &&
-      this.policy.compactor.enabled &&
-      this.pendingPermissions.size === 0 &&
-      this.pendingQuestions.size === 0 &&
-      this.compactions.length < this.policy.compactor.maxRotations
-    ) {
-      await this._maybeRunExternalCompaction()
-    }
   }
 
   _ensureStreamStarted(ts) {
@@ -947,12 +981,26 @@ export class AgyAcpAgent {
       }
       const { emitCall, emitResult } = ts.toolTracker.accept(update)
       if (emitCall) {
+        const args = typeof emitCall.arguments === 'string' ? emitCall.arguments : JSON.stringify(emitCall.arguments ?? {})
+        // AGY owns execution. The mirrored assistant block keeps the DSH
+        // surface's tool-call/result pairing valid for stock compaction.
+        this.session.append('assistant/message', {
+          turn: ts.turn,
+          step: ts.step,
+          message: {
+            id: makeMessageId(),
+            role: 'assistant',
+            source: { provider: this._selectedModel.provider, model: this._selectedModel.model },
+            content: [{ type: 'tool-call', id: emitCall.callId, name: emitCall.name, arguments: args }],
+          },
+          stream: [],
+        }, { surfaceOp: 'append' })
         this.session.append('tool/call', {
           turn: ts.turn,
           step: ts.step,
           callId: emitCall.callId,
           name: emitCall.name,
-          arguments: typeof emitCall.arguments === 'string' ? emitCall.arguments : JSON.stringify(emitCall.arguments ?? {}),
+          arguments: args,
         })
       }
       if (emitResult) {
@@ -1006,20 +1054,18 @@ export class AgyAcpAgent {
 
     const toolName = params.toolCall?.name || params.toolCall?.kind || 'tool'
     const callId = params.toolCall?.toolCallId
-    if (this._activeTurn?.toolTracker) {
-      this._activeTurn.toolTracker.recordPermission(params.toolCall)
-    }
+    const turn = this._activeTurn
+    if (turn?.toolTracker) turn.toolTracker.recordPermission(params.toolCall)
     const reason = params.toolCall?.title || `Allow ${toolName}?`
     const allowOnce = options.find((o) => o.kind === 'allow_once')
-    const allowAlways = options.find((o) => o.kind === 'allow_always')
     const rejectOnce = options.find((o) => o.kind === 'reject_once')
-
-    const approval = this.rootCtx?.get?.('approval')
-    if (!approval || typeof approval.request !== 'function') {
-      // Fail closed — NEVER auto-approve when no interactive approval service is mounted!
-      try {
-        conn.respond(msg.id, rejectOnce ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } } : CANCEL_OUTCOME)
-      } catch { /* ignore */ }
+    const selected = (o) => o && typeof o.optionId === 'string'
+      ? { outcome: { outcome: 'selected', optionId: o.optionId } } : CANCEL_OUTCOME
+    const isCurrent = () => this.conn === conn && this._activeTurn === turn && turn && !this.disposed &&
+      (!params.sessionId || params.sessionId === this.nativeId)
+    const approval = this._service('approval')
+    if (!approval?.request || !isCurrent()) {
+      try { conn.respond(msg.id, selected(rejectOnce)) } catch { /* disconnected */ }
       return
     }
 
@@ -1027,33 +1073,17 @@ export class AgyAcpAgent {
     const key = String(msg.id)
     this.pendingPermissions.set(key, { abort: () => reqAbort.abort() })
     try {
-      const outcome = await approval.request({
-        agent: this,
-        tool: toolName,
-        callId,
-        reason,
-        signal: reqAbort.signal,
-      })
-      let reply = CANCEL_OUTCOME
-      if (outcome === 'allow-once' || outcome === 'allow' || outcome === 'approved') {
-        reply = allowOnce
-          ? { outcome: { outcome: 'selected', optionId: allowOnce.optionId } }
-          : (allowAlways ? { outcome: { outcome: 'selected', optionId: allowAlways.optionId } } : CANCEL_OUTCOME)
-      } else if (outcome === 'allow-always' || outcome === 'always') {
-        reply = allowAlways
-          ? { outcome: { outcome: 'selected', optionId: allowAlways.optionId } }
-          : (allowOnce ? { outcome: { outcome: 'selected', optionId: allowOnce.optionId } } : CANCEL_OUTCOME)
-      } else if (outcome === 'reject' || outcome === 'denied') {
-        this._activeTurn?.toolTracker?.markPermissionOutcome(callId, true)
-        reply = rejectOnce
-          ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } }
-          : CANCEL_OUTCOME
+      const outcome = await approval.request({ agent: this, toolName, callId, reason, signal: reqAbort.signal })
+      const result = reqAbort.signal.aborted || !isCurrent()
+        ? CANCEL_OUTCOME
+        : outcome === 'allowed-once' ? selected(allowOnce)
+          : outcome === 'rejected' ? selected(rejectOnce) : CANCEL_OUTCOME
+      if (result.outcome.optionId === rejectOnce?.optionId && rejectOnce) {
+        turn.toolTracker?.markPermissionOutcome(callId, true)
       }
-      conn.respond(msg.id, reply)
+      conn.respond(msg.id, result)
     } catch {
-      try {
-        conn.respond(msg.id, rejectOnce ? { outcome: { outcome: 'selected', optionId: rejectOnce.optionId } } : CANCEL_OUTCOME)
-      } catch { /* ignore */ }
+      try { conn.respond(msg.id, CANCEL_OUTCOME) } catch { /* disconnected */ }
     } finally {
       this.pendingPermissions.delete(key)
     }
@@ -1095,96 +1125,89 @@ export class AgyAcpAgent {
     }
   }
 
-  /**
-   * Turn-boundary external compaction: measures real AGY transcript tokens,
-   * summarizes via verbatim DSH compaction prompt, rotates to a new native AGY
-   * conversation, and persists atomically ONLY after rotation succeeds.
-   */
-  async _maybeRunExternalCompaction({ force = false } = {}) {
-    if (!this.nativeId || this.compacting) return null
-    const bgTasks = inspectNativeBackgroundTasks(this.nativeId, this.config.acp.geminiDir)
-    if (bgTasks.some((t) => t.status === 'running')) return null
-
-    const measured = await measureNativeContext(this.nativeId, { geminiDir: this.config.acp.geminiDir })
-    if (!measured) return null
-    if (!force && measured.contextTokens < this.policy.compactor.thresholdTokens) {
-      return null
+  _recordRequestHeader() {
+    const current = this.session.requestHeader?.()
+    const config = {
+      provider: this._selectedModel.provider,
+      model: this._selectedModel.model,
+      ...(this._selectedModel.reasoningEffort ? { reasoningEffort: this._selectedModel.reasoningEffort } : {}),
     }
-    const transcript = await readTranscript(this.nativeId, { geminiDir: this.config.acp.geminiDir })
-    if (!transcript?.records?.length) return null
+    if (current?.config?.provider === config.provider && current.config.model === config.model &&
+        current.config.reasoningEffort === config.reasoningEffort) return
+    this.session.append('request/header', {
+      header: { config },
+      reason: current ? 'change' : 'initial',
+    })
+  }
 
-    this.compacting = true
-    const oldNativeId = this.nativeId
+  async _rebindCompactedSession(conn, signal) {
+    if (!this.policy.compactor.enabled) return
+    const checkpoint = latestNativeCheckpoint(this.session)
+    if (!checkpoint || checkpoint.id === this.appliedCompactionId || this._nativeHasRunningTasks()) return
+    const caps = this.acpCaps?._meta?.antigravity?.systemPrompt
+    if (caps?.append !== true) return
+
+    const oldId = this.nativeId
+    const oldGeneration = this.generation
+    const oldCompactionId = this.appliedCompactionId
+    const oldPrevious = this.previousNativeIds
+    const oldOptions = this.configOptions
+    let candidateId
     try {
-      await this._closeAcp()
-      const overlay = this._buildOverlay()
-      const executable = await this._resolveExecutable()
-      const result = await compactNativeSession({
-        executable,
-        cwd: this.cwd,
-        geminiDir: this.config.acp.geminiDir,
-        agent: overlay?.agentName,
+      signal.throwIfAborted()
+      const append = nativeCheckpointAppend(checkpoint)
+      const cwd = this.launchPolicy.cwd
+      const overlay = this._buildOverlay(cwd)
+      const candidate = await conn.request('session/new', {
+        cwd,
         mcpServers: overlay?.acpMcpServers ?? [],
-        oldNativeId,
-        records: transcript.records,
-        thresholdTokens: this.policy.compactor.thresholdTokens,
-        maxDigestChars: this.policy.compactor.maxDigestChars,
-        tailTurns: this.policy.compactor.tailTurns,
-        timeoutMs: this.policy.compactor.timeoutMs,
-        connect: this.connect,
-        sandbox: this.config.permission.sandbox,
-      })
-      // Atomic commit ONLY after rotation succeeded!
-      this.previousNativeIds.push({
-        nativeId: oldNativeId,
-        rotatedAt: result.at,
-        generation: this.generation,
-        contextTokens: measured.contextTokens,
-      })
-      this.generation += 1
-      this.nativeId = result.newNativeId
-      this.compactions.push({
-        at: result.at,
-        generation: this.generation,
-        thresholdTokens: result.thresholdTokens,
-        contextTokens: measured.contextTokens,
-        digestChars: result.digestChars,
-        summaryChars: result.summaryChars,
-        truncated: result.truncated,
-        deniedTool: result.deniedTool,
-        wallSeconds: result.wallSeconds,
-      })
-      this._persistState()
-      // Notify DSH host session of post-compaction zero occupancy using standard request/context.
-      if (Number.isInteger(this._lastContextWindow) && this._lastContextWindow > 0) {
-        try {
-          this.session.append('request/context', {
-            provider: this._selectedModel.provider,
-            model: this._selectedModel.model,
-            contextWindow: this._lastContextWindow,
-            usedTokens: 0,
-          })
-        } catch { /* ignore if schema differs */ }
+        _meta: { antigravity: { systemPrompt: { append } } },
+      }, 30_000)
+      if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) {
+        throw new Error('AGY did not return a distinct rebind candidate')
       }
-      return result
-    } catch (err) {
-      // Rollback: keep oldNativeId untouched so no context is ever lost.
-      this.nativeId = oldNativeId
+      candidateId = candidate.sessionId
+      signal.throwIfAborted()
+      const options = normalizeConfigOptions(candidate.configOptions, candidate.modes)
+      await this._syncModelToLiveAcp(conn, candidateId, options, { strict: true })
+      signal.throwIfAborted()
+      if (this.conn !== conn || this.disposed) throw new Error('AGY disconnected during rebind')
+
+      this.nativeId = candidateId
+      this.generation = oldGeneration + 1
+      this.appliedCompactionId = checkpoint.id
+      this.previousNativeIds = [...oldPrevious, { nativeId: oldId, generation: oldGeneration, compactionId: checkpoint.id }]
+      this.configOptions = options
       this._persistState()
-      return { error: err?.message ?? String(err) }
-    } finally {
-      this.compacting = false
+      // Closing the old ACP handle does not delete its persisted conversation.
+      try { await conn.request('session/close', { sessionId: oldId }, 3_000) } catch { /* inert historic session */ }
+    } catch {
+      this.nativeId = oldId
+      this.generation = oldGeneration
+      this.appliedCompactionId = oldCompactionId
+      this.previousNativeIds = oldPrevious
+      this.configOptions = oldOptions
+      if (candidateId) {
+        try { await conn.request('session/close', { sessionId: candidateId }, 3_000) } catch { /* disconnect */ }
+      }
     }
   }
 
-  async compactNow() {
-    if (this.status === 'running' || this.compacting) {
-      throw new Error('agy2dsh: cannot compact while turn is active')
+  _nativeHasRunningTasks() {
+    return inspectNativeBackgroundTasks(this.nativeId, this.config.acp.geminiDir).some((task) => task.status === 'running')
+  }
+
+  async _considerDshCompaction(signal) {
+    if (!this.policy.compactor.enabled || signal.aborted ||
+        this.pendingPermissions.size !== 0 || this.pendingQuestions.size !== 0) return
+    const engine = this._service('agentPresets')?.serviceFor?.(this, 'compaction') ?? this._service('compaction')
+    if (!engine || this._nativeHasRunningTasks() ||
+        this.acpCaps?._meta?.antigravity?.systemPrompt?.append !== true) return
+    try {
+      await engine.compactIfNeeded(this, 'pressure', signal)
+    } catch (error) {
+      if (!signal.aborted) this.rootCtx?.get?.('logger')?.warn?.('agy2dsh: DSH compaction did not complete: %s', error?.message ?? 'unknown error')
     }
-    if (!this.policy.compactor.enabled) {
-      throw new Error('agy2dsh: external compactor is disabled (mode is "native")')
-    }
-    return await this._maybeRunExternalCompaction({ force: true })
   }
 
   async dispose() {

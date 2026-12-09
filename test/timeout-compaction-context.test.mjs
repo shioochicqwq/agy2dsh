@@ -85,140 +85,42 @@ test('agy-acp.mjs: normal prompt survives >30min silence while ordinary RPCs, ex
   }
 })
 
-test('AgyAcpAgent: AGY Native baseline omits AGY_CLI_AUTO_COMPACT_OVERRIDE; external mode passes 100%, uses null prompt timeout, and emits real 0 post-compaction context', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'agy2dsh-tcc-'))
-  try {
-    const geminiDir = join(root, 'gemini')
-    mkdirSync(geminiDir, { recursive: true })
-    const stateStore = new AgyStateStore(join(root, 'state.json'))
-    const connectCalls = []
-    const promptTimeouts = []
-    let rotationNum = 0
-
-    const fakeConnect = ({ extraEnv, onUpdate }) => {
-      connectCalls.push({ extraEnv })
-      let nativeId
-      return {
-        request(method, params, timeout, opts) {
-          if (method === 'initialize') {
-            return Promise.resolve({
-              protocolVersion: 1,
-              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
-              agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
-            })
-          }
-          if (method === 'session/new') {
-            nativeId = `nat-${++rotationNum}`
-            return Promise.resolve({ sessionId: nativeId, configOptions: [] })
-          }
-          if (method === 'session/close') return Promise.resolve({})
-          if (method === 'session/prompt') {
-            promptTimeouts.push({ timeout, opts })
-            if (rotationNum === 3) {
-              // Summarizer turn
-              const summary = [
-                '## Primary Request and Intent',
-                '- Validate external compaction reset and native threshold override.',
-                '## Key Technical Concepts',
-                '- Preserve AGY Native baseline when external compaction is disabled.',
-                '## Files and Code',
-                '- src/dsh-plugin/acp-agent.mjs',
-                '## Errors and Fixes',
-                '- (none)',
-                '## Pending Jobs',
-                '- (none)',
-                '## Current Work',
-                '- Compaction checkpoint test.',
-                '## Next Step',
-                '- Done.',
-                '## Critical Context',
-                '- Zero occupancy emitted via request/context.',
-              ].join('\n')
-              onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: summary } } })
-              return Promise.resolve({ stopReason: 'end_turn' })
-            }
-            if (rotationNum === 4) {
-              onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ready.' } } })
-              return Promise.resolve({ stopReason: 'end_turn' })
-            }
-            onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'usage_update', used: 0, size: 1048576 } })
-            onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 } })
-            onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello.' } } })
-            const tDir = agyTranscriptDir(nativeId, geminiDir)
-            mkdirSync(tDir, { recursive: true })
-            writeFileSync(join(tDir, 'transcript.jsonl'), [
-              JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>Hi</USER_REQUEST>' }),
-              JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Hello.', input_tokens: 4000, cache_read_tokens: 8000, output_tokens: 20 }),
-            ].join('\n') + '\n')
-            return Promise.resolve({ stopReason: 'end_turn' })
-          }
-          return Promise.reject(new Error(`unexpected ${method}`))
-        },
-        notify() {},
-        respond() {},
-        close() {},
-        shutdown() { return Promise.resolve() },
-      }
+test('AGY Native gets the best-effort internal compaction hint; E2 stays frozen', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-compact-hint-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const [presetId, expected] of [['agy-native', { AGY_CLI_AUTO_COMPACT_OVERRIDE: '100%' }], ['agy-optimized-e2', undefined]]) {
+    const events = []
+    const session = {
+      id: presetId, header: { cwd: root }, snapshotEvents: () => events,
+      append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event },
     }
-
-    const makeSession = (id) => {
-      const appended = []
-      return {
-        id,
-        header: { cwd: root },
-        appended,
-        snapshotEvents: () => appended,
-        append(type, data) {
-          const ev = { seq: appended.length + 1, type, data }
-          appended.push(ev)
-          return ev
-        },
-      }
-    }
-
-    // 1) AGY Native default baseline (compactor.mode = 'native'): NO override injected!
-    const nativeSession = makeSession('sess-native')
-    const nativeAgent = new AgyAcpAgent({
-      ctx: { get: () => undefined },
-      agentCtx: {},
-      session: nativeSession,
-      config: normalizeConfig({ acp: { executable: '/fake/agy', geminiDir } }),
-      stateStore,
-      presetId: 'agy-native',
-      connect: fakeConnect,
+    let extraEnv
+    const agent = new AgyAcpAgent({
+      ctx: { get: () => undefined }, session, presetId,
+      config: normalizeConfig({ acp: { geminiDir: root, executable: '/nonexistent' } }),
+      stateStore: new AgyStateStore(join(root, 'state')),
+      connect(opts) {
+        extraEnv = opts.extraEnv
+        return {
+          async request(method, params, timeout) {
+            if (method === 'initialize') return { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' } }
+            if (method === 'session/new') return { sessionId: 'native-id' }
+            if (method === 'session/prompt') {
+              assert.equal(timeout, null)
+              opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 } })
+              return { stopReason: 'end_turn' }
+            }
+          },
+          async shutdown() {},
+          notify() {},
+        }
+      },
     })
-    nativeAgent.send('hello')
-    await nativeAgent.whenIdle()
-    assert.equal(connectCalls[0].extraEnv, undefined, 'AGY Native baseline must not inject AGY_CLI_AUTO_COMPACT_OVERRIDE')
-    assert.deepEqual(promptTimeouts[0], { timeout: null, opts: { resetOnActivity: false } })
-    const nativeCtxEvents = nativeSession.appended.filter((e) => e.type === 'request/context')
-    assert.equal(nativeCtxEvents[0].data.usedTokens, 0, 'real 0 usage_update is recorded in request/context')
-    assert.equal(nativeCtxEvents[1].data.usedTokens, 12000)
-    await nativeAgent.dispose()
-
-    // 2) External compactor enabled: passes AGY_CLI_AUTO_COMPACT_OVERRIDE='100%' and resets request/context to 0 after compaction!
-    const extSession = makeSession('sess-external')
-    const extAgent = new AgyAcpAgent({
-      ctx: { get: () => undefined },
-      agentCtx: {},
-      session: extSession,
-      config: normalizeConfig({
-        acp: { executable: '/fake/agy', geminiDir },
-        compactor: { mode: 'external', thresholdTokens: 10_000 },
-      }),
-      stateStore,
-      presetId: 'agy-native',
-      connect: fakeConnect,
-    })
-    extAgent.send('compact me')
-    await extAgent.whenIdle()
-    assert.deepEqual(connectCalls[1].extraEnv, { AGY_CLI_AUTO_COMPACT_OVERRIDE: '100%' })
-    const extCtxEvents = extSession.appended.filter((e) => e.type === 'request/context')
-    assert.equal(extCtxEvents.at(-1).data.usedTokens, 0, 'post-compaction emits standard DSH request/context reset with usedTokens: 0')
-    assert.equal(extCtxEvents.at(-1).data.contextWindow, 1048576)
-    await extAgent.dispose()
-  } finally {
-    rmSync(root, { recursive: true, force: true })
+    agent.send('Hello')
+    await agent.whenIdle()
+    assert.deepEqual(extraEnv, expected)
+    assert.equal(events.findLast((e) => e.type === 'request/context')?.data.usedTokens, 12000)
+    await agent.dispose()
   }
 })
 

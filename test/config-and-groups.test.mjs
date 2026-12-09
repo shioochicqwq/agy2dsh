@@ -76,29 +76,20 @@ test('Frozen E2 is strictly E2 (never E4) and clearly labeled Experimental', () 
   assert.ok(!md.includes('exec_command'))
 })
 
-test('orthogonal config distinguishes AGY Native pure baseline vs explicit overrides', () => {
-  const cfg = normalizeConfig()
+test('product modes share DSH compaction while the E2 control stays frozen', () => {
+  const cfg = normalizeConfig({ compactor: {
+    summarizationProvider: 'deepseek', summarizationModel: 'deepseek-flash',
+  } })
   assert.equal(cfg.dshPinnedVersion, DSH_PINNED_VERSION)
-  assert.equal(cfg.dshPinnedVersion, '0.2.3-alpha.3')
-
-  const pure = resolveEffectiveSessionPolicy(cfg, { presetId: 'agy-native' })
-  assert.equal(pure.baseline.isPureNativeBaseline, true)
-  assert.deepEqual(pure.baseline.explicitOverrides, [])
-  assert.equal(pure.compactor.mode, 'native')
-  assert.equal(pure.compactor.enabled, false)
-  assert.equal(pure.permissionPreset, 'workspace-write')
-
-  const overridden = resolveEffectiveSessionPolicy(cfg, {
-    presetId: 'agy-native',
-    compactorMode: 'external',
-    permissionPreset: 'danger-full-access',
-  })
-  assert.equal(overridden.baseline.isPureNativeBaseline, false)
-  assert.deepEqual(overridden.baseline.explicitOverrides, [
-    'compactor:external',
-    'permission:danger-full-access',
-  ])
-  assert.equal(overridden.compactor.enabled, true)
+  assert.equal(cfg.compactor.summarizationProvider, 'deepseek')
+  assert.equal(cfg.compactor.summarizationModel, 'deepseek-flash')
+  for (const presetId of ['agy-native', 'standard', 'agy-optimized-preview']) {
+    assert.equal(resolveEffectiveSessionPolicy(cfg, { presetId }).compactor.mode, 'dsh')
+  }
+  const frozen = resolveEffectiveSessionPolicy(cfg, { presetId: 'agy-optimized-e2' })
+  assert.equal(frozen.compactor.mode, 'frozen-native')
+  assert.equal(frozen.compactor.enabled, false)
+  assert.equal(frozen.compactor.nativeAutoCompactOverride, '')
 })
 
 test('parsePresetId resolves canonical IDs and shorthands cleanly', () => {

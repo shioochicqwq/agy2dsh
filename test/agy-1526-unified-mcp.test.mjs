@@ -415,7 +415,7 @@ test('createAgyLlmAdapter reads optional Cordis services via ctx.get() without t
   assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'strict-ok')
   const byName = new Map((capturedOptions?.tools ?? []).map((t) => [t.name, t]))
   assert.equal(byName.get('read')?.deferLoading, undefined)
-  assert.equal(byName.get('web_search')?.deferLoading, true, 'Standard preset defers known non-core builtin')
+  assert.equal(byName.get('web_search')?.deferLoading, undefined, 'tool name alone does not identify the registering plugin')
   assert.equal(byName.get('plugin_deferred')?.deferLoading, true, 'Registry deferLoading rehydrated via ctx.get("tools")')
   adapter.close?.()
 })

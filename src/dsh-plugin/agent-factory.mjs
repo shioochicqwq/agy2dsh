@@ -20,7 +20,7 @@ import { createRequire } from 'node:module'
 import { AgyAcpAgent } from './acp-agent.mjs'
 import { AgyStateStore } from '../acp/state-store.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
-import { AGY_PROVIDER_ID, normalizeConfig } from '../config.mjs'
+import { AGY_PROVIDER_ID, resolveSharedConfig } from '../config.mjs'
 import { getPresetDescriptor } from '../harness-groups.mjs'
 
 export const name = 'agy2dsh-agent-factory'
@@ -69,7 +69,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
   connect = openAgyAcp,
   emitAgentEvent,
 } = {}) {
-  const config = normalizeConfig(rawConfig)
+  const config = resolveSharedConfig(ctx, rawConfig)
   const store = stateStore ?? new AgyStateStore(config.stateFile)
   const liveAgyAgents = new Map()
   const resolveNative = async () => {
@@ -102,7 +102,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
       agentCtx: ownerCtx,
       session,
       options: agentOptions,
-      config,
+      config: resolveSharedConfig(ctx, rawConfig),
       stateStore: store,
       presetId,
       connect,
