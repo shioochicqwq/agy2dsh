@@ -68,6 +68,8 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     DSH_HOME: dshHome,
     DSH_TELEMETRY_DISABLED: '1',
     AGY2DSH_DISABLE_LIVE_PROBE: '1',
+    AGY2DSH_WEB_ACTIONS: '',
+    AGY2DSH_WEB_ACTION_ORIGIN: '',
   }
 
   const runDsh = (args) => execFileSync(process.execPath, [ALPHA3_BIN, ...args], {
@@ -160,6 +162,20 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       assert.ok(authCookie, `expected dsh-auth-* cookie, got ${JSON.stringify(setCookies)}`)
 
       const base = `http://127.0.0.1:${port}`
+      const hostPath = `${base}/agy2dsh/host-actions`
+      const statusHeaders = { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', Origin: base }
+      const noCookie = await httpRequest(hostPath, { method: 'POST', headers: statusHeaders, body: '{"action":"status"}' })
+      assert.notEqual(noCookie.status, 200, 'host diagnostics are inside the DSH connection authentication fence')
+      const hostStatus = await httpRequest(hostPath, { method: 'POST',
+        headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"status"}' })
+      assert.equal(hostStatus.status, 200, 'enabled bundle exposes the authenticated diagnostics endpoint')
+      const safeStatus = JSON.parse(hostStatus.body)
+      assert.deepEqual(Object.keys(safeStatus).sort(), ['actions', 'auth', 'binary', 'mcp', 'ok'])
+      assert.deepEqual(Object.keys(safeStatus.binary).sort(), ['found', 'source', 'version'])
+      assert.deepEqual(safeStatus.actions, { install: false, update: false, login: false })
+      const refusedInstall = await httpRequest(hostPath, { method: 'POST',
+        headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"install"}' })
+      assert.equal(refusedInstall.status, 403, 'no mutation is allowed without an explicit host opt-in')
       let rpcSeq = 0
       const rpc = async (endpoint, args = {}) => {
         const rpcId = `dshgo-test-${++rpcSeq}`
