@@ -9,6 +9,7 @@ import { installStandardToolOrigins } from './dsh-native/standard-tool-origins.m
  * remote compatibility into one installable DSH bundle.
  */
 import { createRequire } from 'node:module'
+import { createHostActionHandler, HOST_ACTION_PATH } from './webui/host-actions.mjs'
 import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
 import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, parsePresetId, isAgyManagedPresetId } from './harness-groups.mjs'
@@ -73,6 +74,21 @@ export function apply(ctx, rawConfig = {}) {
     try {
       ctx.provide('agy2dsh', api)
     } catch { /* ignore if service key not declared */ }
+  }
+  if (typeof ctx?.inject === 'function') {
+    ctx.inject(['connection'], (wire) => {
+      const lifecycle = new AbortController()
+      wire.effect(() => () => lifecycle.abort())
+      const handle = createHostActionHandler(current)
+      wire.connection.fetch.register({
+        path: HOST_ACTION_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: (request) => handle(new Request(request, {
+          signal: AbortSignal.any([request.signal, lifecycle.signal]),
+        })),
+      })
+    })
   }
   return api
 }

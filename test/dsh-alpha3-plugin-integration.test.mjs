@@ -106,7 +106,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     }
 
     const standardRow = (yml) => yml.split('\n- id: preset-standard\n')[1]?.split('\n- ')[0]
-    assert.match(standardRow(dump) ?? '', /agy2dsh\/pi-edit/)
+    assert.match(standardRow(dump) ?? '', /agy2dsh\/profile-fs/)
     assert.match(standardRow(dump) ?? '', /id: skill-filesystem/)
     assert.match(standardRow(dump) ?? '', /id: planning/)
     const overlay = join(workDir, 'custom-standard.patch.yml')
@@ -121,7 +121,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     ].join('\n'))
     const siteOverride = standardRow(runDsh(['--profile', 'web', '--patch', overlay, '--dump-config']))
     assert.match(siteOverride ?? '', /name: ["']?Site-specific Standard/)
-    assert.doesNotMatch(siteOverride, /agy2dsh\/pi-edit|id: tool-fs/)
+    assert.doesNotMatch(siteOverride, /agy2dsh\/profile-fs|id: tool-fs/)
 
     // 4. Start real DSH 0.2.3-alpha.3 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
     const port = 34000 + Math.floor(Math.random() * 4000)

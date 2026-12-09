@@ -36,16 +36,11 @@ export function renderNativePresetPatch(webRoot) {
       if (!roster.includes(fsTool + '\n          - id:') || roster.split(fsTool).length !== 2) {
         throw new Error(`Unexpected tool-fs row: ${mode}`)
       }
-      roster = roster.replace(fsTool, [
-        fsTool,
-        '            config:',
-        '              edit: false',
-        // Only edit collides with Pi. Keep the upstream patch tool available.
-        '          - id: agy2dsh-pi-edit',
-        "            name: 'agy2dsh/pi-edit'",
-        '            config:',
-        '              maxBatchSize: 32',
-      ].join('\n'))
+      // The wrapper remounts the *same* stock plugin, selecting only its
+      // edit registration. DSH's applyPatch defaults from edit; pin it to the
+      // stock true value so Pi/external mode does not remove apply_patch.
+      roster = roster.replace(fsTool,
+        "          - id: tool-fs\n            name: 'agy2dsh/profile-fs'")
       builtinOverrides.push([
         `- id: preset-${mode}`,
         "  name: '@deepseek-ai/dsh-agent-preset'",

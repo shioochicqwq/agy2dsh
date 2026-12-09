@@ -179,13 +179,15 @@ async function withDirLock(lockPath, fn, { retries = 300, retryDelayMs = 100 } =
   }
 }
 
-async function downloadAndVerify(url, expectedSha512, fetchImpl, stallMs = DOWNLOAD_STALL_MS) {
+async function downloadAndVerify(url, expectedSha512, fetchImpl, stallMs = DOWNLOAD_STALL_MS, signal) {
   const stall = new AbortController()
   let timer = setTimeout(() => stall.abort(), stallMs)
   let received = 0
   let total = 0
   try {
-    const response = await fetchImpl(url.toString(), { signal: stall.signal })
+    const response = await fetchImpl(url.toString(), {
+      signal: signal ? AbortSignal.any([signal, stall.signal]) : stall.signal, redirect: 'error',
+    })
     if (!response.ok) throw new Error(`Antigravity CLI download failed: HTTP ${response.status}`)
     if (!response.body) throw new Error('Antigravity CLI download returned no body')
     total = Number(response.headers.get('content-length')) || 0
@@ -247,21 +249,24 @@ async function extractTarGzBinary(archiveBuf, destFile) {
  */
 export function updateAgyBinary(
   directory = defaultManagedBinDir(),
-  { fetchImpl = fetch, force = false, platform = process.platform, arch = process.arch, stallMs = DOWNLOAD_STALL_MS } = {},
+  { fetchImpl = fetch, force = false, platform = process.platform, arch = process.arch, stallMs = DOWNLOAD_STALL_MS, signal } = {},
 ) {
   const running = inFlight.get(directory)
   if (running) return running
   const op = (async () => {
     await fs.mkdir(directory, { recursive: true })
     return await withDirLock(path.join(directory, '.install.lock'), async () => {
+      signal?.throwIfAborted()
       const previous = await readInstallRecord(directory)
       if (!force && previous && Date.now() - previous.checkedAt < UPDATE_INTERVAL_MS) {
         const existing = releasePath(directory, previous.version, platform)
         if (isExecutable(existing)) return { path: existing, version: previous.version, installed: false }
       }
       const platformKey = await agyPlatformKey(platform, arch)
+      const manifestTimeout = AbortSignal.timeout(30_000)
       const manifestRes = await fetchImpl(`${AGY_MANIFEST_BASE_URL}/${platformKey}.json`, {
-        signal: AbortSignal.timeout(30_000),
+        signal: signal ? AbortSignal.any([signal, manifestTimeout]) : manifestTimeout,
+        redirect: 'error',
       })
       if (!manifestRes.ok) {
         throw new Error(`Antigravity CLI manifest request failed: HTTP ${manifestRes.status}`)
@@ -277,7 +282,8 @@ export function updateAgyBinary(
       const binary = releasePath(directory, manifest.version, platform)
       let downloaded = false
       if (!isExecutable(binary)) {
-        const payload = await downloadAndVerify(url, manifest.sha512, fetchImpl, stallMs)
+        const payload = await downloadAndVerify(url, manifest.sha512, fetchImpl, stallMs, signal)
+        signal?.throwIfAborted()
         await fs.mkdir(path.dirname(binary), { recursive: true })
         const staging = `${binary}.${randomUUID()}.tmp`
         try {
@@ -293,6 +299,7 @@ export function updateAgyBinary(
           await fs.rm(staging, { force: true }).catch(() => {})
         }
       }
+      signal?.throwIfAborted()
       const record = { version: manifest.version, checkedAt: Date.now() }
       const stagedRecord = path.join(directory, `install.${randomUUID()}.json`)
       try {
@@ -315,28 +322,29 @@ export async function inspectAgyBinary({
   executable,
   managedDir = defaultManagedBinDir(),
   env = process.env,
+  readVersion = true,
   homeDir = homedir(),
 } = {}) {
   const envOverride = env?.AGY_BIN || env?.PI_AGY_PATH
   if (typeof executable === 'string' && executable.trim()) {
     const resolved = findOnPath(executable.trim(), env?.PATH)
     if (resolved) {
-      return { found: true, source: 'config', path: resolved, version: readBinaryVersion(resolved) }
+      return { found: true, source: 'config', path: resolved, version: readVersion ? readBinaryVersion(resolved) : null }
     }
   }
   if (typeof envOverride === 'string' && envOverride.trim()) {
     const resolved = findOnPath(envOverride.trim(), env?.PATH)
     if (resolved) {
-      return { found: true, source: 'env', path: resolved, version: readBinaryVersion(resolved) }
+      return { found: true, source: 'env', path: resolved, version: readVersion ? readBinaryVersion(resolved) : null }
     }
   }
   const onPath = findOnPath('agy', env?.PATH)
   if (onPath) {
-    return { found: true, source: 'path', path: onPath, version: readBinaryVersion(onPath) }
+    return { found: true, source: 'path', path: onPath, version: readVersion ? readBinaryVersion(onPath) : null }
   }
   const localBin = path.join(homeDir, '.local', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy')
   if (isExecutable(localBin)) {
-    return { found: true, source: 'user-local', path: localBin, version: readBinaryVersion(localBin) }
+    return { found: true, source: 'user-local', path: localBin, version: readVersion ? readBinaryVersion(localBin) : null }
   }
   const record = await readInstallRecord(managedDir).catch(() => undefined)
   if (record) {

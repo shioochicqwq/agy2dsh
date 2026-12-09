@@ -15,7 +15,7 @@ import { isValidPermissionPreset } from './acp/agy-sandbox.mjs'
 import {
   NATIVE_COMPACT_MAX_OVERRIDE,
   isValidAutoCompactOverride,
-} from './acp/agy-compactor.mjs'
+} from './acp/agy-pressure-hint.mjs'
 import { DEFAULT_APP_DATA_DIR } from './acp/agy-auth.mjs'
 import { DSH_NATIVE_MODES, isValidPresetId, parsePresetId } from './harness-groups.mjs'
 
@@ -23,6 +23,7 @@ export const DSH_PINNED_VERSION = '0.2.3-alpha.3'
 export const AGY_PROVIDER_ID = 'antigravity-acp'
 
 export const PROGRESSIVE_DISCLOSURE_MODES = Object.freeze(['native', 'fallback'])
+export const FILE_EDIT_BACKENDS = Object.freeze(['pi', 'stock', 'external'])
 export const MCP_CHANNEL_MODES = Object.freeze(['auto', 'unified', 'dual'])
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -155,6 +156,10 @@ export function normalizeConfig(raw = {}) {
   return {
     dshPinnedVersion: DSH_PINNED_VERSION,
     defaultPreset,
+    enhancements: {
+      fileEditBackend: FILE_EDIT_BACKENDS.includes(input.enhancements?.fileEditBackend)
+        ? input.enhancements.fileEditBackend : 'pi',
+    },
     prompt: { identity: { enabled: input.prompt?.identity?.enabled !== false } },
     acp,
     permission,

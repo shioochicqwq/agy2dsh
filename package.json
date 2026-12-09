@@ -15,6 +15,7 @@
     "./bridge-host": "./src/acp/agy-bridge-host.mjs",
     "./binary": "./src/acp/agy-binary.mjs",
     "./auth": "./src/acp/agy-auth.mjs",
+    "./profile-fs": "./src/dsh-native/profile-fs.mjs",
     "./pi-edit": "./src/dsh-native/pi-edit-tool.mjs",
     "./prompt-compat": "./src/dsh-native/prompt-compat.mjs",
     "./progressive-tools": "./src/dsh-native/progressive-tools.mjs",
@@ -26,6 +27,10 @@
   "files": [
     "bin",
     "src",
+    "scripts",
+    "docs/host-actions.md",
+    "docs/research/dsh-go-local.md",
+    "docs/research/dsh-go-remote.md",
     "locale",
     "cordis.patch.yml",
     "README.md",

@@ -1,7 +1,6 @@
 /**
  * Atomic JSON state persistence mapping DSH Session IDs to AGY native ACP
- * sessions, harness group/mode, permission preset, and external compactor
- * rotation lineage.
+ * sessions, harness group/mode, permission preset, and ACP rotation lineage.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -62,7 +61,6 @@ export class AgyStateStore {
       createdAt: prev?.createdAt ?? now,
       generation: prev?.generation ?? 1,
       previousNativeIds: prev?.previousNativeIds ?? [],
-      compactions: prev?.compactions ?? [],
       ...prev,
       ...record,
       dshSessionId,

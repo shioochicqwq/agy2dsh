@@ -112,13 +112,7 @@
         name: '@deepseek-ai/dsh-tool-pwsh'
         disabled: !!js process.platform !== 'win32'
       - id: tool-fs
-        name: '@deepseek-ai/dsh-tool-fs'
-        config:
-          edit: false
-      - id: agy2dsh-pi-edit
-        name: 'agy2dsh/pi-edit'
-        config:
-          maxBatchSize: 32
+        name: 'agy2dsh/profile-fs'
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
@@ -250,13 +244,7 @@
         name: '@deepseek-ai/dsh-tool-pwsh'
         disabled: !!js process.platform !== 'win32'
       - id: tool-fs
-        name: '@deepseek-ai/dsh-tool-fs'
-        config:
-          edit: false
-      - id: agy2dsh-pi-edit
-        name: 'agy2dsh/pi-edit'
-        config:
-          maxBatchSize: 32
+        name: 'agy2dsh/profile-fs'
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
@@ -393,13 +381,7 @@
         name: '@deepseek-ai/dsh-tool-pwsh'
         disabled: !!js process.platform !== 'win32'
       - id: tool-fs
-        name: '@deepseek-ai/dsh-tool-fs'
-        config:
-          edit: false
-      - id: agy2dsh-pi-edit
-        name: 'agy2dsh/pi-edit'
-        config:
-          maxBatchSize: 32
+        name: 'agy2dsh/profile-fs'
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
@@ -534,13 +516,7 @@
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
           - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              edit: false
-          - id: agy2dsh-pi-edit
-            name: 'agy2dsh/pi-edit'
-            config:
-              maxBatchSize: 32
+            name: 'agy2dsh/profile-fs'
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -674,13 +650,7 @@
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
           - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              edit: false
-          - id: agy2dsh-pi-edit
-            name: 'agy2dsh/pi-edit'
-            config:
-              maxBatchSize: 32
+            name: 'agy2dsh/profile-fs'
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -895,13 +865,7 @@
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
           - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              edit: false
-          - id: agy2dsh-pi-edit
-            name: 'agy2dsh/pi-edit'
-            config:
-              maxBatchSize: 32
+            name: 'agy2dsh/profile-fs'
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:

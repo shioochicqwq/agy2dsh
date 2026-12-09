@@ -136,11 +136,11 @@ export async function probeAgyAuthMethods({ executable, geminiDir, connect = ope
 /**
  * Launch AGY's official interactive terminal Google login (`agy acp --login`).
  */
-export async function runNativeAgyLogin({ executable, geminiDir, spawnChild = spawn } = {}) {
+export async function runNativeAgyLogin({ executable, geminiDir, spawnChild = spawn, signal } = {}) {
   const bin = executable || (await resolveAgyBinary())
   const args = ['acp', '--login', ...(geminiDir ? ['--gemini-dir', geminiDir] : [])]
   return await new Promise((resolve, reject) => {
-    const child = spawnChild(bin, args, { stdio: 'inherit', shell: false })
+    const child = spawnChild(bin, args, { stdio: 'inherit', shell: false, ...(signal ? { signal } : {}) })
     child.once('error', reject)
     child.once('close', (code) => {
       if (code === 0) resolve({ ok: true, code: 0 })

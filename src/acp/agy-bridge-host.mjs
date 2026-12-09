@@ -31,7 +31,7 @@ import {
   resolveAgyBinary,
   supportsNativePerToolMcpEagerness,
 } from './agy-binary.mjs'
-import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-compactor.mjs'
+import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-pressure-hint.mjs'
 import {
   conversationStorePath,
   deleteConversation,

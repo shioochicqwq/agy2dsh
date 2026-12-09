@@ -128,7 +128,6 @@ export class AgyAcpAgent {
     this.launchPolicy = undefined
     this.generation = saved?.generation || 1
     this.previousNativeIds = Array.isArray(saved?.previousNativeIds) ? [...saved.previousNativeIds] : []
-    this.compactions = Array.isArray(saved?.compactions) ? [...saved.compactions] : []
     this.cwd = session.header?.cwd || saved?.cwd || process.cwd()
 
     this.status = 'idle'
@@ -141,7 +140,6 @@ export class AgyAcpAgent {
     this.activeAbort = null
     this.activeTurnPromise = null
     this.maintenancePromise = null
-    this.compacting = false
     this.disposed = false
     this.pendingPermissions = new Map()
     this.pendingQuestions = new Map()
@@ -238,10 +236,8 @@ export class AgyAcpAgent {
       experimental: this.policy.experimental,
       permissionPreset: this.policy.permissionPreset,
       appliedCompactionId: this.appliedCompactionId,
-      compactorMode: this.policy.compactor.mode,
       generation: this.generation,
       previousNativeIds: this.previousNativeIds,
-      compactions: this.compactions,
       cwd: this.cwd,
     })
   }
@@ -372,7 +368,7 @@ export class AgyAcpAgent {
     if (nextPreset === 'read-only' && this.config.permission.sandbox.enabled !== true) {
       throw new Error('agy2dsh: read-only requires permission.sandbox.enabled = true (bubblewrap)')
     }
-    if (this.status === 'running' || this.compacting) {
+    if (this.status === 'running' || this.maintenancePromise) {
       throw new Error('agy2dsh: cannot change permission preset while session is active')
     }
     const prevPreset = this.policy.permissionPreset

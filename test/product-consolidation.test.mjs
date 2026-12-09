@@ -55,7 +55,7 @@ test('the installed upstream preset sources regenerate the checked-in patch exac
     assert.match(canonical, /id: skill-filesystem\b/)
     assert.match(canonical, /id: tool-schedule\b/)
     assert.doesNotMatch(canonical, /applyPatch: false/)
-    assert.equal((canonical.match(/- id: agy2dsh-pi-edit\b/g) ?? []).length, 1)
+    assert.equal((canonical.match(/agy2dsh\/profile-fs/g) ?? []).length, 1)
   }
   assert.doesNotMatch(yml, /^- id: preset-minimal$/m)
   assert.match(yml, /State is persistent across command calls/)

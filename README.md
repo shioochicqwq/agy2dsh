@@ -16,13 +16,17 @@
 | AGY Optimized | `agy-optimized-preview` | AGY 循环加候选提示词和工具；不宣称优于原版 | 同 AGY Native |
 | 实验对照 | `agy-optimized-e2` 等 | 不作为正式产品模式；E2 实验源码冻结 | 不以产品策略改写对照条件 |
 
-**升级与第三方插件。** 新会话用原生四个 ID（继续使用 DSH 自带本地化与模型默认值）。旧 `agy-dsh-*` 会话通过带有 Legacy 标识的兼容项续用，不迁移、不改写会话或现场桥接白名单。部署时，如独立桥接白名单需创建原生模式会话，再由管理员加入对应原生 ID。本分支未改任何现场配置。Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。如自定义列表已挂同名 `edit`，请只保留一个实现（去掉 `agy2dsh-pi-edit`，或换回上游 tool-fs 的 edit）；第三方 preset 无需改动。alpha.3 的公开工具接口不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
+**升级与第三方插件。** 新会话用原生四个 ID（继续使用 DSH 自带本地化与模型默认值）。旧 `agy-dsh-*` 会话通过带有 Legacy 标识的兼容项续用，不迁移、不改写会话或现场桥接白名单。部署时，如独立桥接白名单需创建原生模式会话，再由管理员加入对应原生 ID。本分支未改任何现场配置。Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。同作用域已有同名 `edit` 时，在设置选择 **第三方 edit**，重载配置后由该插件独立注册；也可选 Pi 或 DSH 原生。三种模式均保留 stock `apply_patch`，Minimal 与独立第三方预设不变。alpha.3 的公开工具接口不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
 
 **模型身份。** 仅在 DSH 经 `antigravity-acp` 调用 Gemini 主会话时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider/模型、辅助调用或 AGY Native；可在统一插件配置的 `prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
 
 **AGY Native artifacts。** 只读取当前 ACP 会话 UUID 目录下 `userFacing: true` 的 `.md` + `.md.metadata.json`。轮次内检查变化，把有界 Markdown 快照送进 DSH 原生附件与交付卡，不上传其他会话文件、直接发布可变原始路径或改写 AGY 文件。计划评审复用 DSH 的 `plan-review`；仅在当前会话收到可辨认的原生 `exit_plan_mode` 权限请求时，把明确批准翻译成 AGY 的一次性选项。缺少 UI、计划变更或请求无法关联时不批准。纯预览不是批准，HTML、自定义评论线协议和原生 ACP 模式切换均不模拟。真实版本是否发出匹配的评审请求，仍须实机、不耗推理的握手探测，以及恢复额度后的计划实测验证。
 
 ---
+
+## 官方 WebUI 设置
+
+在 DSH Web 的已安装插件列表打开 **Antigravity 适配器**。页面显示宿主 CLI 安装状态、可用版本、本机 Google 登录状态和预计 MCP 通道；压缩模型沿用 DSH 模型目录。Pi / 原生 / 第三方 edit 选择需重载配置，独立第三方预设仍各自管理。管理安装、更新和交互登录默认关闭，需宿主明确授予动作和浏览器 Origin；没有交互式宿主终端时只能在宿主终端发起官方登录。详情见[宿主管理与安全边界](docs/host-actions.md)。
 
 ## AGY 二进制管理、原生 Google 登录与会话一致性
 
@@ -120,7 +124,7 @@ dsh plugin --profile web remove agy2dsh
 ## 已知限制与不适用边界（诚实标注）
 
 1. **版本锁定**：目标及离线测试为 `@deepseek-ai/dsh@0.2.3-alpha.3`；不承诺兼容 `0.2.3-alpha.2` 或未来版本。
-2. **AGY 内部压缩无法通过 ACP 关闭**：`agy 1.5.25` 未暴露禁用其内部自动压缩的 CLI 参数或 `session/set_config_option` 开关。DSH 生态路径通过 DSH `ctx.compaction`（建议将 DSH 压缩阈值设为低于 AGY 内部阈值）优先触发宿主压缩并在下一轮自动轮换新原生会话，但无法从协议层保证 AGY 永不触发自身压缩。
+2. **AGY 内部压缩仍不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Preview 由 DSH 计量可见历史并决定压缩，只有 ACP 显式支持附加上下文且候选会话准备成功才换绑。条件不满足会保留原 ID，不伪造上下文占用。
 3. **低版本回退才需 `nc`（netcat）**：AGY `>= 1.5.26` 走单通道 `dsh-tools` stdio 桥，**不再需要 `nc` 或 `--ide-mcp-port`**；仅 AGY `< 1.5.26` 或显式 `acp.mcpChannelMode: 'dual'` 时才依赖 `PATH` 中的 `nc`。
 4. **不能通用兼容的插件类型（DSH alpha.3 / ACP 边界）**：
    - 直接假设底层 provider 是原生 HTTP SDK（如拦截 `fetch`、强依赖 OpenAI/Anthropic 专属 wire 字段或 vendor-specific `providerOptions` / `toolUpdate: 'addition-only'` wire 协议）的插件；
