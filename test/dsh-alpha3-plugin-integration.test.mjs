@@ -22,6 +22,8 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import http from 'node:http'
+import {verifyWebSettings} from './fixtures/verify-web-settings.mjs'
+import {captureWebSettings} from './fixtures/capture-web-settings.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const ALPHA3_BIN = [
@@ -178,6 +180,9 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         const envelope = JSON.parse(res.body)
         return { status: res.status, rpcId, envelope, result: envelope?.result }
       }
+
+      await verifyWebSettings({rpc,httpRequest,base,authCookie})
+      await captureWebSettings({base,authCookie})
 
       // Verify exact ccch1mneyyy/dsh-Go server-response envelope on session/list
       const listed = await rpc('session/list', { _request: {} })

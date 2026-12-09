@@ -23,7 +23,11 @@ export async function captureWebSettings({base,authCookie}) {
     pending.set(id,v=>{clearTimeout(alarm);v.error?reject(new Error(method+': '+v.error.message)):resolve(v.result)})
     child.stdio[3].write(JSON.stringify({id,method,params,...target?{sessionId:target}:{}})+'\0')
   })
-  const evaluate=async expression=>(await rpc('Runtime.evaluate',{expression,returnByValue:true})).result.value
+  const evaluate=async expression=>{
+    const result=await rpc('Runtime.evaluate',{expression,returnByValue:true})
+    if(result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description??result.exceptionDetails.text)
+    return result.result.value
+  }
   async function until(expr,label){
     for(let i=0;i<90;i++){if(await evaluate(expr))return;await new Promise(r=>setTimeout(r,200))}
     throw Error(label+'; visible controls: '+await evaluate("Array.from(document.querySelectorAll('button')).filter(x=>x.offsetWidth).map(x=>(x.getAttribute('aria-label')||x.innerText||x.title)).slice(0,35).join('|')"))
@@ -38,16 +42,22 @@ export async function captureWebSettings({base,authCookie}) {
     const click=(sel)=>`(()=>{let el=document.querySelector(${JSON.stringify(sel)});if(!el)return false;el.click();return true})()`
     await until(`(()=>{const b=[...document.querySelectorAll('button,[role=button]')].find(e=>e.offsetWidth&&[e.innerText,e.title,e.getAttribute('aria-label')].some(s=>/^(Plugins|插件)$/i.test(s?.trim())));if(b){b.click();return true}return false})()`,'Plugins sidebar entry')
     await until(click('[data-plugin-package="agy2dsh"] button:not([role="switch"])'),'Installed bundle card')
-    await until("document.querySelector('[data-plugin-detail=\"agy2dsh\"] [role=switch]')",'Actual bundle settings switch')
+    await until("!!document.querySelector('[data-plugin-detail=\"agy2dsh\"] [data-plugin-config] [role=switch]')",'Actual bundle settings switch')
+    const dismiss=`(()=>{const b=[...document.querySelectorAll('button')].find(e=>e.offsetWidth&&/^(Continue|继续)$/.test(e.innerText.trim())); if(b)b.click(); return true})()`
+    await evaluate(dismiss)
     await mkdir(out,{recursive:true})
-    const screenshot=async name=>{await new Promise(r=>setTimeout(r,350));const shot=await rpc('Page.captureScreenshot',{format:'png'});await writeFile(join(out,name),Buffer.from(shot.data,'base64'))}
-    await evaluate("document.querySelector('[data-plugin-detail=\"agy2dsh\"] [role=switch]').closest('[data-plugin-config]').scrollIntoView({block:'center'})")
+    const screenshot=async name=>{
+      await new Promise(r=>setTimeout(r,3300))
+      await evaluate("document.querySelector('[data-plugin-detail=\"agy2dsh\"] [data-plugin-config] [role=switch]').closest('[data-plugin-config]').scrollIntoView({block:'start',behavior:'instant'})")
+      const shot=await rpc('Page.captureScreenshot',{format:'png'});await writeFile(join(out,name),Buffer.from(shot.data,'base64'))}
     await screenshot('settings-desktop.png')
     const select='[data-plugin-config] [role=switch]'
     const before=await evaluate('document.querySelector('+JSON.stringify(select)+').getAttribute("aria-checked")')
     await evaluate(click(select));assert.notEqual(await evaluate('document.querySelector('+JSON.stringify(select)+').getAttribute("aria-checked")'),before)
     await evaluate(click(select)) // no durable mutation in the visual smoke
     await rpc('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true})
+    await evaluate(dismiss)
+    await evaluate("document.querySelector('[data-plugin-detail=\"agy2dsh\"] [data-plugin-config] [role=switch]').closest('[data-plugin-config]').scrollIntoView({block:'start'})")
     await screenshot('settings-mobile.png')
   }finally{
     child.kill('SIGKILL');await exited

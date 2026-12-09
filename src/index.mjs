@@ -7,6 +7,8 @@
  * OMP-referenced DSH permission presets, and unmodified upstream `dsh-Go`
  * remote compatibility into one installable DSH bundle.
  */
+import { createRequire } from 'node:module'
+import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
 import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, parsePresetId, isAgyManagedPresetId } from './harness-groups.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
@@ -16,25 +18,37 @@ import { inspectDshGoCompatibility, UPSTREAM_DSH_GO } from './dsh-plugin/remote-
 
 export const name = 'agy2dsh'
 export const inject = []
+// Use the running DSH's Schema and volatile-value implementation; preserve
+// optional standalone/test imports when DSH isn't installed.
+function loadHostSchema() {
+  for (const anchor of [import.meta.url, process.argv[1]].filter(Boolean)) {
+    try { return createRequire(anchor)('@deepseek-ai/schemastery') } catch (error) {
+      if (error?.code !== 'MODULE_NOT_FOUND' && error?.code !== 'ERR_INVALID_ARG_VALUE') throw error
+    }
+  }
+}
+const schema = loadHostSchema()
+export const Config = schema && settingsSchema(schema)
 
 export function apply(ctx, rawConfig = {}) {
-  const config = normalizeConfig(rawConfig)
-  const stateStore = new AgyStateStore(config.stateFile)
+  const current = () => normalizeConfig(readSettings(rawConfig))
+  const stateStore = new AgyStateStore(current().stateFile)
 
   const api = {
     version: '0.2.0',
     dshPinnedVersion: DSH_PINNED_VERSION,
     providerId: AGY_PROVIDER_ID,
-    config,
+    get config() { return current() },
     stateStore,
     groups: HARNESS_GROUPS,
     dshNativeModes: DSH_NATIVE_MODES,
     presets: ALL_PRESETS,
-    resolveSessionPolicy: (opts) => resolveEffectiveSessionPolicy(config, opts),
+    resolveSessionPolicy: (opts) => resolveEffectiveSessionPolicy(current(), opts),
     remoteCompatibility: () => inspectDshGoCompatibility(ctx),
-    inspectBinary: () => inspectAgyBinary({ executable: config.acp.executable }),
-    inspectAuth: () => inspectAgyAuth({ geminiDir: config.acp.geminiDir, appDataDir: config.acp.appDataDir }),
+    inspectBinary: () => inspectAgyBinary({ executable: current().acp.executable }),
+    inspectAuth: () => { const { geminiDir, appDataDir } = current().acp; return inspectAgyAuth({ geminiDir, appDataDir }) },
     status() {
+      const config = current()
       return {
         version: '0.2.0',
         dshPinnedVersion: DSH_PINNED_VERSION,
