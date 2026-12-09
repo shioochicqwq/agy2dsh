@@ -1,0 +1,377 @@
+/**
+ * Real @deepseek-ai/dsh@0.2.3-alpha.3 integration & unmodified dsh-Go wire
+ * protocol smoke test.
+ *
+ * Uses an isolated temporary DSH_HOME so it NEVER touches the host's live
+ * ~/.dsh profiles or running services:
+ *   1. Packs agy2dsh (`npm pack`) into a real installable tarball.
+ *   2. Installs it via real `dsh plugin --profile web add <tgz>` on 0.2.3-alpha.3.
+ *   3. Verifies `dsh --profile web --dump-config` loads all 3 harness groups,
+ *      `includeHarnessIdentity: false`, `fs-observation-policy.disabled: true`,
+ *      and `agy2dsh/agent-factory`.
+ *   4. Boots real `dsh web` (0.2.3-alpha.3) on loopback, performs exact
+ *      `ccch1mneyyy/dsh-Go` (`packages/dsh_client`) auth cookie login +
+ *      Typert Remote HTTP RPC calls (`session/list`, `session/create` across
+ *      AGY Native / DSH Native / Experimental E2 presets, model catalog check).
+ *   5. Uninstalls cleanly via real `dsh plugin --profile web remove agy2dsh`.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import http from 'node:http'
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const ALPHA3_BIN = [
+  process.env.AGY2DSH_DSH_ALPHA3_DIR,
+  join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
+  join(homedir(), '.cache/agy2dsh-dsh-alpha3'),
+]
+  .filter(Boolean)
+  .map((dir) => join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+  .find((p) => existsSync(p)) ?? join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app/node_modules/@deepseek-ai/dsh/lib/bin.js')
+
+function httpRequest(url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+      })
+    })
+    req.on('error', reject)
+    if (body !== undefined) req.write(body)
+    req.end()
+  })
+}
+
+test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: 120_000 }, async (t) => {
+  if (!existsSync(ALPHA3_BIN)) {
+    t.skip(`DSH 0.2.3-alpha.3 runtime not staged at ${ALPHA3_BIN}`)
+    return
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), 'agy2dsh-alpha3-e2e-'))
+  const dshHome = join(workDir, 'dsh-home')
+  const packDir = join(workDir, 'pack')
+  const env = {
+    ...process.env,
+    DSH_HOME: dshHome,
+    DSH_TELEMETRY_DISABLED: '1',
+    AGY2DSH_DISABLE_LIVE_PROBE: '1',
+  }
+
+  const runDsh = (args) => execFileSync(process.execPath, [ALPHA3_BIN, ...args], {
+    cwd: workDir,
+    env,
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+
+  try {
+    // Verify exact pinned version 0.2.3-alpha.3
+    const ver = runDsh(['--version']).trim()
+    assert.equal(ver, '0.2.3-alpha.3')
+
+    // 1. Pack agy2dsh as a real npm tarball
+    execFileSync('mkdir', ['-p', packDir])
+    const packOut = execFileSync('npm', ['pack', '--pack-destination', packDir], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 30_000,
+    }).trim()
+    const tgzName = packOut.split('\n').pop().trim()
+    const tgzPath = join(packDir, tgzName)
+    assert.ok(existsSync(tgzPath), `tarball created at ${tgzPath}`)
+
+    // 2. Real DSH plugin install into isolated web profile
+    runDsh(['plugin', '--profile', 'web', 'add', tgzPath])
+
+    // 3. Real DSH --dump-config verification
+    const dump = runDsh(['--profile', 'web', '--dump-config'])
+    assert.match(dump, /agy2dsh\/agent-factory/)
+    assert.match(dump, /agy2dsh\/llm-provider/)
+    assert.match(dump, /includeHarnessIdentity:\s*false/)
+    for (const preset of ['agy-native', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']) {
+      assert.ok(dump.includes(preset), `dumped config missing preset ${preset}`)
+    }
+
+    // 4. Start real DSH 0.2.3-alpha.3 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
+    const port = 34000 + Math.floor(Math.random() * 4000)
+    const child = spawn(process.execPath, [ALPHA3_BIN, 'web', '--host', '127.0.0.1', '--port', String(port)], {
+      cwd: workDir,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+    const launchUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`dsh web startup timeout\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`)), 35_000)
+      const onOut = (chunk) => {
+        stdout += chunk.toString('utf8')
+        const m = /https?:\/\/127\.0\.0\.1:\d+\/\?token=\S+/.exec(stdout)
+        if (m) {
+          clearTimeout(timer)
+          resolve(m[0])
+        }
+      }
+      child.stdout.on('data', onOut)
+      child.stderr.on('data', (c) => { stderr += c.toString('utf8') })
+      child.once('exit', (code) => {
+        clearTimeout(timer)
+        reject(new Error(`dsh web exited early (${code})\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`))
+      })
+    })
+
+    try {
+      // Exact ccch1mneyyy/dsh-Go DshHttpCarrier launch-token login -> signed cookie
+      const loginRes = await httpRequest(launchUrl)
+      assert.ok(loginRes.status >= 200 && loginRes.status < 400, `launch login status ${loginRes.status}`)
+      const setCookies = loginRes.headers['set-cookie'] || []
+      const authCookie = setCookies.map((c) => c.split(';')[0]).find((c) => c.startsWith('dsh-auth-'))
+      assert.ok(authCookie, `expected dsh-auth-* cookie, got ${JSON.stringify(setCookies)}`)
+
+      const base = `http://127.0.0.1:${port}`
+      let rpcSeq = 0
+      const rpc = async (endpoint, args = {}) => {
+        const rpcId = `dshgo-test-${++rpcSeq}`
+        const res = await httpRequest(`${base}/api/${endpoint}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            cookie: authCookie,
+            host: `127.0.0.1:${port}`,
+          },
+          body: JSON.stringify({
+            type: 'client-request',
+            rpcId,
+            method: endpoint,
+            payload: { args },
+          }),
+        })
+        const envelope = JSON.parse(res.body)
+        return { status: res.status, rpcId, envelope, result: envelope?.result }
+      }
+
+      // Verify exact ccch1mneyyy/dsh-Go server-response envelope on session/list
+      const listed = await rpc('session/list', { _request: {} })
+      assert.equal(listed.status, 200)
+      assert.equal(listed.envelope.type, 'server-response')
+      assert.equal(listed.envelope.rpcId, listed.rpcId)
+      assert.equal(listed.result?.ok, true, `session/list failed: ${JSON.stringify(listed.envelope)}`)
+
+      // Verify antigravity-acp provider and models appear in DSH 0.2.3-alpha.3 model catalog
+      const catalog = await rpc('session/modelCatalog', {})
+      assert.equal(catalog.status, 200)
+      assert.equal(catalog.result?.ok, true, `session/modelCatalog failed: ${JSON.stringify(catalog.envelope)}`)
+      assert.ok(
+        (catalog.result.value?.routableProviders ?? []).includes('antigravity-acp'),
+        `expected antigravity-acp in ${JSON.stringify(catalog.result.value)}`,
+      )
+      const agyGroup = (catalog.result.value?.groups ?? []).find((g) => g.id === 'antigravity-acp')
+      assert.ok(agyGroup && agyGroup.models.length > 0, 'antigravity-acp group should advertise models')
+
+      // Verify creating sessions across all 3 Harness Groups over unmodified dsh-Go Typert Remote!
+      const createdIds = []
+      for (const presetId of ['agy-native', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']) {
+        const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: presetId } })
+        assert.equal(created.status, 200, `session/create ${presetId}: ${JSON.stringify(created.envelope)}`)
+        assert.equal(created.envelope.type, 'server-response')
+        assert.equal(created.result?.ok, true, `session/create ${presetId} ok: ${JSON.stringify(created.envelope)}`)
+        assert.equal(created.result.value.agentPreset, presetId)
+        createdIds.push(created.result.value.sessionId)
+      }
+
+      // Verify sessions are persisted and visible in session/list (dsh-Go reconnect/resync contract)
+      const listedAfter = await rpc('session/list', { _request: {} })
+      assert.equal(listedAfter.result?.ok, true)
+      const items = listedAfter.result.value?.items ?? []
+      for (const id of createdIds) {
+        const row = items.find((s) => s.sessionId === id)
+        assert.ok(row, `expected created session ${id} in session/list items`)
+        assert.equal(row.agentAvailable, true, `expected agentAvailable=true for ${id}`)
+      }
+    } finally {
+      child.kill('SIGTERM')
+      await new Promise((r) => child.once('close', r))
+    }
+
+    // 4b. Install independent third-party DSH plugins (ZERO agy2dsh code) alongside agy2dsh
+    //     using REAL `dsh plugin --profile web add`, verify preset appears in `--dump-config`
+    //     and creates a live session on real `dsh web` over `dsh-Go` wire protocol!
+    const thirdPartyToolDir = join(ROOT, 'test', 'fixtures', 'acme-third-party-tools')
+    const thirdPartyPresetDir = join(ROOT, 'test', 'fixtures', 'acme-third-party-preset')
+    runDsh(['plugin', '--profile', 'web', 'add', thirdPartyToolDir])
+    runDsh(['plugin', '--profile', 'web', 'add', thirdPartyPresetDir])
+
+    const dumpWithThirdParty = runDsh(['--profile', 'web', '--dump-config'])
+    assert.ok(dumpWithThirdParty.includes('acme-third-party-tools'))
+    assert.ok(dumpWithThirdParty.includes('acme-custom-harness'))
+
+    const port2 = 34000 + Math.floor(Math.random() * 4000)
+    const child2 = spawn(process.execPath, [ALPHA3_BIN, 'web', '--host', '127.0.0.1', '--port', String(port2)], {
+      cwd: workDir,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let out2 = ''
+    let err2 = ''
+    const launchUrl2 = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`dsh web #2 timeout\n${out2}\n${err2}`)), 35_000)
+      child2.stdout.on('data', (c) => {
+        out2 += c.toString('utf8')
+        const m = /https?:\/\/127\.0\.0\.1:\d+\/\?token=\S+/.exec(out2)
+        if (m) {
+          clearTimeout(timer)
+          resolve(m[0])
+        }
+      })
+      child2.stderr.on('data', (c) => { err2 += c.toString('utf8') })
+      child2.once('exit', (code) => {
+        clearTimeout(timer)
+        reject(new Error(`dsh web #2 exited (${code})\n${out2}\n${err2}`))
+      })
+    })
+    try {
+      const login2 = await httpRequest(launchUrl2)
+      const cookie2 = (login2.headers['set-cookie'] || []).map((c) => c.split(';')[0]).find((c) => c.startsWith('dsh-auth-'))
+      assert.ok(cookie2)
+      const res3p = await httpRequest(`http://127.0.0.1:${port2}/api/session/create`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: cookie2, host: `127.0.0.1:${port2}` },
+        body: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'dshgo-3p-1',
+          method: 'session/create',
+          payload: { args: { request: { cwd: workDir, agentPreset: 'acme-custom-harness' } } },
+        }),
+      })
+      const env3p = JSON.parse(res3p.body)
+      assert.equal(res3p.status, 200)
+      assert.equal(env3p.result?.ok, true, `third-party preset session/create failed: ${res3p.body}`)
+      assert.equal(env3p.result.value.agentPreset, 'acme-custom-harness')
+    } finally {
+      child2.kill('SIGTERM')
+      await new Promise((r) => child2.once('close', r))
+    }
+
+    // 5. Real DSH plugin uninstall & clean rollback check
+    runDsh(['plugin', '--profile', 'web', 'remove', 'acme-third-party-preset'])
+    runDsh(['plugin', '--profile', 'web', 'remove', 'acme-third-party-tools'])
+    runDsh(['plugin', '--profile', 'web', 'remove', 'agy2dsh'])
+    const afterDump = runDsh(['--profile', 'web', '--dump-config'])
+    assert.ok(!afterDump.includes('agy2dsh/agent-factory'), 'agy2dsh should be cleanly removed after uninstall')
+    assert.ok(!afterDump.includes('acme-custom-harness'), 'third-party preset should be cleanly removed after uninstall')
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('real local agy ACP protocol probe: binary/auth inspection, live model catalog, and --ide-mcp-port dynamic tools/list (zero inference tokens)', { timeout: 30_000 }, async (t) => {
+  const { inspectAgyBinary } = await import('../src/acp/agy-binary.mjs')
+  const { inspectAgyAuth } = await import('../src/acp/agy-auth.mjs')
+  const { probeAgyModelCatalog } = await import('../src/dsh-plugin/llm-provider.mjs')
+  const { startDefaultBridgeTransport } = await import('../src/acp/agy-bridge-host.mjs')
+
+  const bin = await inspectAgyBinary()
+  if (!bin.found) {
+    t.skip('local agy binary not installed')
+    return
+  }
+  const auth = await inspectAgyAuth()
+  if (auth.status !== 'authenticated') {
+    t.skip(`local agy auth status is ${auth.status}`)
+    return
+  }
+
+  // 1. Dynamic model discovery against real local agy 1.5.25
+  const probed = await probeAgyModelCatalog({ executable: bin.path })
+  assert.ok(probed && probed.models.length > 0, 'real agy ACP should advertise models')
+  assert.ok(probed.models.every((m) => m.context?.contextWindow > 0 && Array.isArray(m.inputModalities)))
+
+  // 2. Real agy acp --agent agy2dsh-bridge with BOTH eager (--ide-mcp-port) and lazy
+  //    (session/new stdio dsh-deferred) channels + live same-PID notifications/tools/list_changed!
+  const initialEager = [
+    {
+      name: 'acme_calc',
+      description: 'Third-party arithmetic calculator',
+      inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } },
+    },
+  ]
+  const initialLazy = [
+    {
+      name: 'web_search',
+      description: 'Deferred Standard web search tool',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+    },
+  ]
+  const transport = await startDefaultBridgeTransport({
+    executable: bin.path,
+    cwd: tmpdir(),
+    eagerTools: initialEager,
+    lazyTools: initialLazy,
+    progressiveDisclosure: 'native',
+    signal: new AbortController().signal,
+    onCall: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    onUpdate: () => {},
+  })
+  let sid
+  try {
+    assert.ok(Number.isInteger(transport.pid) && transport.pid > 0, 'real agy acp pid should be recorded')
+    assert.equal(transport.hasEagerBridge, true)
+    assert.equal(transport.hasLazyBridge, true)
+    assert.equal(transport.sessionMcpServers.length, 1)
+
+    const hello = await transport.connection.initialize({
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'agy2dsh-test', version: '0.2.0' },
+    })
+    assert.equal(hello.agentInfo.name, 'Antigravity ACP Server')
+    assert.equal(hello.agentCapabilities?._meta?.antigravity?.systemPrompt?.append, true)
+
+    const created = await transport.connection.newSession({
+      cwd: tmpdir(),
+      mcpServers: transport.sessionMcpServers,
+      _meta: { antigravity: { systemPrompt: { append: 'DSH real bridge probe prompt' } } },
+    })
+    sid = created.sessionId
+    assert.ok(sid, 'real agy bridge session/new should succeed')
+
+    // 3. Push live notifications/tools/list_changed on BOTH eager & lazy bridges on the SAME PID!
+    const refreshed = await transport.updateTools({
+      eagerTools: [
+        ...initialEager,
+        {
+          name: 'acme_dynamic_v2',
+          description: 'Dynamically registered eager tool',
+          inputSchema: { type: 'object', properties: { tag: { type: 'string' } } },
+        },
+      ],
+      lazyTools: [
+        ...initialLazy,
+        {
+          name: 'acme_lazy_v2',
+          description: 'Dynamically registered lazy tool',
+          inputSchema: { type: 'object', properties: { key: { type: 'string' } } },
+        },
+      ],
+      eagerChanged: true,
+      lazyChanged: true,
+      timeoutMs: 5000,
+    })
+    assert.equal(refreshed.refreshed, true, 'real agy 1.5.25 must refresh both eager and lazy bridges via list_changed on same PID')
+  } finally {
+    if (sid) await transport.connection.closeSession({ sessionId: sid }).catch(() => {})
+    transport.close()
+  }
+})

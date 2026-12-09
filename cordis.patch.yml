@@ -1,0 +1,398 @@
+# agy2dsh bundle patch — pinned to @deepseek-ai/dsh@0.2.3-alpha.3.
+#
+# Provides:
+#   - DSH 0.2.3-alpha.3 as the interactive frontend for Antigravity ACP
+#   - 3 Harness Groups (6 selectable presets):
+#       1. AGY Native (`agy-native`) — unmodified Antigravity harness/prompt/tools
+#       2. DSH Native (`agy-dsh-standard`, `agy-dsh-ptc`, `agy-dsh-minimal`, `agy-dsh-cordis`)
+#          — all 4 upstream DSH alpha.3 modes with exact opener removal, Pi edits[]
+#          (standard/ptc/cordis only), no observation tax, and Standard-only progressive disclosure
+#       3. AGY Optimized (Experimental · Frozen E2, `agy-optimized-e2`)
+#   - Orthogonal permission presets, external compactor (opt-in; AGY Native defaults to native),
+#     and zero-new-protocol compatibility with unmodified upstream ccch1mneyyy/dsh-Go.
+
+# ── Thin AGY compatibility on DSH Native system prompt ───────────────────────
+# Removes ONLY the exact 'You are an AI agent powered by DeepSeek Harness.' opener
+# at order -1000. Does NOT insert any replacement identity or modify other content.
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+
+# ── Ensure observation tax stays disabled (no forced read-before-edit) ───────
+- id: fs-observation-policy
+  disabled: true
+
+# ── Disable stock agent-loop so agy2dsh-agent-factory owns ctx.agents.setFactory ──
+# agy2dsh-agent-factory delegates all non-AGY sessions verbatim to @deepseek-ai/dsh-agent-loop.
+- id: agent-loop
+  disabled: true
+
+- insert:
+    # Routing AgentFactory (AGY ACP presets -> AgyAcpAgent; non-AGY -> native dsh-agent-loop)
+    - id: agy2dsh-agent-factory
+      name: 'agy2dsh/agent-factory'
+      config:
+        defaultPreset: agy-native
+        permission:
+          defaultPreset: workspace-write
+          sandbox:
+            enabled: false
+        compactor:
+          mode: native
+          thresholdTokens: 50000
+          maxDigestChars: 180000
+          tailTurns: 1
+          maxRotations: 32
+          timeoutMs: 420000
+    # Self row so DSH plugin manager detects agy2dsh as active/healthy.
+    - id: agy2dsh
+      name: 'agy2dsh'
+      config:
+        defaultPreset: agy-native
+        permission:
+          defaultPreset: workspace-write
+          sandbox:
+            enabled: false
+        compactor:
+          mode: native
+          thresholdTokens: 50000
+        remote:
+          dshGoCompat: true
+
+    # Registers `antigravity-acp` models & per-model reasoning efforts in DSH & dsh-Go model pickers.
+    - id: agy2dsh-llm-provider
+      name: 'agy2dsh/llm-provider'
+
+    # ── Group 1: AGY Native (unmodified Antigravity baseline) ────────────────
+    - id: preset-agy-native
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy-native
+        order: 10
+        name: 'AGY Native'
+        description: 'Unmodified Antigravity harness, native prompt, native tools, and native ACP behavior (baseline control).'
+        plugins: []
+
+    # ── Group 2: DSH Native (all 4 upstream DSH 0.2.3-alpha.3 modes) ─────────
+    # 2a. Standard — Pi edits[], no observation tax, Standard-ONLY progressive tool disclosure
+    - id: preset-agy-dsh-standard
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy-dsh-standard
+        order: 11
+        name: 'DSH Native · Standard'
+        description: 'DSH 0.2.3-alpha.3 Standard mode over AGY ACP: Pi edits[], no observation tax, exact opener removed, Standard-only progressive tool disclosure.'
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: prompt-compat
+            name: 'agy2dsh/prompt-compat'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              edit: false
+              applyPatch: false
+          - id: pi-edit
+            name: 'agy2dsh/pi-edit'
+            config:
+              maxBatchSize: 32
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: progressive-tools
+            name: 'agy2dsh/progressive-tools'
+            config:
+              mode: native
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+
+    # 2b. PTC — preserves run_code + TypeScript SDK presentation; Pi edits[], no observation tax; NO Standard progressive disclosure
+    - id: preset-agy-dsh-ptc
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy-dsh-ptc
+        order: 12
+        name: 'DSH Native · PTC'
+        description: 'DSH 0.2.3-alpha.3 PTC mode over AGY ACP: preserves run_code + SDK presentation, Pi edits[], no observation tax, exact opener removed.'
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a coding agent powered by the {{model}} model.
+          - id: prompt-compat
+            name: 'agy2dsh/prompt-compat'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              edit: false
+              applyPatch: false
+          - id: pi-edit
+            name: 'agy2dsh/pi-edit'
+            config:
+              maxBatchSize: 32
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+
+    # 2c. Minimal — preserves upstream persistent-shell + readImage only (NO tool-fs read/write/edit added!)
+    - id: preset-agy-dsh-minimal
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy-dsh-minimal
+        order: 13
+        name: 'DSH Native · Minimal'
+        description: 'DSH 0.2.3-alpha.3 Minimal mode over AGY ACP: preserves persistent shell + read_image only (upstream tool-fs read/write/edit disabled), no observation tax, exact opener removed.'
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a helpful software engineer assistant.
+              complete: true
+              includeRuntimeContext: false
+          - id: prompt-compat
+            name: 'agy2dsh/prompt-compat'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: false
+              readImage: true
+              write: false
+              edit: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+          - id: persistent-shell
+            name: cordis:group
+            group: true
+            isolate:
+              terminals: true
+            config:
+              - id: pty
+                name: '@deepseek-ai/dsh-terminal'
+              - id: terminal-bash
+                name: '@deepseek-ai/dsh-terminal-bash'
+                disabled: !!js process.platform === 'win32'
+                config:
+                  timeoutMs: 300000
+              - id: persistent-bash
+                name: '@deepseek-ai/dsh-tool-bash-persistent'
+                disabled: !!js process.platform === 'win32'
+                config:
+                  timeoutMs: 300000
+              - id: terminal-pwsh
+                name: '@deepseek-ai/dsh-terminal-bash'
+                disabled: !!js process.platform !== 'win32'
+                config:
+                  shellDialect: pwsh
+                  timeoutMs: 300000
+              - id: persistent-pwsh
+                name: '@deepseek-ai/dsh-tool-pwsh-persistent'
+                disabled: !!js process.platform !== 'win32'
+                config:
+                  timeoutMs: 300000
+
+    # 2d. Creator (`cordis`) — preserves Creator customization persona + tool-cordis + plugin market; Pi edits[], no observation tax
+    - id: preset-agy-dsh-cordis
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy-dsh-cordis
+        order: 14
+        name: 'DSH Native · Creator'
+        description: 'DSH 0.2.3-alpha.3 Creator (cordis) mode over AGY ACP: preserves customization persona, cordis_inspect, and plugin market, with Pi edits[], no observation tax, exact opener removed.'
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                You are a coding agent powered by the {{model}} model.
+                You help the user customize DeepSeek Harness itself.
+          - id: prompt-compat
+            name: 'agy2dsh/prompt-compat'
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              edit: false
+              applyPatch: false
+          - id: pi-edit
+            name: 'agy2dsh/pi-edit'
+            config:
+              maxBatchSize: 32
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+
+    # ── Group 3: AGY Optimized (Experimental · Frozen E2 placeholder) ────────
+    - id: preset-agy-optimized-e2
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy-optimized-e2
+        order: 20
+        name: 'AGY Optimized (Experimental · Frozen E2)'
+        description: 'Experimental: frozen E2 placeholder (native AGY read_file + Pi edits[] + DSH write + DSH bash/job_*). Not E4; no superiority claimed over AGY Native.'
+        plugins: []

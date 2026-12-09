@@ -1,0 +1,301 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { agyAcpArgs, permissionCatalog } from '../src/acp/agy-sandbox.mjs'
+import { AgyStateStore } from '../src/acp/state-store.mjs'
+import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
+import { normalizeConfig } from '../src/config.mjs'
+
+function makeFakeSession(id, cwd) {
+  const events = []
+  return {
+    id,
+    header: { id, cwd, agentPreset: 'agy-native' },
+    events,
+    append(type, data, opts) {
+      const ev = { seq: events.length, time: Date.now(), type, data, ...(opts ?? {}) }
+      events.push(ev)
+      return ev
+    },
+    snapshotEvents() {
+      return [...events]
+    },
+  }
+}
+
+function createFakeAcpConnector(behavior = {}) {
+  const launches = []
+  const connect = (opts) => {
+    const launch = { ...opts, requests: [], responses: [], notifications: [], closed: false }
+    launches.push(launch)
+    const conn = {
+      launchInfo: { permissionPreset: opts.permissionPreset },
+      async request(method, params) {
+        launch.requests.push({ method, params })
+        if (method === 'initialize') {
+          return {
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+            agentCapabilities: {
+              promptCapabilities: { image: true, embeddedContext: true },
+              sessionCapabilities: { resume: {}, close: {}, fork: {}, list: {} },
+            },
+          }
+        }
+        if (method === 'session/new') {
+          return {
+            sessionId: behavior.nativeId || `native-${launches.length}`,
+            configOptions: [
+              { id: 'model', category: 'model', name: 'Model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+              { id: 'thought_level', category: 'thought_level', name: 'Effort', currentValue: 'high', options: [{ value: 'high', name: 'High' }, { value: 'low', name: 'Low' }] },
+            ],
+          }
+        }
+        if (method === 'session/resume') {
+          if (behavior.failResume) throw new Error('resume-failed')
+          return { sessionId: params.sessionId, configOptions: [] }
+        }
+        if (method === 'session/prompt') {
+          if (behavior.onPrompt) {
+            return await behavior.onPrompt({ params, opts, conn, launch })
+          }
+          opts.onUpdate?.({
+            sessionId: params.sessionId,
+            update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking...' } },
+          })
+          opts.onUpdate?.({
+            sessionId: params.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello world' } },
+          })
+          return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } }
+        }
+        return {}
+      },
+      notify(method, params) {
+        launch.notifications.push({ method, params })
+      },
+      respond(id, result) {
+        launch.responses.push({ id, result })
+        behavior.onRespond?.(id, result)
+      },
+      close() { launch.closed = true },
+      async shutdown() { launch.closed = true },
+    }
+    return conn
+  }
+  return { connect, launches }
+}
+
+test('agyAcpArgs maps DSH permission presets accurately without silent escalation', () => {
+  const ws = agyAcpArgs({ permissionPreset: 'workspace-write' })
+  assert.ok(ws.includes('--sandbox'))
+  assert.ok(!ws.includes('--dangerously-skip-permissions'))
+
+  const full = agyAcpArgs({ permissionPreset: 'danger-full-access' })
+  assert.ok(full.includes('--dangerously-skip-permissions'))
+  assert.ok(!full.includes('--sandbox'))
+
+  const withAgent = agyAcpArgs({ permissionPreset: 'workspace-write', agent: 'agy2dsh-dsh-standard' })
+  assert.deepEqual(withAgent.slice(withAgent.indexOf('--agent'), withAgent.indexOf('--agent') + 2), ['--agent', 'agy2dsh-dsh-standard'])
+
+  assert.deepEqual(permissionCatalog({ enabled: false }).map((p) => p.id), ['workspace-write', 'danger-full-access'])
+  assert.deepEqual(permissionCatalog({ enabled: true }).map((p) => p.id), ['read-only', 'workspace-write', 'danger-full-access'])
+})
+
+test('AgyAcpAgent streams deltas, projects tool calls/diffs, and routes approvals through ctx.approval', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-agent-'))
+  try {
+    const store = new AgyStateStore(join(dir, 'sessions.json'))
+    const session = makeFakeSession('session-1', dir)
+    const approvalCalls = []
+    let permissionReplyResolve
+    const permissionReply = new Promise((r) => { permissionReplyResolve = r })
+
+    const { connect } = createFakeAcpConnector({
+      nativeId: 'native-abc',
+      onRespond(_id, result) { permissionReplyResolve(result) },
+      async onPrompt({ params, opts }) {
+        opts.onUpdate({
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'plan step' } },
+        })
+        opts.onUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-1',
+            name: 'edit_file',
+            rawInput: { path: 'a.txt' },
+          },
+        })
+        opts.onRequest({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'session/request_permission',
+          params: {
+            toolCall: { toolCallId: 'tc-1', name: 'edit_file', title: 'Edit a.txt' },
+            options: [
+              { optionId: 'opt-allow', kind: 'allow_once', name: 'Allow once' },
+              { optionId: 'opt-reject', kind: 'reject_once', name: 'Reject' },
+            ],
+          },
+        })
+        const replied = await permissionReply
+        assert.deepEqual(replied, { outcome: { outcome: 'selected', optionId: 'opt-allow' } })
+        opts.onUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-1',
+            status: 'completed',
+            content: [{ type: 'diff', path: 'a.txt', oldText: 'old', newText: 'new' }],
+          },
+        })
+        opts.onUpdate({
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done!' } },
+        })
+        return { stopReason: 'end_turn' }
+      },
+    })
+
+    const streams = []
+    const statuses = []
+    const rootCtx = {
+      get(key) {
+        if (key === 'approval') {
+          return {
+            async request(req) {
+              approvalCalls.push(req)
+              return 'allow-once'
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const agent = new AgyAcpAgent({
+      ctx: rootCtx,
+      agentCtx: rootCtx,
+      session,
+      config: normalizeConfig({ stateFile: join(dir, 'sessions.json') }),
+      stateStore: store,
+      presetId: 'agy-native',
+      connect,
+      emitAgentEvent: (ev, p) => { if (ev === 'agent/status') statuses.push(p.status) },
+      emitAssistantStream: (p) => streams.push(p.frame.type),
+    })
+
+    agent.followup({ id: 'u1', role: 'user', content: [{ type: 'text', text: 'Edit a.txt' }], source: { kind: 'user' } })
+    await agent.whenIdle()
+
+    assert.equal(approvalCalls.length, 1)
+    assert.equal(approvalCalls[0].tool, 'edit_file')
+    assert.ok(streams.includes('start'))
+    assert.ok(streams.includes('chunk'))
+    assert.ok(streams.includes('end'))
+    assert.deepEqual(statuses, ['running', 'idle'])
+
+    const types = session.events.map((e) => e.type)
+    assert.ok(types.includes('turn/start'))
+    assert.ok(types.includes('tool/call'))
+    assert.ok(types.includes('tool/result'))
+    assert.ok(types.includes('assistant/message'))
+    assert.ok(types.includes('turn/end'))
+    const toolResult = session.events.find((e) => e.type === 'tool/result')
+    assert.equal(toolResult.data.meta.diffs[0].path, 'a.txt')
+
+    await agent.dispose()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('permission switching enforces explicit confirmDanger, rejects unconfigured read-only, and preserves nativeId', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-perm-'))
+  try {
+    const store = new AgyStateStore(join(dir, 'sessions.json'))
+    const session = makeFakeSession('session-perm', dir)
+    const { connect, launches } = createFakeAcpConnector({ nativeId: 'native-keep-1' })
+
+    const agent = new AgyAcpAgent({
+      ctx: { get: () => undefined },
+      agentCtx: {},
+      session,
+      config: normalizeConfig({ stateFile: join(dir, 'sessions.json') }),
+      stateStore: store,
+      presetId: 'agy-native',
+      connect,
+    })
+
+    agent.followup({ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
+    await agent.whenIdle()
+    assert.equal(agent.nativeId, 'native-keep-1')
+    assert.equal(launches[0].permissionPreset, 'workspace-write')
+
+    // Rejects danger-full-access without explicit confirmation
+    await assert.rejects(() => agent.setPermissionPreset('danger-full-access'), /confirmDanger/)
+    // Rejects read-only when sandbox is disabled
+    await assert.rejects(() => agent.setPermissionPreset('read-only'), /sandbox\.enabled/)
+
+    // Explicit confirmDanger switches worker and resumes SAME nativeId
+    await agent.setPermissionPreset('danger-full-access', { confirmDanger: true })
+    assert.equal(agent.policy.permissionPreset, 'danger-full-access')
+    assert.equal(agent.nativeId, 'native-keep-1')
+    assert.equal(launches.length, 2)
+    assert.equal(launches[1].permissionPreset, 'danger-full-access')
+    assert.ok(launches[1].requests.some((r) => r.method === 'session/resume' && r.params.sessionId === 'native-keep-1'))
+
+    await agent.dispose()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('cancel aborts in-flight turn, notifies ACP session/cancel, and closes unsettled tools cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-cancel-'))
+  try {
+    const store = new AgyStateStore(join(dir, 'sessions.json'))
+    const session = makeFakeSession('session-cancel', dir)
+    let rejectPrompt
+    const { connect, launches } = createFakeAcpConnector({
+      nativeId: 'native-cancel',
+      onPrompt({ params, opts }) {
+        opts.onUpdate({
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'tool_call', toolCallId: 'tc-hang', name: 'run_command', rawInput: { CommandLine: 'sleep 99' } },
+        })
+        return new Promise((_resolve, reject) => { rejectPrompt = reject })
+      },
+    })
+
+    const agent = new AgyAcpAgent({
+      ctx: { get: () => undefined },
+      agentCtx: {},
+      session,
+      config: normalizeConfig({ stateFile: join(dir, 'sessions.json') }),
+      stateStore: store,
+      presetId: 'agy-native',
+      connect,
+    })
+
+    agent.followup({ id: 'u1', role: 'user', content: [{ type: 'text', text: 'run slow cmd' }], source: { kind: 'user' } })
+    await new Promise((r) => setTimeout(r, 30))
+    agent.cancel({ kind: 'user' })
+    rejectPrompt(new Error('aborted'))
+    await agent.whenIdle()
+
+    assert.ok(launches[0].notifications.some((n) => n.method === 'session/cancel'))
+    const turnEnd = session.events.find((e) => e.type === 'turn/end')
+    assert.equal(turnEnd.data.reason, 'cancelled')
+    const toolRes = session.events.find((e) => e.type === 'tool/result')
+    assert.equal(toolRes.data.message.isError, true)
+
+    await agent.dispose()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

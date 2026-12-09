@@ -1,0 +1,12 @@
+{
+  "name": "acme-third-party-tools",
+  "version": "1.0.0",
+  "description": "Independent third-party DSH plugin with zero knowledge of agy2dsh.",
+  "type": "module",
+  "main": "./index.mjs",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

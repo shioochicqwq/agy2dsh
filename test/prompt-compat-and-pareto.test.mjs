@@ -1,0 +1,165 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  DSH_HARNESS_IDENTITY_OPENER,
+  stripDshHarnessIdentity,
+  stripDshHarnessIdentityBlocks,
+} from '../src/dsh-native/prompt-compat.mjs'
+import {
+  applyProgressiveDisclosure,
+  buildMcpToolEagerness,
+  createProgressiveDisclosureController,
+  isDeferredInMode,
+} from '../src/dsh-native/progressive-tools.mjs'
+import { applyAtomicEdits, normalizeEditArgs } from '../src/dsh-native/pi-edit-tool.mjs'
+import { resolveHarnessAcpOverlay } from '../src/dsh-native/agent-bundle.mjs'
+import { createMcpToolServer } from '../src/dsh-native/mcp-host.mjs'
+import { DSH_NATIVE_MODES } from '../src/harness-groups.mjs'
+
+test('stripDshHarnessIdentity removes ONLY exact leading DeepSeek Harness opener with no replacement', () => {
+  const original = `${DSH_HARNESS_IDENTITY_OPENER}\n\nYou are a coding agent powered by the gemini-4-neon model.\nKeep every other line verbatim.`
+  const res = stripDshHarnessIdentity(original)
+  assert.equal(res.removed, true)
+  assert.equal(
+    res.text,
+    'You are a coding agent powered by the gemini-4-neon model.\nKeep every other line verbatim.',
+  )
+  assert.ok(!res.text.includes('DeepSeek Harness'))
+
+  // Mid-prompt occurrence or different text is untouched
+  const other = 'Intro line.\nYou are an AI agent powered by DeepSeek Harness.\nTail.'
+  const untouched = stripDshHarnessIdentity(other)
+  assert.equal(untouched.removed, false)
+  assert.equal(untouched.text, other)
+
+  // Block array helper drops empty opener block without injecting replacement
+  const blocks = stripDshHarnessIdentityBlocks([
+    { type: 'text', text: DSH_HARNESS_IDENTITY_OPENER },
+    { type: 'text', text: 'Second section stays verbatim.' },
+  ])
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].text, 'Second section stays verbatim.')
+})
+
+test('scoped optimizations preserve upstream mode differences across all 4 DSH Native modes', () => {
+  const byId = Object.fromEntries(DSH_NATIVE_MODES.map((m) => [m.id, m]))
+  assert.equal(byId.standard.optimizations.piEditPort, true)
+  assert.equal(byId.standard.optimizations.progressiveToolDisclosure, true)
+  assert.equal(byId.standard.optimizations.removeObservationTax, true)
+
+  assert.equal(byId.ptc.optimizations.piEditPort, true)
+  assert.equal(byId.ptc.optimizations.progressiveToolDisclosure, false)
+
+  // Minimal disables tool-fs edit upstream -> Pi edit is NOT forced into Minimal
+  assert.equal(byId.minimal.optimizations.piEditPort, false)
+  assert.equal(byId.minimal.optimizations.progressiveToolDisclosure, false)
+  assert.equal(byId.minimal.usesPersistentShell, true)
+
+  assert.equal(byId.cordis.optimizations.piEditPort, true)
+  assert.equal(byId.cordis.optimizations.progressiveToolDisclosure, false)
+  assert.equal(byId.cordis.usesCreatorTools, true)
+})
+
+test('progressive tool disclosure applies ONLY to Standard mode and reveals tools on demand', () => {
+  assert.equal(isDeferredInMode('standard', 'read'), false)
+  assert.equal(isDeferredInMode('standard', 'edit'), false)
+  assert.equal(isDeferredInMode('standard', 'bash'), false)
+  assert.equal(isDeferredInMode('standard', 'web_search'), true)
+  assert.equal(isDeferredInMode('standard', 'subagent'), true)
+  assert.equal(isDeferredInMode('standard', 'schedule_create'), true)
+
+  // Non-Standard modes NEVER defer tools
+  assert.equal(isDeferredInMode('ptc', 'web_search'), false)
+  assert.equal(isDeferredInMode('minimal', 'persistent_bash'), false)
+  assert.equal(isDeferredInMode('cordis', 'cordis_inspect'), false)
+  assert.equal(isDeferredInMode('cordis', 'web_search'), false)
+
+  const schemas = [
+    { name: 'read', description: 'Read file', parameters: {} },
+    { name: 'web_search', description: 'Search the web', parameters: {} },
+    { name: 'subagent', description: 'Spawn subagent', parameters: {} },
+  ]
+  const stdProjected = applyProgressiveDisclosure('standard', schemas)
+  assert.equal(stdProjected.find((s) => s.name === 'read').deferLoading, undefined)
+  assert.equal(stdProjected.find((s) => s.name === 'web_search').deferLoading, true)
+
+  const cordisProjected = applyProgressiveDisclosure('cordis', schemas)
+  assert.equal(cordisProjected.find((s) => s.name === 'web_search').deferLoading, undefined)
+
+  const ctrl = createProgressiveDisclosureController('standard', schemas)
+  assert.equal(ctrl.isDeferred('web_search'), true)
+  const found = ctrl.discover('web')
+  assert.equal(found.length, 1)
+  assert.equal(found[0].name, 'web_search')
+  assert.equal(ctrl.isDeferred('web_search'), false)
+
+  const stdEager = buildMcpToolEagerness('standard', ['read', 'edit', 'web_search'])
+  assert.deepEqual(stdEager, {
+    read: { eager: true },
+    edit: { eager: true },
+    web_search: { eager: false },
+  })
+  const ptcEager = buildMcpToolEagerness('ptc', ['run_code', 'web_search'])
+  assert.deepEqual(ptcEager, {
+    run_code: { eager: true },
+    web_search: { eager: true },
+  })
+})
+
+test('Pi edit[] port applies batch edits atomically with CRLF/BOM preservation and rejects conflicts', () => {
+  const original = '\uFEFFline1\r\nalpha = 1\r\nbeta = 2\r\n'
+  const res = applyAtomicEdits(original, [
+    { oldText: 'alpha = 1', newText: 'alpha = 10' },
+    { oldText: 'beta = 2', newText: 'beta = 20' },
+  ])
+  assert.equal(res.operationsApplied, 2)
+  assert.equal(res.content, '\uFEFFline1\r\nalpha = 10\r\nbeta = 20\r\n')
+
+  assert.throws(() => normalizeEditArgs({}), /at least one replacement/i)
+  assert.throws(() => applyAtomicEdits('a\nb\n', [{ oldText: 'missing', newText: 'x' }]))
+})
+
+test('MCP host executes Pi edit[] and write with zero observation tax (no prior read required)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-mcp-'))
+  try {
+    const target = join(dir, 'sample.txt')
+    writeFileSync(target, 'foo = 1\nbar = 2\n', 'utf8')
+
+    const srv = createMcpToolServer({ mode: 'dsh-standard', workspace: dir, permissionMode: 'workspace-write' })
+    const listRes = await srv.handleRequest({ method: 'tools/list' })
+    const names = listRes.tools.map((t) => t.name)
+    assert.ok(names.includes('edit'))
+    assert.ok(names.includes('discover_tools'))
+
+    // Edit directly without calling read first -> succeeds (no observation tax!)
+    const editRes = await srv.handleRequest({
+      method: 'tools/call',
+      params: {
+        name: 'edit',
+        arguments: {
+          path: 'sample.txt',
+          edits: [
+            { oldText: 'foo = 1', newText: 'foo = 100' },
+            { oldText: 'bar = 2', newText: 'bar = 200' },
+          ],
+        },
+      },
+    })
+    assert.notEqual(editRes.isError, true)
+    assert.equal(readFileSync(target, 'utf8'), 'foo = 100\nbar = 200\n')
+
+    // AGY Native overlay returns null (no MCP override)
+    assert.equal(resolveHarnessAcpOverlay('agy-native', { cwd: dir }), null)
+
+    // E2 overlay keeps read_file native and exposes 6 MCP tools
+    const e2 = resolveHarnessAcpOverlay('agy-optimized-e2', { cwd: dir })
+    assert.equal(e2.experimental, true)
+    assert.equal(e2.agentName, 'agy2dsh-e2')
+    assert.deepEqual(e2.mcpTools, ['edit', 'write', 'bash', 'job_list', 'job_output', 'job_kill'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

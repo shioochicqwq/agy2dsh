@@ -1,0 +1,17 @@
+- insert:
+    - id: preset-acme-custom-harness
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: acme-custom-harness
+        order: 50
+        name: 'Acme Custom Harness'
+        description: 'Independent third-party DSH preset with its own persona and custom tool.'
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are Acme Custom Harness, an independent third-party DSH preset.
+              complete: true
+              includeRuntimeContext: false
+          - id: acme-preset-tool
+            name: 'acme-third-party-preset'

@@ -1,0 +1,1741 @@
+/**
+ * Stateful Antigravity ACP bridge host driving DSH 0.2.3-alpha.3 `LlmAdapter.stream()`.
+ *
+ * Adapted from Oh My Pi (`can1357/oh-my-pi` @ 0ccf0de6d7a5766a464e1987cb825b541eb26795,
+ * `packages/ai/src/providers/antigravity-cli/host.ts`, MIT) for Node 24 and DSH's
+ * canonical `StreamChunk` + `ReplayEnvelope` + `LLM_FAILURE_CODES` contract.
+ *
+ * Architectural role:
+ *   - Runs a minimal tool-less bridge agent (`agy2dsh-bridge`) with `--ide-mcp-port`
+ *     advertising EVERY tool resolved by DSH (`options.tools` — built-in or third-party).
+ *   - Passes DSH's resolved system prompt dynamically via `_meta.antigravity.systemPrompt.append`.
+ *   - Parks MCP `tools/call` at each tool boundary so DSH's own `ReactLoopAgent`,
+ *     `ToolRegistry`, approval service, permissions, subagents, skills, hooks, and
+ *     compactors execute natively without reimplementation.
+ *   - Protects against AGY's 180s MCP timeout via a 165s hold limit + graceful cancel
+ *     & late-tool-result delivery.
+ *   - Reconciles DSH history across continuation, model/effort switch, edit, rewind,
+ *     fork (`node:sqlite` checkpoint + `VACUUM INTO`), compaction reseed, and restart.
+ */
+import { randomUUID } from 'node:crypto'
+import * as fs from 'node:fs/promises'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { openAgyAcp } from './agy-acp.mjs'
+import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
+import {
+  defaultGeminiDir,
+  findOnPath,
+  readBinaryVersion,
+  resolveAgyBinary,
+  supportsNativePerToolMcpEagerness,
+} from './agy-binary.mjs'
+import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-compactor.mjs'
+import {
+  conversationStorePath,
+  deleteConversation,
+  forkConversation,
+  readConversationCheckpoint,
+} from './conversation-store.mjs'
+import { McpBridge, mcpSchemaResourceUri } from './mcp-bridge.mjs'
+import {
+  describeToolArguments,
+  inputBlocks,
+  lateToolResultPrompt,
+  ledgerEntries,
+  planTurn,
+  replayPrompt,
+  splitSystemAndConversation,
+  stableStringify,
+  toolResultDelivery,
+  transcriptDigest,
+  validateToolArgs,
+} from './reconcile.mjs'
+
+export const BRIDGE_AGENT_NAME = 'agy2dsh-bridge'
+export const UNIFIED_MCP_SERVER_NAME = 'dsh-tools'
+export const LAZY_MCP_SERVER_NAME = 'dsh-deferred'
+export const ALWAYS_LOAD_META_KEY = 'antigravity/alwaysLoad'
+export const MCP_STDIO_RELAY_SCRIPT = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'mcp-stdio-relay.mjs',
+)
+export const BRIDGE_AGENT_MARKDOWN = [
+  '---',
+  `name: ${BRIDGE_AGENT_NAME}`,
+  'description: Host-provided system prompt and tools (agy2dsh DSH LlmAdapter bridge).',
+  'mainAgent: true',
+  'subagent: false',
+  'tools: []',
+  'inheritCustomizations: false',
+  'excludeDefaultComponents: true',
+  '---',
+  '',
+].join('\n')
+
+const STARTUP_TIMEOUT_MS = 60_000
+const ANNOUNCEMENT_TIMEOUT_MS = 2_000
+const LIST_CHANGED_TIMEOUT_MS = 5_000
+const HOLD_LIMIT_MS = 165_000
+const CANCEL_TIMEOUT_MS = 5_000
+const IDLE_STOP_MS = 10 * 60_000
+
+const MCP_TOOL_NAME_RE = /\bmcp_(?:dsh-tools|ide-tools)_(\S+)/
+const GENERIC_MCP_TOKEN_RE = /\bmcp_(\S+)/
+const LAZY_MCP_TOOL_TITLE_RE = /^MCP Tool (\S+)$/
+const RETRY_NOTICE_RE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/
+const FINAL_NOTICE_RE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/
+const TRAILING_WARNING_RE = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/
+const QUOTA_EXHAUSTED_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/
+const NOTICE_MARK_RE = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/
+const NOTICE_HEAD = 'API error (attempt '
+const NOTICE_ATTEMPT_RE = /^\d*$|^\d+\)(?::.*)?$/
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  promise.catch(() => {})
+  return { promise, resolve, reject }
+}
+
+function scheduleTimer(delayMs, cb) {
+  const timer = setTimeout(cb, delayMs)
+  if (typeof timer.unref === 'function') timer.unref()
+  return { cancel: () => clearTimeout(timer) }
+}
+
+async function withTimeout(promise, ms, message, schedule) {
+  const gate = deferred()
+  const timer = schedule(ms, () => gate.reject(Object.assign(new Error(message), { code: 'TIMEOUT' })))
+  try {
+    return await Promise.race([promise, gate.promise])
+  } finally {
+    timer.cancel()
+  }
+}
+
+function createAsyncQueue() {
+  const items = []
+  const waiters = []
+  let closed = false
+  return {
+    push(item) {
+      if (closed) return
+      const waiter = waiters.shift()
+      if (waiter) waiter.resolve({ value: item, done: false })
+      else items.push(item)
+    },
+    end() {
+      if (closed) return
+      closed = true
+      while (waiters.length) waiters.shift().resolve({ value: undefined, done: true })
+    },
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => {
+          if (items.length) return Promise.resolve({ value: items.shift(), done: false })
+          if (closed) return Promise.resolve({ value: undefined, done: true })
+          return new Promise((resolve) => waiters.push({ resolve }))
+        },
+      }
+    },
+  }
+}
+
+function normalizeSchemaForMcp(schema) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return { type: 'object', properties: {} }
+  }
+  const cloned = JSON.parse(JSON.stringify(schema))
+  if (!cloned.type) cloned.type = 'object'
+  if (cloned.type === 'object' && !cloned.properties) cloned.properties = {}
+  return cloned
+}
+
+function toSingleMcpTool(t) {
+  return {
+    name: t.name,
+    description: String(t.description ?? ''),
+    inputSchema: normalizeSchemaForMcp(t.parameters),
+  }
+}
+
+/**
+ * Partition DSH `ToolSchema[]` into AGY eager tools (`--ide-mcp-port`, direct
+ * `mcp_ide-tools_<name>`) and AGY lazy/deferred tools (ACP `session/new` stdio
+ * MCP server `dsh-deferred`, invoked via AGY native `read_resource` + `call_mcp_tool`).
+ *
+ * In `'fallback'` mode, tools marked `deferLoading: true` are withheld until
+ * activated by DSH `discover_tools` (legacy v0.2.0 behavior).
+ */
+export function partitionMcpTools(dshTools, { progressiveDisclosure = 'native' } = {}) {
+  if (!Array.isArray(dshTools)) {
+    return { eagerTools: [], lazyTools: [], allTools: [] }
+  }
+  const eagerTools = []
+  const lazyTools = []
+  const seen = new Set()
+  for (const t of dshTools) {
+    if (!t || typeof t.name !== 'string' || !t.name || seen.has(t.name)) continue
+    seen.add(t.name)
+    if (t.deferLoading === true) {
+      if (progressiveDisclosure === 'native') {
+        lazyTools.push(toSingleMcpTool(t))
+      }
+    } else {
+      eagerTools.push(toSingleMcpTool(t))
+    }
+  }
+  return {
+    eagerTools,
+    lazyTools,
+    allTools: [...eagerTools, ...lazyTools],
+  }
+}
+
+export function toMcpTools(dshTools) {
+  return partitionMcpTools(dshTools, { progressiveDisclosure: 'fallback' }).eagerTools
+}
+
+/**
+ * Build a single unified MCP `tools/list` payload for AGY 1.5.26+ where client
+ * MCP servers load lazily by default and eager tools opt in per-tool via
+ * `_meta["antigravity/alwaysLoad"]: true`.
+ */
+export function toUnifiedMcpTools(eagerTools = [], lazyTools = []) {
+  const out = []
+  const seen = new Set()
+  for (const t of eagerTools ?? []) {
+    if (!t || typeof t.name !== 'string' || !t.name || seen.has(t.name)) continue
+    seen.add(t.name)
+    out.push({
+      ...t,
+      _meta: { ...(t._meta && typeof t._meta === 'object' ? t._meta : {}), [ALWAYS_LOAD_META_KEY]: true },
+    })
+  }
+  for (const t of lazyTools ?? []) {
+    if (!t || typeof t.name !== 'string' || !t.name || seen.has(t.name)) continue
+    seen.add(t.name)
+    if (t._meta && typeof t._meta === 'object' && ALWAYS_LOAD_META_KEY in t._meta) {
+      const { [ALWAYS_LOAD_META_KEY]: _removed, ...restMeta } = t._meta
+      out.push(Object.keys(restMeta).length > 0 ? { ...t, _meta: restMeta } : { name: t.name, description: t.description, inputSchema: t.inputSchema })
+    } else {
+      out.push({ ...t })
+    }
+  }
+  return out
+}
+
+/**
+ * Render a compact `<mcp_servers>` catalog for deferred tools registered on
+ * AGY's native lazy MCP server (`dsh-deferred`). Appended to
+ * `_meta.antigravity.systemPrompt.append` ONLY when `lazyTools.length > 0`,
+ * allowing `agy2dsh-bridge` to keep `excludeDefaultComponents: true` (zero AGY
+ * boilerplate or local tools) while driving AGY's native `read_resource` +
+ * `call_mcp_tool` progressive disclosure flow.
+ */
+export function formatDeferredMcpPromptSection(lazyTools, serverName = LAZY_MCP_SERVER_NAME) {
+  if (!Array.isArray(lazyTools) || lazyTools.length === 0) return ''
+  const entries = lazyTools.map((t) => {
+    const summary = String(t.description ?? '').split('\n')[0].trim().slice(0, 140)
+    return summary ? `- ${t.name}: ${summary}` : `- ${t.name}`
+  })
+  return [
+    '<mcp_servers>',
+    `Deferred tools are registered lazily on MCP server \`${serverName}\`.`,
+    `Before calling a deferred tool, inspect its exact JSON parameter schema via \`read_resource\` with \`ServerName: "${serverName}"\` and \`Uri: "${mcpSchemaResourceUri(serverName, '<toolName>').replace('%3CtoolName%3E', '<toolName>')}"\` (or \`list_resources\` with \`ServerName: "${serverName}"\`), then invoke it via \`call_mcp_tool\` with \`ServerName: "${serverName}"\`, \`ToolName: "<toolName>"\`, and \`Arguments: {...}\`.`,
+    `# ${serverName}`,
+    'Lazy:',
+    ...entries,
+    '</mcp_servers>',
+  ].join('\n')
+}
+
+function announcedToolName(update, knownTools) {
+  const title = String(update?.title ?? '')
+  const fromPrefixedTitle = MCP_TOOL_NAME_RE.exec(title)?.[1]
+  if (fromPrefixedTitle) return fromPrefixedTitle
+  const raw = update?.rawInput
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    typeof raw.ToolName === 'string' &&
+    raw.ToolName.length > 0 &&
+    (raw.ServerName === UNIFIED_MCP_SERVER_NAME ||
+      raw.ServerName === LAZY_MCP_SERVER_NAME ||
+      knownTools?.has(raw.ToolName))
+  ) {
+    return raw.ToolName
+  }
+  const fromLazyTitle = LAZY_MCP_TOOL_TITLE_RE.exec(title)?.[1]
+  if (fromLazyTitle) return fromLazyTitle
+  // Fallback if AGY 1.5.26+ renames the client MCP server (which may itself contain `_`)
+  // to avoid collisions with mcp_config.json or plugins. Match longest known tool suffix.
+  const mcpToken = GENERIC_MCP_TOKEN_RE.exec(title)?.[1]
+  if (mcpToken && knownTools && knownTools.size > 0) {
+    let best
+    for (const toolName of knownTools.keys()) {
+      if (mcpToken.endsWith(`_${toolName}`) && (!best || toolName.length > best.length)) {
+        best = toolName
+      }
+    }
+    if (best) return best
+  }
+  return undefined
+}
+
+function thoughtLevelFromConfig(configOptions) {
+  const opt = Array.isArray(configOptions)
+    ? configOptions.find((c) => c?.id === 'thought_level' || c?.category === 'thought_level')
+    : undefined
+  return typeof opt?.currentValue === 'string' ? opt.currentValue : undefined
+}
+
+function modelValuesFromConfig(configOptions) {
+  const opt = Array.isArray(configOptions)
+    ? configOptions.find((c) => c?.id === 'model' || c?.category === 'model')
+    : undefined
+  if (!Array.isArray(opt?.options)) return undefined
+  const values = []
+  for (const entry of opt.options) {
+    if (Array.isArray(entry?.options)) {
+      for (const nested of entry.options) {
+        if (typeof nested?.value === 'string') values.push(nested.value)
+      }
+    } else if (typeof entry?.value === 'string') {
+      values.push(entry.value)
+    }
+  }
+  return values.length ? values : undefined
+}
+
+/**
+ * Resolve AGY's `model` config value, handling both bare model IDs (with separate
+ * `thought_level`) and effort-suffixed IDs (`gemini-4-hydrogen-high`, OMP #19638).
+ */
+export function resolveAgyModelValue(modelId, effort, advertised, defaultEffort) {
+  if (!advertised || advertised.includes(modelId)) return modelId
+  for (const level of [effort, defaultEffort]) {
+    if (level && advertised.includes(`${modelId}-${level}`)) return `${modelId}-${level}`
+  }
+  return modelId
+}
+
+function systemMeta(system) {
+  if (!system) return undefined
+  return { antigravity: { systemPrompt: { append: system } } }
+}
+
+function errorOutput(text) {
+  return { content: [{ type: 'text', text }], isError: true }
+}
+
+function quotaNotice(re, text) {
+  const detail = re.exec(text)?.[1]?.trim()
+  return detail && QUOTA_EXHAUSTED_RE.test(detail) ? detail : undefined
+}
+
+function mayBecomeRetryNotice(line) {
+  const rest = line.replace(NOTICE_MARK_RE, '')
+  if (rest.length < NOTICE_HEAD.length) return NOTICE_HEAD.startsWith(rest)
+  return rest.startsWith(NOTICE_HEAD) && NOTICE_ATTEMPT_RE.test(rest.slice(NOTICE_HEAD.length))
+}
+
+export function classifyDshFailure(error, { geminiDir } = {}) {
+  const message = error instanceof Error ? error.message : String(error ?? 'Antigravity CLI error')
+  const code = error?.dshCode || error?.code
+  if (code === 'RATE_LIMIT' || /rate limit|RESOURCE_EXHAUSTED|\b429\b/i.test(message)) {
+    const isQuota = /quota reached|insufficient quota|quota exhausted/i.test(message)
+    return {
+      code: isQuota ? 'QUOTA' : 'RATE_LIMIT',
+      status: 429,
+      message,
+    }
+  }
+  if (/not logged in|not signed in|unauthenticated|authentication required/i.test(message)) {
+    return {
+      code: 'AUTH',
+      status: 401,
+      message: formatLoginGuidance({ geminiDir }),
+    }
+  }
+  if (/context.{0,20}(window|length).{0,20}(exceed|overflow)|replay is \d+ bytes, above/i.test(message)) {
+    return { code: 'CONTEXT_WINDOW_EXCEEDED', message }
+  }
+  if (code === 'EMPTY_RESPONSE' || /without a usable response/i.test(message)) {
+    return { code: 'EMPTY_RESPONSE', message }
+  }
+  if (code === 'TIMEOUT' || /timed out/i.test(message)) {
+    return { code: 'TIMEOUT', message }
+  }
+  if (/aborted|cancelled/i.test(message)) {
+    return { code: 'ABORTED', message }
+  }
+  return { code: 'TRANSPORT', message }
+}
+
+/**
+ * Ensure `<geminiDir>/config/agents/agy2dsh-bridge.md` exists without touching any
+ * credentials or other user files.
+ */
+export async function ensureBridgeAgentDefinition(geminiDir) {
+  const root = geminiDir || defaultGeminiDir()
+  const target = path.join(root, 'config', 'agents', `${BRIDGE_AGENT_NAME}.md`)
+  try {
+    const existing = await fs.readFile(target, 'utf8')
+    if (existing === BRIDGE_AGENT_MARKDOWN) return target
+  } catch {
+    /* create */
+  }
+  await fs.mkdir(path.dirname(target), { recursive: true })
+  await fs.writeFile(target, BRIDGE_AGENT_MARKDOWN, 'utf8')
+  return target
+}
+
+/**
+ * Default production ACP transport for `AgyBridgeHost`.
+ *
+ * Channel selection (`mcpChannelMode`):
+ *   - AGY >= 1.5.26 (`unified`): ONE ACP `session/new` & `session/load` stdio MCP
+ *     server (`dsh-tools` via `mcp-stdio-relay.mjs`) using native per-tool
+ *     `_meta["antigravity/alwaysLoad"]: true` for eager tools and AGY's default lazy
+ *     loading (`read_resource` + `call_mcp_tool`) for deferred tools. Requires NO
+ *     `--ide-mcp-port` and NO `nc` (netcat) on PATH.
+ *   - AGY < 1.5.26 (`dual` fallback): legacy 1.5.25 dual-channel bridge combining
+ *     `--ide-mcp-port` (`ide-tools`, eager) and ACP stdio `dsh-deferred` (lazy).
+ *
+ * Both modes support live `notifications/tools/list_changed` on the same ACP PID.
+ */
+export async function startDefaultBridgeTransport({
+  executable,
+  autoInstall = false,
+  geminiDir,
+  cwd,
+  tools = [],
+  eagerTools,
+  lazyTools = [],
+  progressiveDisclosure = 'native',
+  mcpChannelMode = 'auto',
+  turnTimeoutMs = 0,
+  nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
+  signal,
+  onCall,
+  onUpdate,
+}) {
+  const bin = await resolveAgyBinary({ executable, autoInstall })
+  signal?.throwIfAborted()
+  const effectiveGeminiDir = geminiDir || defaultGeminiDir()
+  await ensureBridgeAgentDefinition(effectiveGeminiDir)
+  signal?.throwIfAborted()
+
+  const initialEager = Array.isArray(eagerTools) ? eagerTools : tools
+  const initialLazy = progressiveDisclosure === 'native' && Array.isArray(lazyTools) ? lazyTools : []
+  const hasAnyTools = initialEager.length > 0 || initialLazy.length > 0
+
+  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin) : null
+  const resolvedChannelMode =
+    mcpChannelMode === 'unified'
+      ? 'unified'
+      : mcpChannelMode === 'dual'
+        ? 'dual'
+        : supportsNativePerToolMcpEagerness(agyVersion)
+          ? 'unified'
+          : 'dual'
+
+  let unifiedBridge = null
+  let eagerBridge = null
+  let lazyBridge = null
+  let closeConn = null
+
+  if (resolvedChannelMode === 'unified') {
+    try {
+      if (hasAnyTools) {
+        unifiedBridge = new McpBridge(
+          toUnifiedMcpTools(initialEager, initialLazy),
+          onCall,
+          undefined,
+          {
+            serverName: UNIFIED_MCP_SERVER_NAME,
+            exposeResources: true,
+            allowMultipleConnections: true,
+          },
+        )
+        await unifiedBridge.listen()
+      }
+    } catch (err) {
+      unifiedBridge?.close()
+      throw err
+    }
+  } else {
+    const hasNc = Boolean(findOnPath('nc'))
+    if (initialEager.length > 0 && !hasNc) {
+      throw new Error('Antigravity CLI < 1.5.26 needs `nc` (netcat) on PATH for its --ide-mcp-port tool bridge')
+    }
+    try {
+      if (initialEager.length > 0 || (hasAnyTools && hasNc)) {
+        eagerBridge = new McpBridge(initialEager, onCall, () => closeConn?.(), {
+          serverName: 'ide-tools',
+        })
+        await eagerBridge.listen()
+      }
+      if (progressiveDisclosure === 'native' && hasAnyTools) {
+        lazyBridge = new McpBridge(initialLazy, onCall, undefined, {
+          serverName: LAZY_MCP_SERVER_NAME,
+          exposeResources: true,
+          allowMultipleConnections: true,
+        })
+        await lazyBridge.listen()
+      }
+    } catch (err) {
+      eagerBridge?.close()
+      lazyBridge?.close()
+      throw err
+    }
+  }
+
+  const sessionMcpServers = unifiedBridge
+    ? [
+        {
+          name: UNIFIED_MCP_SERVER_NAME,
+          command: process.execPath,
+          args: [MCP_STDIO_RELAY_SCRIPT, String(unifiedBridge.port)],
+          env: [],
+        },
+      ]
+    : lazyBridge
+      ? [
+          {
+            name: LAZY_MCP_SERVER_NAME,
+            command: process.execPath,
+            args: [MCP_STDIO_RELAY_SCRIPT, String(lazyBridge.port)],
+            env: [],
+          },
+        ]
+      : []
+
+  let conn
+  try {
+    conn = openAgyAcp({
+      executable: bin,
+      cwd,
+      geminiDir: effectiveGeminiDir,
+      agent: BRIDGE_AGENT_NAME,
+      // Bridge agent has `tools: []` so AGY itself executes ZERO local tools;
+      // all tools execute in DSH under DSH's own permission & approval policies.
+      permissionPreset: 'danger-full-access',
+      ideMcpPort: eagerBridge ? eagerBridge.port : undefined,
+      extraEnv: {
+        AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+        ...(nativeAutoCompactOverride ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: nativeAutoCompactOverride } : {}),
+      },
+      onUpdate: (params) => onUpdate({ sessionId: params?.sessionId, update: params?.update }),
+      onRequest: () => ({ outcome: { outcome: 'cancelled' } }),
+    })
+  } catch (err) {
+    unifiedBridge?.close()
+    eagerBridge?.close()
+    lazyBridge?.close()
+    throw err
+  }
+
+  let closed = false
+  const close = () => {
+    if (closed) return
+    closed = true
+    unifiedBridge?.close()
+    eagerBridge?.close()
+    lazyBridge?.close()
+    conn.close()
+  }
+  closeConn = close
+
+  const updateTools = async ({
+    eagerTools: nextEager = [],
+    lazyTools: nextLazy = [],
+    eagerChanged = false,
+    lazyChanged = false,
+    timeoutMs = LIST_CHANGED_TIMEOUT_MS,
+  }) => {
+    if (closed) return { refreshed: false }
+    if (resolvedChannelMode === 'unified') {
+      if (!unifiedBridge) return { refreshed: false }
+      const merged = toUnifiedMcpTools(nextEager, nextLazy)
+      if (unifiedBridge.connected) {
+        const r = await unifiedBridge.updateTools(merged, { waitForRefreshMs: timeoutMs })
+        if (!r.refreshed) return { refreshed: false }
+      } else {
+        await unifiedBridge.updateTools(merged, { waitForRefreshMs: 0 })
+      }
+      return { refreshed: true }
+    }
+    if (eagerChanged) {
+      if (!eagerBridge) return { refreshed: false }
+      const r = await eagerBridge.updateTools(nextEager, { waitForRefreshMs: timeoutMs })
+      if (!r.refreshed) return { refreshed: false }
+    }
+    if (lazyChanged) {
+      if (!lazyBridge) return { refreshed: false }
+      if (lazyBridge.connected) {
+        const r = await lazyBridge.updateTools(nextLazy, { waitForRefreshMs: timeoutMs })
+        if (!r.refreshed) return { refreshed: false }
+      } else {
+        await lazyBridge.updateTools(nextLazy, { waitForRefreshMs: 0 })
+      }
+    }
+    return { refreshed: true }
+  }
+
+  const promptTimeout = Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : null
+  const connection = {
+    initialize: (params) => conn.request('initialize', params, STARTUP_TIMEOUT_MS),
+    newSession: (params) => conn.request('session/new', params, STARTUP_TIMEOUT_MS),
+    loadSession: (params) => conn.request('session/load', params, STARTUP_TIMEOUT_MS),
+    closeSession: (params) => conn.request('session/close', params, 10_000),
+    setSessionConfigOption: (params) => conn.request('session/set_config_option', params, 15_000),
+    // Normal prompt turns have no default idle/total timeout; finite protocol boundaries
+    // remain enforced on initialize/new/load/close/set_config_option, MCP 165s hold limit, and cancel.
+    prompt: (params) => conn.request('session/prompt', params, promptTimeout, { resetOnActivity: promptTimeout !== null }),
+    cancel: (params) => {
+      conn.notify('session/cancel', params)
+      return Promise.resolve()
+    },
+  }
+
+  const exited = conn.finished.then((r) => r?.code ?? 0)
+  return {
+    connection,
+    exited,
+    close,
+    pid: conn.pid,
+    mcpChannelMode: resolvedChannelMode,
+    lazyServerName: resolvedChannelMode === 'unified' ? UNIFIED_MCP_SERVER_NAME : LAZY_MCP_SERVER_NAME,
+    sessionMcpServers,
+    hasUnifiedBridge: Boolean(unifiedBridge),
+    hasEagerBridge: Boolean(unifiedBridge || eagerBridge),
+    hasLazyBridge: Boolean(unifiedBridge || lazyBridge),
+    updateTools,
+  }
+}
+
+/**
+ * Helper mapping sequential ACP chunks into DSH `StreamChunk` blocks.
+ */
+class DshStepEmitter {
+  constructor(queue, { provider, model }) {
+    this.queue = queue
+    this.provider = provider
+    this.model = model
+    this.blocks = []
+    this.textIndex = undefined
+    this.reasoningIndex = undefined
+    this.usageData = undefined
+    this.finished = false
+  }
+
+  get done() {
+    return this.finished
+  }
+
+  text(delta) {
+    if (!delta || this.finished) return
+    this.#endReasoning()
+    if (this.textIndex === undefined) {
+      this.textIndex = this.blocks.length
+      this.blocks.push({ type: 'text', text: '' })
+      this.queue.push({ type: 'block-start', index: this.textIndex, blockType: 'text' })
+    }
+    this.blocks[this.textIndex].text += delta
+    this.queue.push({ type: 'text-delta', index: this.textIndex, text: delta })
+  }
+
+  reasoning(delta) {
+    if (!delta || this.finished) return
+    this.#endText()
+    if (this.reasoningIndex === undefined) {
+      this.reasoningIndex = this.blocks.length
+      this.blocks.push({ type: 'reasoning', text: '' })
+      this.queue.push({ type: 'block-start', index: this.reasoningIndex, blockType: 'reasoning' })
+    }
+    this.blocks[this.reasoningIndex].text += delta
+    this.queue.push({ type: 'reasoning-delta', index: this.reasoningIndex, text: delta })
+  }
+
+  toolCall(call) {
+    if (this.finished) return
+    this.#endText()
+    this.#endReasoning()
+    const index = this.blocks.length
+    const argsJson = JSON.stringify(call.arguments ?? {})
+    const block = {
+      type: 'tool-call',
+      id: call.id,
+      name: call.name,
+      arguments: argsJson,
+    }
+    this.blocks.push(block)
+    this.queue.push({ type: 'block-start', index, blockType: 'tool-call' })
+    this.queue.push({
+      type: 'tool-call-delta',
+      index,
+      id: call.id,
+      name: call.name,
+      argumentsDelta: argsJson,
+    })
+    this.queue.push({ type: 'block-end', index, block })
+  }
+
+  usage(contextTokens, turnUsage) {
+    if (this.finished) return
+    if (turnUsage) {
+      const rawInput = Number(turnUsage.inputTokens ?? turnUsage.input_tokens ?? 0) || 0
+      const outputTokens = Number(turnUsage.outputTokens ?? turnUsage.output_tokens ?? 0) || 0
+      const cacheReadTokens = Number(turnUsage.cachedReadTokens ?? turnUsage.cached_read_tokens ?? 0) || 0
+      const cacheWriteTokens = Number(turnUsage.cachedWriteTokens ?? turnUsage.cached_write_tokens ?? 0) || 0
+      const reasoningTokens = Number(turnUsage.thoughtTokens ?? turnUsage.thought_tokens ?? 0) || 0
+      const reportedTotal = Number(turnUsage.totalTokens ?? turnUsage.total_tokens ?? 0) || 0
+      let inputTokens = rawInput
+      if (
+        cacheReadTokens > 0 &&
+        rawInput >= cacheReadTokens &&
+        reportedTotal > 0 &&
+        Math.abs(reportedTotal - (rawInput + outputTokens + reasoningTokens)) <=
+          Math.abs(reportedTotal - (rawInput + cacheReadTokens + outputTokens + reasoningTokens))
+      ) {
+        inputTokens = Math.max(0, rawInput - cacheReadTokens - cacheWriteTokens)
+      }
+      const totalTokens = reportedTotal > 0
+        ? reportedTotal
+        : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+      this.usageData = {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+        ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+      }
+    } else if (Number.isFinite(contextTokens) && contextTokens > 0) {
+      this.usageData = {
+        inputTokens: contextTokens,
+        outputTokens: 0,
+        totalTokens: contextTokens,
+      }
+    }
+  }
+
+  assembledMessage(replayEnvelope) {
+    return {
+      role: 'assistant',
+      content: this.blocks.map((b) => ({ ...b })),
+      source: {
+        kind: 'model',
+        provider: this.provider,
+        model: this.model,
+        ...(replayEnvelope ? { replayState: replayEnvelope } : {}),
+      },
+    }
+  }
+
+  finish(kind, replayPayload) {
+    if (this.finished) return
+    this.finished = true
+    this.#endText()
+    this.#endReasoning()
+    if (this.usageData) {
+      this.queue.push({ type: 'usage', usage: this.usageData })
+    }
+    const replayEnvelope = replayPayload ? { response: replayPayload } : undefined
+    this.queue.push({
+      type: 'finish',
+      reason: { kind },
+      ...(replayEnvelope ? { replayState: replayEnvelope } : {}),
+    })
+    this.queue.end()
+  }
+
+  fail(failure, aborted = false) {
+    if (this.finished) return
+    this.finished = true
+    this.#endText()
+    this.#endReasoning()
+    if (this.usageData) {
+      this.queue.push({ type: 'usage', usage: this.usageData })
+    }
+    this.queue.push({
+      type: 'finish',
+      reason: aborted ? { kind: 'aborted', failure } : { kind: 'error', failure },
+    })
+    this.queue.end()
+  }
+
+  #endText() {
+    if (this.textIndex === undefined) return
+    const block = this.blocks[this.textIndex]
+    if (block?.type === 'text') {
+      this.queue.push({ type: 'block-end', index: this.textIndex, block: { ...block } })
+    }
+    this.textIndex = undefined
+  }
+
+  #endReasoning() {
+    if (this.reasoningIndex === undefined) return
+    const block = this.blocks[this.reasoningIndex]
+    if (block?.type === 'reasoning') {
+      this.queue.push({ type: 'block-end', index: this.reasoningIndex, block: { ...block } })
+    }
+    this.reasoningIndex = undefined
+  }
+}
+
+export class AgyBridgeHost {
+  #geminiDir
+  #appDataDir
+  #options
+  #ownedConversations = new Set()
+  #exits = new Set()
+  #process = undefined
+  #conversation = undefined
+  #ledger = undefined
+  #pending = undefined
+  #queued = []
+  #step = undefined
+  #turn = undefined
+  #turns = new Set()
+  #loading = undefined
+  #idleStop = undefined
+  #contextTokens = 0
+  #contextWindow = undefined
+  #held = undefined
+  #announced = new Map()
+  #announcementWaiters = new Set()
+  #processStarts = 0
+  #listChangedRefreshes = 0
+
+  constructor({
+    geminiDir,
+    appDataDir = DEFAULT_APP_DATA_DIR,
+    executable,
+    autoInstall = false,
+    progressiveDisclosure = 'native',
+    mcpChannelMode = 'auto',
+    turnTimeoutMs = 0,
+    nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
+    onModelContextWindow,
+    startTransport,
+    resolveImage,
+    holdLimitMs = HOLD_LIMIT_MS,
+    cancelTimeoutMs = CANCEL_TIMEOUT_MS,
+    announcementTimeoutMs = ANNOUNCEMENT_TIMEOUT_MS,
+    startupTimeoutMs = STARTUP_TIMEOUT_MS,
+    idleStopMs = IDLE_STOP_MS,
+    schedule = scheduleTimer,
+    readCheckpoint = readConversationCheckpoint,
+    forkStore = forkConversation,
+    deleteStore = deleteConversation,
+  } = {}) {
+    this.#geminiDir = geminiDir || defaultGeminiDir()
+    this.#appDataDir = appDataDir
+    this.#options = {
+      executable,
+      autoInstall,
+      progressiveDisclosure: progressiveDisclosure === 'fallback' ? 'fallback' : 'native',
+      mcpChannelMode: ['auto', 'unified', 'dual'].includes(mcpChannelMode) ? mcpChannelMode : 'auto',
+      turnTimeoutMs: Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : 0,
+      nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
+      onModelContextWindow: typeof onModelContextWindow === 'function' ? onModelContextWindow : undefined,
+      startTransport: startTransport ?? startDefaultBridgeTransport,
+      resolveImage,
+      holdLimitMs,
+      cancelTimeoutMs,
+      announcementTimeoutMs,
+      startupTimeoutMs,
+      idleStopMs,
+      schedule,
+      readCheckpoint,
+      forkStore,
+      deleteStore,
+    }
+    if (holdLimitMs <= 0 || cancelTimeoutMs <= 0 || holdLimitMs + cancelTimeoutMs >= 180_000) {
+      throw new Error('Antigravity CLI hold + cancel timeout must stay below the 180s MCP deadline')
+    }
+  }
+
+  get conversationId() {
+    return this.#conversation?.id
+  }
+
+  get hasPendingTurn() {
+    return this.#turn !== undefined || this.#pending !== undefined || this.#step !== undefined
+  }
+
+  get processStarts() {
+    return this.#processStarts
+  }
+
+  get listChangedRefreshes() {
+    return this.#listChangedRefreshes
+  }
+
+  get processPid() {
+    return this.#process?.pid
+  }
+
+  get progressiveMode() {
+    return this.#options.progressiveDisclosure
+  }
+
+  get mcpChannelMode() {
+    return this.#process?.mcpChannelMode ?? this.#options.mcpChannelMode
+  }
+
+  get contextWindow() {
+    return this.#contextWindow
+  }
+
+  /** Stream one DSH `LlmAdapter.stream(options)` step as canonical `StreamChunk`s. */
+  stream(options, { cwd = process.cwd(), resolveImage } = {}) {
+    const queue = createAsyncQueue()
+    const emitter = new DshStepEmitter(queue, {
+      provider: options.provider,
+      model: options.model,
+    })
+    void this.#runStep(options, { cwd, resolveImage: resolveImage ?? this.#options.resolveImage }, emitter).catch(
+      (err) => {
+        const aborted = Boolean(options?.signal?.aborted)
+        const failure = classifyDshFailure(err, { geminiDir: this.#geminiDir })
+        emitter.fail(failure, aborted || failure.code === 'ABORTED')
+      },
+    )
+    return queue
+  }
+
+  async #runStep(options, { cwd, resolveImage }, emitter) {
+    if (this.#step) {
+      throw new Error('Antigravity CLI bridge is already running a request for this session')
+    }
+    this.#cancelIdleStop()
+
+    const { system, messages } = splitSystemAndConversation(options)
+    const step = {
+      emitter,
+      messages,
+      done: deferred(),
+      interrupted: deferred(),
+      controller: new AbortController(),
+      aborted: false,
+    }
+    this.#step = step
+
+    const onAbort = () => {
+      step.aborted = true
+      this.#fail(new Error('Request was aborted'))
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      if (options.signal?.aborted) onAbort()
+      step.controller.signal.throwIfAborted()
+
+      const progressiveMode = this.#options.progressiveDisclosure
+      const { eagerTools, lazyTools, allTools } = partitionMcpTools(options.tools, {
+        progressiveDisclosure: progressiveMode,
+      })
+      const eagerKey = stableStringify(eagerTools)
+      const lazyKey = stableStringify(lazyTools)
+      const toolsKey = stableStringify({ eagerTools, lazyTools })
+      const buildEffectiveSystem = (lazyServerName) => {
+        const deferredPrompt = progressiveMode === 'native'
+          ? formatDeferredMcpPromptSection(lazyTools, lazyServerName)
+          : ''
+        return deferredPrompt
+          ? (system ? `${system}\n\n${deferredPrompt}` : deferredPrompt)
+          : system
+      }
+
+      const agy = this.#process
+      let processMoves = !agy || agy.cwd !== cwd
+      let toolsRefreshedInPlace = false
+
+      if (!processMoves && agy.toolsKey !== toolsKey) {
+        const eagerChanged = agy.eagerKey !== eagerKey
+        const lazyChanged = agy.lazyKey !== lazyKey
+        const canInPlace =
+          typeof agy.updateTools === 'function' &&
+          (!eagerChanged || agy.hasEagerBridge) &&
+          (!lazyChanged || agy.hasLazyBridge)
+        if (canInPlace) {
+          let refreshed = false
+          try {
+            const res = await this.#setup(
+              agy.updateTools({
+                eagerTools,
+                lazyTools,
+                eagerChanged,
+                lazyChanged,
+                timeoutMs: LIST_CHANGED_TIMEOUT_MS,
+              }),
+            )
+            refreshed = res?.refreshed === true
+          } catch {
+            refreshed = false
+          }
+          if (refreshed) {
+            toolsRefreshedInPlace = true
+            this.#listChangedRefreshes += 1
+            agy.tools = new Map(allTools.map((t) => [t.name, t]))
+            agy.toolsKey = toolsKey
+            agy.eagerKey = eagerKey
+            agy.lazyKey = lazyKey
+          } else {
+            processMoves = true
+          }
+        } else {
+          processMoves = true
+        }
+      }
+
+      // AGY freezes its per-turn tool declarations when `session/prompt` starts.
+      // When a dynamic tool change happened during a parked tool call and we
+      // refreshed MCP in place via `list_changed`, detach the parked turn cleanly
+      // so the tool result starts a fresh `session/prompt` turn on the SAME PID
+      // with the refreshed tool declarations!
+      if (toolsRefreshedInPlace && !processMoves && this.#pending?.state === 'parked') {
+        const pending = this.#pending
+        this.#detach(pending)
+        if (pending.drain) await this.#setup(pending.drain)
+      }
+
+      let effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
+      let systemKey = effectiveSystem
+
+      let plan = planTurn(messages, this.#ledger)
+      const parkedTurnMoves =
+        this.#pending?.state !== 'detached' &&
+        this.#pending !== undefined &&
+        (processMoves ||
+          this.#conversation?.systemKey !== systemKey ||
+          this.#conversation.model !== options.model ||
+          this.#conversation.requestedEffort !== options.reasoningEffort)
+
+      if (
+        plan.kind === 'resume' &&
+        (!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
+      ) {
+        plan = planTurn(messages, undefined)
+      }
+
+      if (plan.kind !== 'resume') {
+        await this.#setup(this.#abandonTurn())
+      }
+
+      if (!this.#process || processMoves) {
+        const pending = this.#pending
+        if (pending) {
+          this.#detach(pending)
+          if (pending.drain) await this.#setup(pending.drain)
+        }
+        await this.#startProcess({ eagerTools, lazyTools, allTools, eagerKey, lazyKey, toolsKey }, cwd, step)
+        effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
+        systemKey = effectiveSystem
+      }
+
+      let loadId
+      if (plan.kind === 'resume') {
+        const conversation = this.#conversation
+        if (!conversation) throw new Error('Antigravity CLI conversation was lost')
+        if (!conversation.loaded || conversation.systemKey !== systemKey) {
+          loadId = conversation.id
+        }
+      } else if (plan.kind === 'restore') {
+        let forkId
+        try {
+          forkId = this.#options.forkStore(
+            this.#geminiDir,
+            plan.conversationId,
+            plan.checkpoint,
+            plan.digest,
+            this.#appDataDir,
+          )
+        } catch {
+          /* checkpoint unavailable or stale; fall back to clean transcript replay */
+        }
+        if (forkId) {
+          this.#ownedConversations.add(forkId)
+          loadId = forkId
+        } else {
+          plan = { kind: 'fresh', replay: [...messages] }
+        }
+      }
+
+      if (loadId) {
+        try {
+          await this.#setup(this.#loadConversation(loadId, effectiveSystem, systemKey, cwd))
+        } catch (err) {
+          if (step.controller.signal.aborted) throw err
+          this.#stopProcess()
+          await this.#startProcess({ eagerTools, lazyTools, allTools, eagerKey, lazyKey, toolsKey }, cwd, step)
+          plan = { kind: 'fresh', replay: [...messages] }
+        }
+      }
+
+      const replay =
+        plan.kind === 'resume'
+          ? undefined
+          : await replayPrompt(plan.replay, { allMessages: messages, resolveImage })
+
+      if (plan.kind === 'fresh') {
+        await this.#setup(this.#unloadConversation())
+        const proc = this.#requireProcess()
+        const meta = systemMeta(effectiveSystem)
+        const created = await this.#setup(
+          proc.connection.newSession({
+            cwd,
+            mcpServers: proc.sessionMcpServers ?? [],
+            ...(meta ? { _meta: meta } : {}),
+          }),
+        )
+        const sid = created?.sessionId
+        if (!sid) throw new Error('Antigravity CLI session/new returned no sessionId')
+        this.#ownedConversations.add(sid)
+        this.#conversation = {
+          id: sid,
+          systemKey,
+          loaded: true,
+          agyModels: modelValuesFromConfig(created.configOptions),
+          defaultEffort: thoughtLevelFromConfig(created.configOptions),
+        }
+        this.#contextTokens = 0
+      }
+
+      await this.#setup(this.#configure(options.model, options.reasoningEffort))
+      step.controller.signal.throwIfAborted()
+
+      if (plan.kind === 'resume') {
+        const pending = this.#pending
+        if (pending?.drain) await this.#setup(pending.drain)
+        if (plan.toolResult && pending?.state === 'detached') {
+          this.#releasePending()
+          const late = await lateToolResultPrompt(plan.toolResult, { allMessages: messages, resolveImage })
+          const tailBlocks = (await Promise.all(plan.input.map((m) => inputBlocks(m, resolveImage)))).flat()
+          this.#prompt([...late, ...tailBlocks])
+        } else {
+          pending?.expiry.cancel()
+          const delivery = plan.toolResult
+            ? await toolResultDelivery(plan.toolResult, { allMessages: messages, resolveImage })
+            : undefined
+          const tailBlocks = (await Promise.all(plan.input.map((m) => inputBlocks(m, resolveImage)))).flat()
+          const steer = [...(delivery?.prompt ?? []), ...tailBlocks]
+          if (steer.length > 0) {
+            const previous = this.#turn
+            this.#prompt(steer)
+            if (previous) {
+              await this.#setup(
+                withTimeout(
+                  previous.response.promise,
+                  this.#options.cancelTimeoutMs,
+                  'Antigravity CLI did not accept steering',
+                  this.#options.schedule,
+                ),
+              )
+            }
+          }
+          if (pending?.drain) await this.#setup(pending.drain)
+          if (delivery) {
+            if (this.#pending !== pending || !pending || pending.state !== 'parked') {
+              throw new Error('Antigravity CLI tool continuation was interrupted')
+            }
+            this.#releasePending()?.settle(delivery.mcp)
+            const sibling = this.#queued.shift()
+            if (sibling) this.#park(sibling, step)
+          }
+        }
+      } else {
+        if (!replay?.length) {
+          throw new Error('Antigravity CLI has nothing new to send for this request')
+        }
+        this.#prompt(replay)
+      }
+
+      await step.done.promise
+    } catch (err) {
+      this.#fail(err)
+      throw err
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort)
+      if (this.#step === step) this.#step = undefined
+      this.#armIdleStop()
+    }
+  }
+
+  close() {
+    this.#cancelIdleStop()
+    this.#fail(new Error('Antigravity CLI session closed'))
+    this.#conversation = undefined
+  }
+
+  async dispose({ deleteOwned = false } = {}) {
+    this.close()
+    try {
+      await withTimeout(
+        Promise.all([...this.#exits]),
+        this.#options.cancelTimeoutMs,
+        'Antigravity CLI did not exit',
+        this.#options.schedule,
+      )
+    } catch {
+      /* ignore exit timeout on teardown */
+    }
+    if (deleteOwned) {
+      await Promise.allSettled(
+        [...this.#ownedConversations].map((id) =>
+          this.#options.deleteStore(this.#geminiDir, id, this.#appDataDir),
+        ),
+      )
+      this.#ownedConversations.clear()
+    }
+  }
+
+  async #setup(operation) {
+    const step = this.#step
+    if (!step) throw new Error('Antigravity CLI request ended during setup')
+    return await withTimeout(
+      Promise.race([operation, step.interrupted.promise]),
+      this.#options.startupTimeoutMs,
+      'Antigravity CLI setup timed out',
+      this.#options.schedule,
+    )
+  }
+
+  #requireProcess() {
+    if (!this.#process) throw new Error('Antigravity CLI process is unavailable')
+    return this.#process
+  }
+
+  #cancelIdleStop() {
+    this.#idleStop?.cancel()
+    this.#idleStop = undefined
+  }
+
+  #armIdleStop() {
+    this.#cancelIdleStop()
+    if (!this.#process || this.hasPendingTurn) return
+    this.#idleStop = this.#options.schedule(this.#options.idleStopMs, () => {
+      this.#idleStop = undefined
+      if (this.#process && !this.hasPendingTurn) this.#stopProcess()
+    })
+  }
+
+  async #startProcess({ eagerTools, lazyTools, allTools, eagerKey, lazyKey, toolsKey }, cwd, step) {
+    const detached = this.#pending?.state === 'detached' ? this.#pending : undefined
+    const ledger = this.#ledger
+    this.#stopProcess()
+    if (detached) {
+      this.#pending = detached
+      this.#ledger = ledger
+    }
+    const token = {}
+    const starting = this.#options.startTransport({
+      executable: this.#options.executable,
+      autoInstall: this.#options.autoInstall,
+      geminiDir: this.#geminiDir,
+      cwd,
+      tools: eagerTools,
+      eagerTools,
+      lazyTools,
+      progressiveDisclosure: this.#options.progressiveDisclosure,
+      mcpChannelMode: this.#options.mcpChannelMode,
+      turnTimeoutMs: this.#options.turnTimeoutMs,
+      nativeAutoCompactOverride: this.#options.nativeAutoCompactOverride,
+      signal: step.controller.signal,
+      onCall: async (name, args, id) => {
+        try {
+          return await this.#onToolCall(token, name, args, id)
+        } catch (err) {
+          if (this.#process?.token === token) this.#fail(err)
+          return errorOutput('Tool transport failed; the turn was stopped.')
+        }
+      },
+      onUpdate: (notification) => {
+        if (this.#process?.token !== token) return
+        try {
+          this.#onUpdate(notification)
+        } catch (err) {
+          this.#fail(err)
+        }
+      },
+    })
+    void starting.then(
+      (t) => {
+        if (step.controller.signal.aborted) t.close()
+      },
+      () => {},
+    )
+    const transport = await this.#setup(starting)
+    const agy = {
+      connection: transport.connection,
+      exited: transport.exited,
+      close: () => transport.close(),
+      pid: transport.pid,
+      mcpChannelMode: transport.mcpChannelMode ?? 'dual',
+      lazyServerName: transport.lazyServerName ?? LAZY_MCP_SERVER_NAME,
+      sessionMcpServers: Array.isArray(transport.sessionMcpServers) ? transport.sessionMcpServers : [],
+      hasUnifiedBridge: Boolean(transport.hasUnifiedBridge),
+      hasEagerBridge: Boolean(transport.hasEagerBridge),
+      hasLazyBridge: Boolean(transport.hasLazyBridge),
+      updateTools: typeof transport.updateTools === 'function' ? transport.updateTools : undefined,
+      token,
+      toolsKey,
+      eagerKey,
+      lazyKey,
+      tools: new Map(allTools.map((t) => [t.name, t])),
+      cwd,
+    }
+    this.#process = agy
+    this.#processStarts += 1
+    this.#exits.add(transport.exited)
+    void transport.exited.then(
+      (code) => {
+        this.#exits.delete(transport.exited)
+        if (this.#process === agy) this.#fail(new Error(`Antigravity CLI exited with code ${code}`))
+      },
+      () => {
+        this.#exits.delete(transport.exited)
+        if (this.#process === agy) this.#fail(new Error('Antigravity CLI process exit failed'))
+      },
+    )
+    await this.#setup(
+      agy.connection.initialize({
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+      }),
+    )
+  }
+
+  #stopProcess() {
+    const agy = this.#process
+    this.#process = undefined
+    if (this.#turn || this.#pending) this.#ledger = undefined
+    this.#turn?.stopped.reject(new Error('Antigravity CLI turn stopped'))
+    this.#turn = undefined
+    for (const turn of this.#turns) {
+      const err = new Error('Antigravity CLI turn stopped')
+      turn.stopped.reject(err)
+      turn.response.reject(err)
+    }
+    this.#turns.clear()
+    const cancelled = errorOutput('Tool call cancelled: the host stopped this turn.')
+    this.#releasePending()?.settle(cancelled)
+    this.#dropQueued(cancelled)
+    for (const waiter of this.#announcementWaiters) waiter.finish(false)
+    this.#announced.clear()
+    if (this.#conversation) this.#conversation.loaded = false
+    if (agy) agy.close()
+  }
+
+  async #unloadConversation() {
+    const conv = this.#conversation
+    if (conv?.loaded) {
+      await this.#requireProcess().connection.closeSession({ sessionId: conv.id }).catch(() => {})
+      conv.loaded = false
+    }
+  }
+
+  async #loadConversation(id, system, systemKey, cwd) {
+    conversationStorePath(this.#geminiDir, id, this.#appDataDir)
+    const agy = this.#requireProcess()
+    await this.#unloadConversation()
+    const loading = {}
+    this.#loading = loading
+    try {
+      const step = this.#step
+      const meta = systemMeta(system)
+      const loaded = await agy.connection.loadSession({
+        sessionId: id,
+        cwd,
+        mcpServers: agy.sessionMcpServers ?? [],
+        ...(meta ? { _meta: meta } : {}),
+      })
+      if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted) {
+        throw new Error('Antigravity CLI load was interrupted')
+      }
+      this.#conversation = {
+        id,
+        systemKey,
+        loaded: true,
+        agyModels: modelValuesFromConfig(loaded?.configOptions),
+        defaultEffort: thoughtLevelFromConfig(loaded?.configOptions),
+      }
+      this.#contextTokens = 0
+    } finally {
+      if (this.#loading === loading) this.#loading = undefined
+    }
+  }
+
+  async #configure(modelId, effort) {
+    const conv = this.#conversation
+    if (!conv) throw new Error('Antigravity CLI conversation is unavailable')
+    const connection = this.#requireProcess().connection
+    const agyModel = resolveAgyModelValue(modelId, effort, conv.agyModels, conv.defaultEffort)
+    if (conv.agyModel !== agyModel) {
+      const res = await connection.setSessionConfigOption({
+        sessionId: conv.id,
+        configId: 'model',
+        value: agyModel,
+      })
+      conv.agyModel = agyModel
+      conv.agyModels = modelValuesFromConfig(res?.configOptions) ?? conv.agyModels
+      conv.defaultEffort = thoughtLevelFromConfig(res?.configOptions) ?? conv.defaultEffort
+      conv.effort = thoughtLevelFromConfig(res?.configOptions)
+    }
+    conv.model = modelId
+    const desired = agyModel === modelId ? (effort ?? conv.defaultEffort) : undefined
+    if (desired && conv.effort !== desired) {
+      await connection.setSessionConfigOption({
+        sessionId: conv.id,
+        configId: 'thought_level',
+        value: desired,
+      })
+      conv.effort = desired
+    }
+    conv.requestedEffort = effort
+  }
+
+  #prompt(blocks) {
+    const conv = this.#conversation
+    if (!conv) throw new Error('Antigravity CLI conversation is unavailable')
+    const turn = {
+      conversationId: conv.id,
+      response: deferred(),
+      stopped: deferred(),
+      cancelling: false,
+    }
+    this.#held = undefined
+    this.#turn = turn
+    this.#turns.add(turn)
+    void turn.response.promise
+      .then(
+        (response) => {
+          this.#turns.delete(turn)
+          this.#turnEnded(turn, response)
+        },
+        (err) => {
+          this.#turns.delete(turn)
+          if (this.#turn === turn && !turn.cancelling) this.#fail(err)
+        },
+      )
+      .catch((err) => this.#fail(err))
+    try {
+      void this.#requireProcess()
+        .connection.prompt({ sessionId: conv.id, prompt: blocks })
+        .then(turn.response.resolve, turn.response.reject)
+    } catch (err) {
+      turn.response.reject(err)
+    }
+  }
+
+  #releasePending() {
+    const pending = this.#pending
+    this.#pending = undefined
+    pending?.expiry.cancel()
+    return pending
+  }
+
+  #detach(pending) {
+    if (this.#pending !== pending || pending.state !== 'parked') return
+    pending.expiry.cancel()
+    this.#dropQueued(errorOutput('Tool call cancelled before execution: the turn was interrupted.'))
+    pending.state = 'cancelling'
+    pending.drain = this.#cancelTurn().then(() => {
+      if (this.#pending !== pending) {
+        throw new Error('Antigravity CLI tool call was interrupted during cancellation')
+      }
+      pending.state = 'detached'
+      pending.settle(
+        errorOutput(
+          'Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.',
+        ),
+      )
+    })
+    void pending.drain.catch((err) => this.#fail(err))
+  }
+
+  #cancelTurn() {
+    const turn = this.#turn
+    if (!turn) return Promise.resolve()
+    if (turn.cancellation) return turn.cancellation
+    turn.cancelling = true
+    turn.cancellation = (async () => {
+      const connection = this.#requireProcess().connection
+      const [, response] = await withTimeout(
+        Promise.race([
+          Promise.all([connection.cancel({ sessionId: turn.conversationId }), turn.response.promise]),
+          turn.stopped.promise,
+        ]),
+        this.#options.cancelTimeoutMs,
+        'Antigravity CLI did not confirm cancellation',
+        this.#options.schedule,
+      )
+      if (response?.stopReason !== 'cancelled' || this.#turn !== turn) {
+        throw new Error('Antigravity CLI cancellation was not acknowledged')
+      }
+      this.#turn = undefined
+      this.#announced.clear()
+    })()
+    return turn.cancellation
+  }
+
+  async #abandonTurn() {
+    this.#ledger = undefined
+    this.#pending?.expiry.cancel()
+    try {
+      if (this.#pending?.drain) await this.#pending.drain
+      await this.#cancelTurn()
+      const cancelled = errorOutput('Tool call cancelled: the supplied conversation changed.')
+      this.#releasePending()?.settle(cancelled)
+      this.#dropQueued(cancelled)
+    } catch {
+      this.#stopProcess()
+    }
+  }
+
+  async #onToolCall(token, name, args, callerId) {
+    const agy = this.#process
+    if (!agy || agy.token !== token) return errorOutput('Tool call belongs to a stopped process.')
+    const tool = agy.tools.get(name)
+    if (!tool) {
+      const shown = String(name ?? '').slice(0, 128)
+      this.#fail(new Error(`Antigravity CLI requested an unknown tool: ${shown}`))
+      return errorOutput(`Unknown tool: ${shown}; no execution occurred.`)
+    }
+    const announced = await this.#awaitAnnouncement(name)
+    const step = this.#step
+    const live = step && !step.emitter.done && !step.aborted ? step : undefined
+    const conversationId = this.#conversation?.id
+    if (
+      !announced ||
+      this.#process !== agy ||
+      !conversationId ||
+      (callerId !== undefined && callerId !== conversationId) ||
+      !this.#turn ||
+      this.#turn.cancelling ||
+      (this.#pending ? this.#pending.state !== 'parked' : !live)
+    ) {
+      if (this.#process === agy) {
+        this.#fail(new Error('Antigravity CLI requested a tool outside the active step'))
+      }
+      return errorOutput('Tool call rejected; no execution occurred.')
+    }
+    const validation = validateToolArgs(tool.inputSchema, args)
+    if (!validation.success) {
+      return errorOutput(describeToolArguments(tool, args, validation))
+    }
+    const result = deferred()
+    const pending = {
+      call: { id: `agy_${randomUUID().replaceAll('-', '')}`, name, arguments: args },
+      state: 'parked',
+      settle: result.resolve,
+      expiry: this.#options.schedule(this.#options.holdLimitMs, () => {
+        if (this.#pending === pending) this.#detach(pending)
+        else pending.expired = true
+      }),
+    }
+    if (live && !this.#pending) this.#park(pending, live)
+    else this.#queued.push(pending)
+    return await result.promise
+  }
+
+  #park(pending, step) {
+    const conversationId = this.#conversation?.id
+    if (!conversationId) throw new Error('Antigravity CLI conversation is unavailable')
+    this.#pending = pending
+    this.#releaseHeld(step.emitter)
+    step.emitter.toolCall(pending.call)
+    step.emitter.usage(this.#contextTokens)
+    const assistantMsg = step.emitter.assembledMessage()
+    const transcript = [...step.messages, assistantMsg]
+    const digest = transcriptDigest(transcript)
+    const payload = { type: 'antigravityCli', conversationId, digest }
+    step.emitter.finish('tool-calls', payload)
+    this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id }
+    step.done.resolve()
+    if (pending.expired) this.#detach(pending)
+  }
+
+  #dropQueued(output) {
+    for (const call of this.#queued.splice(0)) {
+      call.expiry.cancel()
+      call.settle(output)
+    }
+  }
+
+  #awaitAnnouncement(name) {
+    const count = this.#announced.get(name) ?? 0
+    if (count > 0) {
+      this.#announced.set(name, count - 1)
+      return Promise.resolve(true)
+    }
+    const gate = deferred()
+    const waiter = {
+      name,
+      finish: (announced) => {
+        timer.cancel()
+        this.#announcementWaiters.delete(waiter)
+        gate.resolve(announced)
+      },
+    }
+    const timer = this.#options.schedule(this.#options.announcementTimeoutMs, () => waiter.finish(false))
+    this.#announcementWaiters.add(waiter)
+    return gate.promise
+  }
+
+  #onUpdate(notification) {
+    if (
+      this.#loading ||
+      !this.#turn ||
+      notification?.sessionId !== this.#conversation?.id ||
+      this.#turn.cancelling
+    ) {
+      return
+    }
+    const update = notification.update
+    if (!update) return
+    const emitter = this.#step?.aborted ? undefined : this.#step?.emitter
+    switch (update.sessionUpdate) {
+      case 'agent_message_chunk':
+      case 'agent_thought_chunk': {
+        if (update.content?.type !== 'text') return
+        this.#streamText(
+          update.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning',
+          update.content.text,
+          emitter,
+        )
+        return
+      }
+      case 'usage_update': {
+        if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used >= 0) {
+          this.#contextTokens = update.used
+        }
+        if (typeof update.size === 'number' && Number.isInteger(update.size) && update.size > 0) {
+          this.#contextWindow = update.size
+          const modelId = this.#conversation?.model
+          if (modelId) {
+            try { this.#options.onModelContextWindow?.(modelId, update.size) } catch { /* ignore */ }
+          }
+        }
+        return
+      }
+      case 'tool_call': {
+        const name = announcedToolName(update, this.#process?.tools)
+        if (!name) return
+        const waiter = [...this.#announcementWaiters].find((w) => w.name === name)
+        if (waiter) waiter.finish(true)
+        else this.#announced.set(name, (this.#announced.get(name) ?? 0) + 1)
+        return
+      }
+      default:
+        return
+    }
+  }
+
+  #streamText(kind, chunk, emitter) {
+    if (this.#held?.kind !== kind) this.#releaseHeld(emitter)
+    const text = (this.#held?.text ?? '') + chunk
+    this.#held = undefined
+    const exhausted = quotaNotice(RETRY_NOTICE_RE, text)
+    if (exhausted) {
+      this.#rateLimited(exhausted)
+      return
+    }
+    const lineStart = text.lastIndexOf('\n') + 1
+    const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length
+    const warnIdx = TRAILING_WARNING_RE.exec(text)?.index ?? text.length
+    const visible = text.slice(0, Math.min(retryStart, warnIdx))
+    if (visible.length < text.length) this.#held = { kind, text: text.slice(visible.length) }
+    if (visible) this.#emit(emitter, kind, visible)
+  }
+
+  #releaseHeld(emitter) {
+    const held = this.#held
+    this.#held = undefined
+    if (held) this.#emit(emitter, held.kind, held.text)
+  }
+
+  #emit(emitter, kind, text) {
+    if (!emitter) return
+    if (kind === 'text') emitter.text(text)
+    else emitter.reasoning(text)
+  }
+
+  #rateLimited(detail) {
+    const err = Object.assign(new Error(`Antigravity CLI rate limited: ${detail}`), { dshCode: 'RATE_LIMIT' })
+    const fail = () => this.#fail(err)
+    this.#cancelTurn().then(fail, fail)
+  }
+
+  #turnEnded(turn, response) {
+    if (this.#turn !== turn || turn.cancelling) return
+    this.#turn = undefined
+    const step = this.#step
+    if (!step || step.emitter.done || this.#pending) {
+      this.#fail(new Error('Antigravity CLI ended a turn while its tool was still parked'))
+      return
+    }
+    if (response?.stopReason === 'cancelled') {
+      this.#fail(new Error('Antigravity CLI cancelled the request'))
+      return
+    }
+    const emitter = step.emitter
+    const exhausted = this.#held && quotaNotice(FINAL_NOTICE_RE, this.#held.text)
+    if (exhausted) {
+      this.#fail(Object.assign(new Error(`Antigravity CLI rate limited: ${exhausted}`), { dshCode: 'RATE_LIMIT' }))
+      return
+    }
+    this.#releaseHeld(emitter)
+
+    const hasUsable = emitter.blocks.some(
+      (b) => (b.type === 'text' && b.text.trim().length > 0) || b.type === 'tool-call',
+    )
+    if (!hasUsable) {
+      this.#fail(Object.assign(new Error('Antigravity CLI ended the request without a usable response'), { dshCode: 'EMPTY_RESPONSE' }))
+      return
+    }
+
+    emitter.usage(this.#contextTokens, response?.usage)
+    const assistantMsg = emitter.assembledMessage()
+    const transcript = [...step.messages, assistantMsg]
+    const digest = transcriptDigest(transcript)
+    let checkpoint
+    if (response?.stopReason === 'end_turn') {
+      try {
+        checkpoint = this.#options.readCheckpoint(this.#geminiDir, turn.conversationId, digest, this.#appDataDir)
+      } catch {
+        /* no local SQLite checkpoint (e.g. mock transport); live continuation stays active */
+      }
+    }
+    const payload = {
+      type: 'antigravityCli',
+      conversationId: turn.conversationId,
+      digest,
+      ...(checkpoint ? { checkpoint } : {}),
+    }
+    emitter.finish(response?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop', payload)
+    this.#ledger = { entries: ledgerEntries(transcript) }
+    step.done.resolve()
+  }
+
+  #fail(error) {
+    this.#ledger = undefined
+    const step = this.#step
+    if (step) {
+      step.controller.abort(error)
+      step.interrupted.reject(error)
+      step.done.reject(error)
+    }
+    this.#stopProcess()
+  }
+}

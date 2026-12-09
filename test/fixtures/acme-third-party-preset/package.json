@@ -1,0 +1,12 @@
+{
+  "name": "acme-third-party-preset",
+  "version": "1.0.0",
+  "description": "Independent third-party DSH agent preset with zero knowledge of agy2dsh.",
+  "type": "module",
+  "main": "./tool.mjs",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
