@@ -45,6 +45,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     //           and use notifications/tools/list_changed for same-PID dynamic tool updates.
     // 'fallback': explicit legacy fallback using DSH discover_tools + filtered eager tools.
     progressiveDisclosure: 'native',
+    standardAutoDefer: true,
     // 'auto': AGY >= 1.5.26 uses a single unified ACP MCP server (`dsh-tools`) with per-tool
     //         `_meta["antigravity/alwaysLoad"]` (no `--ide-mcp-port` or `nc` required);
     //         AGY < 1.5.26 falls back to the 1.5.25 dual-channel (`--ide-mcp-port` + `dsh-deferred`).
@@ -112,6 +113,7 @@ export function normalizeConfig(raw = {}) {
     progressiveDisclosure: PROGRESSIVE_DISCLOSURE_MODES.includes(rawAcp.progressiveDisclosure)
       ? rawAcp.progressiveDisclosure
       : DEFAULT_CONFIG.acp.progressiveDisclosure,
+    standardAutoDefer: rawAcp.standardAutoDefer !== false,
     mcpChannelMode: MCP_CHANNEL_MODES.includes(rawAcp.mcpChannelMode)
       ? rawAcp.mcpChannelMode
       : DEFAULT_CONFIG.acp.mcpChannelMode,
@@ -176,6 +178,7 @@ export function normalizeConfig(raw = {}) {
   return {
     dshPinnedVersion: DSH_PINNED_VERSION,
     defaultPreset,
+    prompt: { identity: { enabled: input.prompt?.identity?.enabled !== false } },
     acp,
     permission,
     compactor,

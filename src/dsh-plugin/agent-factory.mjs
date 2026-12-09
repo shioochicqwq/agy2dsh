@@ -2,8 +2,7 @@
  * Thin routing AgentFactory for DSH 0.2.3-alpha.3 (`agy2dsh/agent-factory`).
  *
  * Replaces the stock `agent-loop` row (disabled in `cordis.patch.yml`) ONLY to
- * route the two native-AGY-harness presets (`agy-native` unmodified baseline and
- * `agy-optimized-e2` frozen Experimental E2) onto `AgyAcpAgent`.
+ * route AGY Native and the independent optimized experiments onto `AgyAcpAgent`.
  *
  * ALL OTHER SESSIONS delegate verbatim to stock `@deepseek-ai/dsh-agent-loop`
  * (`ReactLoopAgent`), including:
@@ -30,14 +29,14 @@ export const inject = ['agents', 'sessions', 'sessionProjections']
 const NATIVE_ACP_AGENT_GROUPS = new Set(['agy-native', 'agy-optimized'])
 
 /**
- * Only `agy-native` (unmodified AGY harness) and `agy-optimized-e2` (frozen E2)
- * bypass ReactLoopAgent and run directly on `AgyAcpAgent`.
+ * AGY Native and AGY Optimized presets bypass ReactLoopAgent and run
+ * directly on `AgyAcpAgent`.
  * Every DSH Native preset (`agy-dsh-*`), stock preset, and third-party preset
  * runs on stock `ReactLoopAgent` (using `AntigravityAcpLlmAdapter` via `ctx.llm`).
  */
 export function shouldUseNativeAgyAgent({ presetId, savedState }) {
   const desc = presetId ? getPresetDescriptor(presetId) : undefined
-  if (desc) return NATIVE_ACP_AGENT_GROUPS.has(desc.group)
+  if (presetId) return Boolean(desc && NATIVE_ACP_AGENT_GROUPS.has(desc.group))
   if (savedState?.presetId) {
     const savedDesc = getPresetDescriptor(savedState.presetId)
     if (savedDesc) return NATIVE_ACP_AGENT_GROUPS.has(savedDesc.group)
@@ -47,7 +46,7 @@ export function shouldUseNativeAgyAgent({ presetId, savedState }) {
 
 function isDshNativeAgyPreset(presetId) {
   const desc = presetId ? getPresetDescriptor(presetId) : undefined
-  return desc?.group === 'dsh-native'
+  return desc?.group === 'dsh-native' && desc.compatibility === true
 }
 
 async function importHostModule(specifier) {
@@ -195,7 +194,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
         if (!delegate) {
           throw new Error('agy2dsh-agent-factory: no native AgentLoop delegate available')
         }
-        // For our 4 DSH Native presets (`agy-dsh-*`), default provider to `antigravity-acp`
+        // For legacy compatibility presets only, default provider to `antigravity-acp`
         // only when the caller did not explicitly choose another provider.
         // Stock and third-party presets keep their exact caller/host model selection untouched.
         let nextOptions = options

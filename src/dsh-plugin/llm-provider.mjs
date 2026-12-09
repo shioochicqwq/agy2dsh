@@ -11,6 +11,7 @@
  * registers `antigravity-acp` in DSH's configurable-provider & model-discovery
  * directories, and bridges DSH `AttachmentStore` images + `replayState` checkpoints.
  */
+import { getPresetDescriptor } from '../harness-groups.mjs'
 import { tmpdir } from 'node:os'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
 import { resolveAgyBinary } from '../acp/agy-binary.mjs'
@@ -311,10 +312,17 @@ export function createAgyLlmAdapter(
         ))
       : options.tools
 
-    // Apply Standard-only default deferral ONLY for `agy-dsh-standard` sessions.
-    // Never mutates `ptc`, `minimal`, `cordis`, stock presets, or third-party presets!
-    const presetId = resolveSessionPreset(options.sessionId)
-    if (presetId !== 'agy-dsh-standard') {
+    // Standard defaults are scoped by descriptor, not imposed on other presets.
+    const listed = resolveSessionPreset(options.sessionId)
+    const presetId = typeof listed === 'string' ? listed : listed?.id
+    const standard = getPresetDescriptor(presetId)?.optimizations?.progressiveToolDisclosure === true
+    if (config.acp.progressiveDisclosure === 'fallback' &&
+        (!standard || !rehydrated.some((tool) => tool.name === 'discover_tools'))) {
+      // No discovery surface in this scope; do not hide any tool permanently.
+      const eager = rehydrated.map(({ deferLoading: _deferLoading, ...tool }) => tool)
+      return { ...options, tools: eager }
+    }
+    if (!standard) {
       return rehydrated === options.tools ? options : { ...options, tools: rehydrated }
     }
     const activated = config.acp.progressiveDisclosure === 'fallback'
@@ -323,6 +331,7 @@ export function createAgyLlmAdapter(
     const projected = applyProgressiveDisclosure('standard', rehydrated, activated, {
       onlyKnownBuiltins: true,
       preserveExplicitDefer: true,
+      defaultDefer: config.acp.standardAutoDefer,
     })
     return { ...options, tools: projected }
   }
@@ -417,7 +426,11 @@ export function createAgyLlmAdapter(
       }
     },
     async *stream(options) {
-      const effectiveOptions = projectToolsForSession(options)
+      const projected = projectToolsForSession(options)
+      const effectiveOptions = {
+        ...projected,
+        agyIdentity: config.prompt.identity.enabled && !options.purpose && Boolean(options.sessionId),
+      }
       const cwd = resolveSessionCwd(effectiveOptions.sessionId)
       const resolveImage = makeImageResolver(effectiveOptions.provider, effectiveOptions.model, effectiveOptions.signal)
 

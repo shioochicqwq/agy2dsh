@@ -11,7 +11,7 @@
  *      using `antigravity-acp` directly via stock `ReactLoopAgent` with custom prompt + custom tool
  *   3. `acme-third-party-compactor`: independent `CompactionEngine` (`ctx.compaction`) triggered
  *      on a real DSH Session and seamlessly coordinated with `AntigravityAcpLlmAdapter`
- *   4. Standard-only progressive disclosure (`agy-dsh-standard`) keeping third-party tools eager
+ *   4. Standard-only progressive disclosure (`standard`) keeping third-party tools eager
  *      while deferring built-in secondary Standard tools until `discover_tools` activates them.
  */
 import test from 'node:test'
@@ -644,6 +644,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     async ({ sessionId, blocks, lazyMcpClient, emitUpdate }) => {
       const promptText = blocks.map((b) => b.text || '').join('\n')
       if (promptText.includes('USE_LAZY_TOOLS')) {
+        assert.doesNotMatch(promptText, /<USER_REQUEST>/)
         const uri = mcpSchemaResourceUri(LAZY_MCP_SERVER_NAME, 'web_search')
         const schemaRes = await lazyMcpClient.rpc('resources/read', { uri })
         const schema = JSON.parse(schemaRes.contents[0].text)
@@ -694,6 +695,11 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
   try {
     progressiveToolsPlugin.clearStandardActivatedTools()
     progressiveToolsPlugin.apply(ctx, { mode: 'native' })
+    ctx.systemPrompt.section({
+      name: 'deployment:persona-prefix',
+      order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+      text: 'You are a coding agent powered by the {{model}} model.',
+    })
     thirdPartyToolsPlugin.apply(ctx)
     ctx.tools.register({
       name: 'web_search',
@@ -719,8 +725,8 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
 
     const stdCreated = await factory.createAgent(ctx, {
       sessionId: `sess_${randomUUID()}`,
-      meta: { cwd: workDir, agentPreset: 'agy-dsh-standard' },
-      agentOptions: {},
+      meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     const agent = stdCreated.agent
     disposeStd = stdCreated.dispose
@@ -736,6 +742,9 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     assert.ok(observed.advertisedLazyToolsHistory[0].includes('web_search'))
     assert.ok(observed.advertisedLazyToolsHistory[0].includes('acme_deferred_lookup'))
     assert.match(observed.systemPrompts[0], /# dsh-deferred/)
+    assert.match(observed.systemPrompts[0], /^<identity>\nYou are Antigravity,/)
+    assert.equal((observed.systemPrompts[0].match(/<identity>/g) ?? []).length, 1)
+    assert.doesNotMatch(observed.systemPrompts[0], /<artifacts>|powered by DeepSeek Harness/)
 
     const finalText = agent.session.deriveMessages().at(-1).content.map((b) => b.text).join('')
     assert.equal(finalText, 'WEB=search:agy-native;3P=lookup:k1')
@@ -744,8 +753,8 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
 
     const ptcCreated = await factory.createAgent(ctx, {
       sessionId: `sess_ptc_${randomUUID()}`,
-      meta: { cwd: workDir, agentPreset: 'agy-dsh-ptc' },
-      agentOptions: {},
+      meta: { cwd: workDir, agentPreset: 'ptc' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     const ptcAgent = ptcCreated.agent
     disposePtc = ptcCreated.dispose
@@ -815,8 +824,8 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
 
     const created = await factory.createAgent(ctx, {
       sessionId: `sess_${randomUUID()}`,
-      meta: { cwd: workDir, agentPreset: 'agy-dsh-standard' },
-      agentOptions: {},
+      meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     const agent = created.agent
     disposeAgent = created.dispose

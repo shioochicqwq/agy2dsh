@@ -1,7 +1,7 @@
 /**
  * Standard-mode-ONLY progressive tool disclosure for DSH Native (`standard`).
  *
- * Applies ONLY to DSH Native `standard` mode (`agy-dsh-standard`) — NEVER to
+ * Applies ONLY to DSH Native `standard` mode — NEVER to
  * `ptc`, `minimal`, `cordis`, or any third-party DSH preset.
  *
  * Design rules:
@@ -88,7 +88,7 @@ export function applyProgressiveDisclosure(modeId, toolSchemas, activatedNames =
   }
   return toolSchemas.map((schema) => {
     const explicitDeferred = preserveExplicitDefer && schema.deferLoading === true
-    const modeDeferred = isDeferredInMode(modeId, schema.name, options)
+    const modeDeferred = options.defaultDefer !== false && isDeferredInMode(modeId, schema.name, options)
     const deferred = (explicitDeferred || modeDeferred) && !activatedNames.has(schema.name)
     if (deferred) {
       return { ...schema, deferLoading: true }
@@ -179,7 +179,7 @@ export function clearStandardActivatedTools(sessionId) {
 }
 
 /**
- * DSH 0.2.3-alpha.3 Cordis plugin mounted ONLY inside `agy-dsh-standard`.
+ * DSH 0.2.3-alpha.3 Cordis plugin opt-in inside `standard`.
  *
  * Modes:
  *   - `mode: 'native'` (default): delegates progressive disclosure to Antigravity's
@@ -248,7 +248,7 @@ export function apply(ctx, config = {}) {
       const list = typeof ctx.tools.getAll === 'function' ? ctx.tools.getAll(scope) : []
       const matchedNames = []
       const matches = list
-        .filter((t) => isDeferredInMode('standard', t.name, { onlyKnownBuiltins: true }))
+        .filter((t) => t.deferLoading === true || isDeferredInMode('standard', t.name, { onlyKnownBuiltins: true }))
         .filter((t) => !q || t.name.toLowerCase().includes(q) || String(t.description ?? '').toLowerCase().includes(q))
         .map((t) => {
           matchedNames.push(t.name)

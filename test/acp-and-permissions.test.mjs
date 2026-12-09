@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agyAcpArgs, permissionCatalog } from '../src/acp/agy-sandbox.mjs'
@@ -298,4 +298,69 @@ test('cancel aborts in-flight turn, notifies ACP session/cancel, and closes unse
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('native ACP turn publishes the user-facing artifact and returns the real plan consent', { timeout: 5000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-native-artifact-'))
+  const nativeId = 'a4d26831-02b1-411a-be11-234005b12072'
+  const path = join(dir, 'antigravity-cli', 'brain', nativeId)
+  const markdown = '# User-facing plan\n\nEdit only the target file.'
+  const session = makeFakeSession('native-artifact-test', dir)
+  let answer
+  const response = new Promise((resolve) => { answer = resolve })
+  const { connect, launches } = createFakeAcpConnector({
+    nativeId,
+    onRespond: (_id, result) => answer(result),
+    async onPrompt({ params, opts }) {
+      assert.equal(opts.agent, undefined, 'native AGY is unmodified')
+      assert.equal(params.prompt[0].text, 'Plan this change')
+      mkdirSync(path, { recursive: true })
+      writeFileSync(join(path, 'plan.md'), markdown)
+      writeFileSync(join(path, 'plan.md.metadata.json'), '{"userFacing":true,"requestFeedback":true}')
+      opts.onRequest({
+        id: 'review',
+        method: 'session/request_permission',
+        params: {
+          sessionId: nativeId,
+          toolCall: { name: 'exit_plan_mode', toolCallId: 'review-plan', rawInput: { plan: markdown } },
+          options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
+        },
+      })
+      assert.deepEqual(await response, { outcome: { outcome: 'selected', optionId: 'allow' } })
+      return { stopReason: 'end_turn' }
+    },
+  })
+  const attachments = {
+    async saveFile({ name, data }) {
+      assert.equal(data.toString(), markdown)
+      return { name }
+    },
+    fileHostPath: (ref) => '/attachments/' + ref.name,
+  }
+  const userQuestions = {
+    async ask({ questions }) {
+      assert.equal(questions[0].detail, markdown)
+      assert.equal(questions[0].intent.kind, 'plan-review')
+      return { answers: [{ id: questions[0].id, selected: ['Approve'] }] }
+    },
+  }
+  const services = { attachments, userQuestions }
+  const agent = new AgyAcpAgent({
+    ctx: { get: (key) => services[key] },
+    session,
+    config: normalizeConfig({ acp: { geminiDir: dir, executable: '/nonexistent' } }),
+    stateStore: new AgyStateStore(join(dir, 'sessions.json')),
+    connect,
+  })
+  t.after(async () => {
+    await agent.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  agent.send({ content: [{ type: 'text', text: 'Plan this change' }] })
+  await agent.whenIdle()
+  assert.equal(launches[0].responses.length, 1)
+  const delivered = session.events.findIndex((event) => event.type === 'deliverables/presented')
+  assert.ok(delivered > 0)
+  assert.ok(delivered < session.events.findIndex((event) => event.type === 'turn/end'))
+  assert.deepEqual(session.events[delivered].data.files, [{ path: '/attachments/plan.md' }])
 })

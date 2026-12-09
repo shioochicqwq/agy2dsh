@@ -10,6 +10,9 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
+import { presentNativeArtifact } from './artifact-present.mjs'
+import { isNativePlanPermission, reviewNativePlan } from './plan-review.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
 import { defaultGeminiDir, resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { formatLoginGuidance } from '../acp/agy-auth.mjs'
@@ -495,6 +498,77 @@ export class AgyAcpAgent {
     }
   }
 
+  _readArtifacts(nativeId) {
+    if (this.policy.group !== 'agy-native') return []
+    return readNativeArtifacts({
+      nativeId,
+      geminiDir: this.config.acp.geminiDir || defaultGeminiDir(),
+      appDataDir: this.config.acp.appDataDir,
+    })
+  }
+
+  _trackNativeArtifacts(turnState, conn) {
+    if (this.policy.group !== 'agy-native') return async () => {}
+    const nativeId = this.nativeId
+    const ctx = this.ctx ?? this.rootCtx
+    const published = new Map()
+    let pending
+    const isCurrent = () => !this.disposed && this.conn === conn && this.nativeId === nativeId &&
+      this._activeTurn === turnState && this.activeAbort?.signal.aborted !== true
+    const scan = () => {
+      if (pending || !isCurrent()) return pending
+      pending = (async () => {
+        for (const artifact of await this._readArtifacts(nativeId)) {
+          if (!isCurrent()) break
+          if (published.get(artifact.name) === artifact.revision) continue
+          try {
+            if (await presentNativeArtifact(ctx, this.session, turnState.turn, nativeId, artifact, isCurrent)) {
+              published.set(artifact.name, artifact.revision)
+            }
+          } catch { /* optional presentation; never affect a native turn */ }
+        }
+      })().catch(() => {}).finally(() => { pending = undefined })
+      return pending
+    }
+    // Poll only during the active turn: works even when AGY has not created
+    // the brain directory yet and when it atomically replaces paired files.
+    const timer = setInterval(scan, 1250)
+    timer.unref?.()
+    return async () => {
+      clearInterval(timer)
+      await pending
+      await scan()
+    }
+  }
+
+  async _reviewNativeArtifactPermission(msg, conn) {
+    const { params } = msg
+    const turnState = this._activeTurn
+    const nativeId = this.nativeId
+    const isCurrent = () => this.conn === conn && this.nativeId === nativeId && !this.disposed &&
+      params.sessionId === nativeId && this._activeTurn === turnState && turnState?.nativePromptStartedAt !== undefined
+    const req = new AbortController()
+    const key = String(msg.id)
+    const ui = (this.ctx ?? this.rootCtx)?.get?.('userQuestions')
+    this.pendingQuestions.set(key, { abort: () => req.abort() })
+    try {
+      const reply = await reviewNativePlan({
+        params,
+        artifacts: isCurrent() ? await this._readArtifacts(nativeId) : [],
+        ask: typeof ui?.ask === 'function' ? (options) => ui.ask({ agent: this, ...options }) : undefined,
+        signal: req.signal,
+        isCurrent,
+        readAgain: () => this._readArtifacts(nativeId),
+        startedAt: turnState?.nativePromptStartedAt,
+      })
+      conn.respond(msg.id, reply)
+    } catch {
+      try { conn.respond(msg.id, CANCEL_OUTCOME) } catch { /* connection closed */ }
+    } finally {
+      this.pendingQuestions.delete(key)
+    }
+  }
+
   async _syncModelToLiveAcp() {
     if (!this.conn || !this.nativeId) return
     const modelOpt = this.configOptions.find((o) => o.category === 'model')
@@ -619,8 +693,11 @@ export class AgyAcpAgent {
     this._activeTurn = turnState
 
     let stopReason = 'end_turn'
+    let stopTrackingArtifacts
     try {
       const conn = await this._ensureConnected()
+      turnState.nativePromptStartedAt = Date.now()
+      stopTrackingArtifacts = this._trackNativeArtifacts(turnState, conn)
       const blocks = toAcpPromptBlocks(userMessage)
       const mySeq = ++this.promptSeq
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
@@ -647,6 +724,7 @@ export class AgyAcpAgent {
       stopReason = abort.signal.aborted ? 'cancelled' : 'error'
       turnState.error = err
     } finally {
+      await stopTrackingArtifacts?.()
       clearTimeout(this._cancelTimer)
       this._cancelTimer = null
       this._finalizeStep(turnState, { interrupted: stopReason === 'cancelled' })
@@ -905,6 +983,11 @@ export class AgyAcpAgent {
     if (!conn) return
     const params = msg.params ?? {}
     const options = Array.isArray(params.options) ? params.options : []
+
+    if (this.policy.group === 'agy-native' && isNativePlanPermission(params)) {
+      await this._reviewNativeArtifactPermission(msg, conn)
+      return
+    }
 
     // Legacy interaction_* permissions map to structured user questions.
     if (isLegacyInteractionPermission(params)) {

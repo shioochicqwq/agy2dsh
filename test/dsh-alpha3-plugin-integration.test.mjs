@@ -7,8 +7,7 @@
  *   1. Packs agy2dsh (`npm pack`) into a real installable tarball.
  *   2. Installs it via real `dsh plugin --profile web add <tgz>` on 0.2.3-alpha.3.
  *   3. Verifies `dsh --profile web --dump-config` loads all 3 harness groups,
- *      `includeHarnessIdentity: false`, `fs-observation-policy.disabled: true`,
- *      and `agy2dsh/agent-factory`.
+ *      upstream canonical IDs, legacy IDs, and `agy2dsh/agent-factory`.
  *   4. Boots real `dsh web` (0.2.3-alpha.3) on loopback, performs exact
  *      `ccch1mneyyy/dsh-Go` (`packages/dsh_client`) auth cookie login +
  *      Typert Remote HTTP RPC calls (`session/list`, `session/create` across
@@ -18,7 +17,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -99,10 +98,28 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     const dump = runDsh(['--profile', 'web', '--dump-config'])
     assert.match(dump, /agy2dsh\/agent-factory/)
     assert.match(dump, /agy2dsh\/llm-provider/)
-    assert.match(dump, /includeHarnessIdentity:\s*false/)
-    for (const preset of ['agy-native', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']) {
+    assert.doesNotMatch(dump, /includeHarnessIdentity:\s*false/)
+    for (const preset of ['agy-native', 'standard', 'ptc', 'minimal', 'cordis', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2', 'agy-optimized-preview']) {
       assert.ok(dump.includes(preset), `dumped config missing preset ${preset}`)
     }
+
+    const standardRow = (yml) => yml.split('\n- id: preset-standard\n')[1]?.split('\n- ')[0]
+    assert.match(standardRow(dump) ?? '', /agy2dsh\/pi-edit/)
+    assert.match(standardRow(dump) ?? '', /id: skill-filesystem/)
+    assert.match(standardRow(dump) ?? '', /id: planning/)
+    const overlay = join(workDir, 'custom-standard.patch.yml')
+    writeFileSync(overlay, [
+      '- id: preset-standard',
+      '  config:',
+      '    id: standard',
+      '    order: 1',
+      '    name: Site-specific Standard',
+      '    plugins: []',
+      '',
+    ].join('\n'))
+    const siteOverride = standardRow(runDsh(['--profile', 'web', '--patch', overlay, '--dump-config']))
+    assert.match(siteOverride ?? '', /name: ["']?Site-specific Standard/)
+    assert.doesNotMatch(siteOverride, /agy2dsh\/pi-edit|id: tool-fs/)
 
     // 4. Start real DSH 0.2.3-alpha.3 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
     const port = 34000 + Math.floor(Math.random() * 4000)
@@ -182,7 +199,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
 
       // Verify creating sessions across all 3 Harness Groups over unmodified dsh-Go Typert Remote!
       const createdIds = []
-      for (const presetId of ['agy-native', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']) {
+      for (const presetId of ['agy-native', 'standard', 'ptc', 'minimal', 'cordis', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2', 'agy-optimized-preview']) {
         const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: presetId } })
         assert.equal(created.status, 200, `session/create ${presetId}: ${JSON.stringify(created.envelope)}`)
         assert.equal(created.envelope.type, 'server-response')

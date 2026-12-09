@@ -15,15 +15,17 @@
 
 | 组别 | 预设 ID | 执行路径 | 说明与适用边界 |
 |---|---|---|---|
-| **1. AGY Native** | `agy-native` | `AgyAcpAgent`（直连原生 ACP） | **默认基线对照**。原样复用 `agy acp --stdio`（不传 `--agent`、不加 `excludeDefaultComponents`、不接 MCP 工具桥），完整保留原版 Antigravity harness、提示词、工具与原生压缩。 |
-| **2. DSH Native** | `agy-dsh-standard` | 原生 `ReactLoopAgent` + `AntigravityAcpLlmAdapter` | 对应上游 `standard` 模式。移除精确开头句，启用 **Pi `edits[]`**、**去观察税**、以及**仅 Standard 模式原生 AGY 工具渐进披露**（仅将内置长尾 Standard 工具注册到 AGY 原生延迟通道 `dsh-deferred`，由 AGY 原生 `read_resource` + `call_mcp_tool` 按需披露与调用、零 ACP 重启、不重复注入 `discover_tools`；**第三方插件工具默认急切可用**，除非其自身显式声明 `deferLoading: true`）。 |
-| **2. DSH Native** | `agy-dsh-ptc` | 原生 `ReactLoopAgent` + `AntigravityAcpLlmAdapter` | 对应上游 `ptc` 模式。保留 `run_code` + TypeScript SDK 呈现，启用 Pi `edits[]` 与去观察税；**不**套用 Standard 渐进披露。 |
-| **2. DSH Native** | `agy-dsh-minimal` | 原生 `ReactLoopAgent` + `AntigravityAcpLlmAdapter` | 对应上游 `minimal` 模式。保留上游 `persistent-bash` + `read_image`（保持上游关闭 `tool-fs` `read/write/edit`，**不**强塞 Pi `edit`），去观察税、移除精确开头句。 |
-| **2. DSH Native** | `agy-dsh-cordis` | 原生 `ReactLoopAgent` + `AntigravityAcpLlmAdapter` | 对应上游 `cordis`（Creator）模式。保留定制 persona、`cordis_inspect` 与插件市场工具，启用 Pi `edits[]` 与去观察税；**不**套用 Standard 渐进披露。 |
-| **3. AGY Optimized *(Experimental)*** | `agy-optimized-e2` | `AgyAcpAgent`（冻结 E2） | **实验性占位（冻结既有 E2）**：原生 AGY `read_file` + Pi `edits[]` + DSH `write` + DSH `bash`/`job_*`。**未改为 E4、未重新设计，也不宣称强于 AGY Native。** |
-| **任意第三方 / 原生 DSH 预设** | 例如 `standard`、`my-custom-preset` | 原生 `ReactLoopAgent` + `AntigravityAcpLlmAdapter` | 安装普通第三方 DSH 插件/预设后，直接在模型选择器选择 `Antigravity (ACP)` 下的任意模型即可自然继承其解析后的系统提示词、工具与 `ctx.compaction`，**无需注册重复预设**，且不会无差别套用 Standard 渐进披露或替换其定制工具。 |
+| **1. AGY Native** | `agy-native` | `AgyAcpAgent` 直连原生 ACP | 保留原版提示词、工具与压缩；仅在 DSH 侧呈现本会话公开 Markdown artifacts。 |
+| **2. DSH Native** | `standard`、`ptc`、`minimal`、`cordis` | 原生 `ReactLoopAgent`，按用户选择调度模型服务 | 从 alpha.3 正式上游派生，保留提示词和全部预设组件；Standard/PTC/Creator 用 Pi `edits[]` 替代同名 edit，仍保留 apply_patch。Minimal 完全跟随上游。 |
+| **3. AGY Optimized** | `agy-optimized-e2` | 冻结 E2 对照 | Native read_file + Pi edits[] + DSH write、bash 和 job 工具。 |
+| **3. AGY Optimized** | `agy-optimized-preview` | 独立实验候选 | 工具面与 E2 相同，仅更换常驻指引，便于配额恢复后做受控比较。 |
+| **第三方 DSH 预设** | 例如 `my-custom-preset` | 原生 `ReactLoopAgent` | 可以使用 Antigravity 模型。保留自己的 persona、工具、显式 deferral 和压缩器；不会被当成 Standard。 |
 
-> **系统提示词兼容性变更**：通过 DSH `0.2.3-alpha.3` 原生 `system-prompt.config.includeHarnessIdentity: false`，**仅移除**系统提示词开头精确的 `You are an AI agent powered by DeepSeek Harness.`，不替换为任何其他身份声明、不改动其他内容或第三方预设的 persona/guidance。本插件不做任何限流/配额绕过，429/503 错误映射为标准 DSH `RATE_LIMIT` / `QUOTA`。
+**升级与第三方插件。** 新会话用原生四个 ID（继续使用 DSH 自带本地化与模型默认值）。旧 `agy-dsh-*` 会话通过带有 Legacy 标识的兼容项续用，不迁移、不改写会话或现场桥接白名单。部署时，如独立桥接白名单需创建原生模式会话，再由管理员加入对应原生 ID。本分支未改任何现场配置。Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。如自定义列表已挂同名 `edit`，请只保留一个实现（去掉 `agy2dsh-pi-edit`，或换回上游 tool-fs 的 edit）；第三方 preset 无需改动。可以同时用 `acp.standardAutoDefer: false` 关闭 Standard 默认自动延迟，保留工具自己定义的延迟行为。
+
+**模型身份。** 仅在 DSH 经 `antigravity-acp` 调用 Gemini 主会话时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider/模型、辅助调用或 AGY Native；可在 `agy2dsh-llm-provider.config.prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
+
+**AGY Native artifacts。** 只读取当前 ACP 会话 UUID 目录下 `userFacing: true` 的 `.md` + `.md.metadata.json`。轮次内检查变化，把有界 Markdown 快照送进 DSH 原生附件与交付卡，不上传其他会话文件、直接发布可变原始路径或改写 AGY 文件。计划评审复用 DSH 的 `plan-review`；仅在当前会话收到可辨认的原生 `exit_plan_mode` 权限请求时，把明确批准翻译成 AGY 的一次性选项。缺少 UI、计划变更或请求无法关联时不批准。纯预览不是批准，HTML、自定义评论线协议和原生 ACP 模式切换均不模拟。真实版本是否发出匹配的评审请求，仍须实机、不耗推理的握手探测，以及恢复额度后的计划实测验证。
 
 ---
 
@@ -95,12 +97,12 @@ dsh web --host 127.0.0.1 --port 3080
 ### 工具渐进披露与回退策略（AGY 1.5.26 原生单通道 + 1.5.25 回退）
 - **默认模式（`acp.progressiveDisclosure: 'native'`, `acp.mcpChannelMode: 'auto'`）**：
   - **DSH 决定急切/延迟，AGY 执行原生渐进披露，DSH 执行工具并保留宿主权限**：
-    - `agy-dsh-standard` 默认仅将内置长尾 Standard 工具标记为延迟（核心编码工具与第三方工具默认急切）；`ptc`/`minimal`/`cordis`/原生预设/第三方预设均不套用 Standard 策略，仅尊重工具自身显式声明的 `deferLoading: true`；`agy-native` 与 `agy-optimized-e2` 保持不变。
+    - `standard`（包括旧兼容 ID） 默认仅将内置长尾 Standard 工具标记为延迟（核心编码工具与第三方工具默认急切）；`ptc`/`minimal`/`cordis`/原生预设/第三方预设均不套用 Standard 策略，仅尊重工具自身显式声明的 `deferLoading: true`；`agy-native` 与 `agy-optimized-e2` 保持不变。
     - **AGY `>= 1.5.26`（`unified` 单通道，自动启用）**：利用 AGY 1.5.26 原生变更（client-configured ACP `mcpServers` 默认延迟加载，支持逐工具 `_meta["antigravity/alwaysLoad"]: true` 显式急切声明），将急切与延迟工具合并到**单个** ACP `session/new` / `session/load` stdio `mcpServers` 桥（`dsh-tools` + 纯 Node [src/acp/mcp-stdio-relay.mjs](./src/acp/mcp-stdio-relay.mjs)），**彻底移除 `--ide-mcp-port` 与 `nc`（netcat）依赖**。急切工具在 `tools/list` 携带 `_meta["antigravity/alwaysLoad"]: true` 直接声明为 `mcp_dsh-tools_<name>`；延迟工具省略该标记，由 AGY 延迟注册并通过 `read_resource`（`mcp-schema://dsh-tools/<tool>.json`）+ `call_mcp_tool` 按需调用；单次 `notifications/tools/list_changed` 即可在同一 PID 上原子刷新急切与延迟工具。
     - **AGY `< 1.5.26`（`dual` 双通道自动回退，或显式设 `acp.mcpChannelMode: 'dual'`）**：保留 1.5.25 实测双通道（`--ide-mcp-port` `ide-tools` 承载急切工具 + ACP stdio `dsh-deferred` 承载延迟工具）。
     - **`excludeDefaultComponents: true` 边界（1.5.26 实测确认）**：`agy2dsh-bridge` 保持 `tools: []` + `excludeDefaultComponents: true`（避免注入 AGY 自身身份、规则、本地工具或 `<artifacts>` 样板）。实测确认 AGY 1.5.26 在此配置下仍省略默认 `<mcp_servers>` 提示词段但原生保留 `call_mcp_tool`/`list_resources`/`read_resource`，因此**仅当存在延迟工具时**向 `_meta.antigravity.systemPrompt.append` 尾部追加紧凑 `<mcp_servers>` 索引段；无延迟工具的会话零额外提示词开销。
 - **明确回退路径**：
-  - 如需切回旧版 DSH `discover_tools` 路径，可显式配置 `acp.progressiveDisclosure: 'fallback'`（并在 `agy-dsh-standard` 的 `progressive-tools` 行设 `mode: fallback`）。
+  - 如需切回旧版 DSH `discover_tools` 路径，可显式配置 `acp.progressiveDisclosure: 'fallback'`，并在 Standard 的 profile 插件列表显式加 `agy2dsh/progressive-tools`、`mode: fallback`。没有 `discover_tools` 时保持工具可用，不静默隐藏。
   - 在默认 `native` 模式下，若 `notifications/tools/list_changed` 热刷新超时或上游 transport 不支持，则自动回退到进程重启 + `session/load` / checkpoint 恢复，不破坏会话可用性。
 
 ---
@@ -143,10 +145,23 @@ dsh plugin --profile web remove agy2dsh
    - 旧 remote 适配器的会话以移动投影格式存于其私有会话库（与 AGY 原生 SQLite `.db` 绑定），无法在不伪造 `session.v4` 历史的前提下无损导入 DSH 时间线；迁移期建议保留 `dsh-agy-remote.service` 作为旧会话只读/兼容通道，新会话直接在 DSH + `agy2dsh` 创建。
    - 旧 remote 适配器的 unit 显式设置 `NoNewPrivileges=yes`（`/proc/<pid>/status` 中 `NoNewPrivs: 1`），因此其下子进程无法执行 `sudo`；迁移至 `dsh-web`（`NoNewPrivs: 0`）后，工具权限严格遵循 DSH 用户选择的权限模式、审批服务与原有宿主授权，绝不通过修改 `sudoers` 或关闭沙箱来静默升权。
 7. **实验性 E2 / Android 真机 / 并发状态目录**：`agy-optimized-e2` 仍为冻结实验占位；当前 headless Linux 环境未做 `dsh-Go` Android 真机及公网 Relay 联调；共享默认 `~/.gemini` 时请避免并发运行其他持有 presence lock 的 AGY 进程（并行场景请配置独立 `acp.geminiDir`）。
-8. **DSH Web profile 与 `@deepseek-ai/dsh-harness-dev-context`**：实测 `dsh web` 默认挂载的 `@deepseek-ai/dsh-harness-dev-context`（面向 DSH 源码开发者的 Web GUI 提示段）在 `agy-dsh-*` 模式下通过 AGY 1.5.26 上游转发时会触发上游 `HTTP 429 RESOURCE_EXHAUSTED`。非 DSH 源码开发的生产 `web` profile 建议按 DSH 官方文档在 `cordis.patch.yml` 中显式禁用该行（`- id: harness-dev-context` / `disabled: true`），不会修改既有会话的历史提示词。
+8. **DSH Web profile 与 `@deepseek-ai/dsh-harness-dev-context`**：实测 `dsh web` 默认挂载的 `@deepseek-ai/dsh-harness-dev-context`（面向 DSH 源码开发者的 Web GUI 提示段）在 DSH Native 模式下通过 AGY 1.5.26 上游转发时会触发上游 `HTTP 429 RESOURCE_EXHAUSTED`。非 DSH 源码开发的生产 `web` profile 建议按 DSH 官方文档在 `cordis.patch.yml` 中显式禁用该行（`- id: harness-dev-context` / `disabled: true`），不会修改既有会话的历史提示词。
 
 ---
 
 ## 许可证与归属
 
 见 [LICENSE](./LICENSE)（AGPL-3.0-only）与 [NOTICE](./NOTICE)（完整保留私有 dsh-mobile-remote 快照、`can1357/oh-my-pi`、私有 Pareto 快照、`earendil-works/pi`、`@deepseek-ai/dsh-compaction-basic`、`patlux/pi-antigravity-thin-client` 等原始路径、提交哈希与许可证）。
+
+
+## 维护者：重新生成与离线验证
+
+本插件应装在带上游四个 Web presets 的 DSH 0.2.3-alpha.3 profile，且位于 Web bundle 后。生成器以已安装的 `@deepseek-ai/dsh-web-app` 为源，只改有冲突的 edit 行，保留完整上游配置（包括 `!!js`、分组、提示词与平台开关）。升级宿主时先审阅生成差异，再打包：
+
+```sh
+node scripts/generate-presets.mjs /path/to/node_modules/@deepseek-ai/dsh-web-app
+node scripts/generate-presets.mjs /path/to/node_modules/@deepseek-ai/dsh-web-app --check
+AGY_BIN=/nonexistent npm test
+# 有 DSH alpha.3 本地依赖，且 PATH 可用 npm / pnpm 时，再验真实 DSH Web + dsh-Go 协议。
+AGY2DSH_DSH_ALPHA3_DIR=/path/to/alpha3-runtime AGY_BIN=/nonexistent AGY2DSH_DISABLE_LIVE_PROBE=1 npm test
+```

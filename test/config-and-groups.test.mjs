@@ -23,7 +23,7 @@ import {
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
-test('defines exactly 3 harness groups with all 6 presets and Experimental Frozen E2', () => {
+test('defines exactly 3 harness groups with seven selectable presets and Experimental Frozen E2', () => {
   assert.deepEqual(HARNESS_GROUPS.map((g) => g.id), ['agy-native', 'dsh-native', 'agy-optimized'])
   assert.equal(HARNESS_GROUPS[0].experimental, false)
   assert.equal(HARNESS_GROUPS[1].experimental, false)
@@ -33,11 +33,12 @@ test('defines exactly 3 harness groups with all 6 presets and Experimental Froze
     ALL_PRESETS.map((p) => p.presetId),
     [
       'agy-native',
-      'agy-dsh-standard',
-      'agy-dsh-ptc',
-      'agy-dsh-minimal',
-      'agy-dsh-cordis',
+      'standard',
+      'ptc',
+      'minimal',
+      'cordis',
       'agy-optimized-e2',
+      'agy-optimized-preview',
     ],
   )
 })
@@ -102,26 +103,27 @@ test('orthogonal config distinguishes AGY Native pure baseline vs explicit overr
 
 test('parsePresetId resolves canonical IDs and shorthands cleanly', () => {
   assert.equal(parsePresetId('agy-native').presetId, 'agy-native')
-  assert.equal(parsePresetId('dsh-native:standard').presetId, 'agy-dsh-standard')
-  assert.equal(parsePresetId('dsh-native:ptc').presetId, 'agy-dsh-ptc')
-  assert.equal(parsePresetId('dsh-native:minimal').presetId, 'agy-dsh-minimal')
-  assert.equal(parsePresetId('dsh-native:cordis').presetId, 'agy-dsh-cordis')
+  assert.equal(parsePresetId('dsh-native:standard').presetId, 'standard')
+  assert.equal(parsePresetId('dsh-native:ptc').presetId, 'ptc')
+  assert.equal(parsePresetId('dsh-native:minimal').presetId, 'minimal')
+  assert.equal(parsePresetId('dsh-native:cordis').presetId, 'cordis')
   assert.equal(parsePresetId('e2').presetId, 'agy-optimized-e2')
   assert.throws(() => parsePresetId('e4'), /unknown harness preset/)
 })
 
-test('package.json and cordis.patch.yml pin DSH 0.2.3-alpha.3 and declare all 6 presets', () => {
+test('package.json and cordis.patch.yml pin DSH 0.2.3-alpha.3 and declare compatible presets', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.engines.dsh, '0.2.3-alpha.3')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
 
   const yml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
-  assert.match(yml, /includeHarnessIdentity:\s*false/)
-  assert.match(yml, /id:\s*fs-observation-policy[\s\S]{0,60}disabled:\s*true/)
+  assert.doesNotMatch(yml, /includeHarnessIdentity/)
+  assert.doesNotMatch(yml, /id:\s*fs-observation-policy/)
   for (const id of ['agy-native', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']) {
     assert.ok(yml.includes(`id: ${id}`), `missing preset ${id} in cordis.patch.yml`)
   }
-  // Progressive disclosure plugin mounted ONLY on standard preset
-  const progMatches = yml.match(/agy2dsh\/progressive-tools/g) || []
-  assert.equal(progMatches.length, 1, 'progressive-tools must be mounted ONLY in Standard')
+  assert.match(yml, /^- id: preset-standard$/m)
+  assert.match(yml, /^- id: preset-ptc$/m)
+  assert.match(yml, /^- id: preset-cordis$/m)
+  assert.doesNotMatch(yml, /^- id: preset-minimal$/m)
 })

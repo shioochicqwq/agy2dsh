@@ -9,21 +9,21 @@
  *   (`presets/standard.patch.yml`, `ptc.patch.yml`, `minimal.patch.yml`, `cordis.patch.yml`),
  *   preserving their real names, tool rosters, and architectural differences while applying
  *   ONLY the thin AGY compatibility layer and the 3 verified non-aggressive optimizations:
- *     1. Remove exact leading 'You are an AI agent powered by DeepSeek Harness.' (no replacement).
+ *     1. Resolve a Gemini identity at the AGY provider boundary, not in the preset.
  *     2. Port Pi edits[] tool on modes that mount filesystem edit (standard, ptc, cordis; NOT minimal).
  *     3. Keep fs-observation-policy disabled (no read-before-edit observation tax).
  *     4. Progressive tool disclosure ONLY on `standard` mode.
  *
  * Group 3 — AGY Optimized (`agy-optimized`, Experimental):
- *   Explicitly Experimental placeholder freezing the existing E2 surface (native AGY read_file +
- *   Pi edit + DSH write + DSH bash/jobs). Does not swap to E4 or claim superiority over vanilla.
+ *   Separate preview with richer guidance; the existing E2 benchmark remains frozen.
  */
 
 /** Upstream native modes enumerated directly from @deepseek-ai/dsh-web-app@0.2.3-alpha.3/presets/*.patch.yml */
 export const DSH_NATIVE_MODES = Object.freeze([
   Object.freeze({
     id: 'standard',
-    presetId: 'agy-dsh-standard',
+    presetId: 'standard',
+    legacyPresetId: 'agy-dsh-standard',
     upstreamPresetId: 'standard',
     upstreamPatch: '@deepseek-ai/dsh-web-app/presets/standard.patch.yml',
     upstreamOrder: 1,
@@ -37,7 +37,7 @@ export const DSH_NATIVE_MODES = Object.freeze([
     usesPtcRegistry: false,
     usesCreatorTools: false,
     optimizations: Object.freeze({
-      stripHarnessIdentityOpener: true,
+      providerAwareIdentity: true,
       piEditPort: true,
       removeObservationTax: true,
       progressiveToolDisclosure: true,
@@ -45,7 +45,8 @@ export const DSH_NATIVE_MODES = Object.freeze([
   }),
   Object.freeze({
     id: 'ptc',
-    presetId: 'agy-dsh-ptc',
+    presetId: 'ptc',
+    legacyPresetId: 'agy-dsh-ptc',
     upstreamPresetId: 'ptc',
     upstreamPatch: '@deepseek-ai/dsh-web-app/presets/ptc.patch.yml',
     upstreamOrder: 2,
@@ -59,7 +60,7 @@ export const DSH_NATIVE_MODES = Object.freeze([
     usesPtcRegistry: true,
     usesCreatorTools: false,
     optimizations: Object.freeze({
-      stripHarnessIdentityOpener: true,
+      providerAwareIdentity: true,
       piEditPort: true,
       removeObservationTax: true,
       progressiveToolDisclosure: false,
@@ -67,7 +68,8 @@ export const DSH_NATIVE_MODES = Object.freeze([
   }),
   Object.freeze({
     id: 'minimal',
-    presetId: 'agy-dsh-minimal',
+    presetId: 'minimal',
+    legacyPresetId: 'agy-dsh-minimal',
     upstreamPresetId: 'minimal',
     upstreamPatch: '@deepseek-ai/dsh-web-app/presets/minimal.patch.yml',
     upstreamOrder: 3,
@@ -81,7 +83,7 @@ export const DSH_NATIVE_MODES = Object.freeze([
     usesPtcRegistry: false,
     usesCreatorTools: false,
     optimizations: Object.freeze({
-      stripHarnessIdentityOpener: true,
+      providerAwareIdentity: true,
       piEditPort: false, // Minimal intentionally disables tool-fs read/write/edit upstream.
       removeObservationTax: true,
       progressiveToolDisclosure: false,
@@ -89,7 +91,8 @@ export const DSH_NATIVE_MODES = Object.freeze([
   }),
   Object.freeze({
     id: 'cordis',
-    presetId: 'agy-dsh-cordis',
+    presetId: 'cordis',
+    legacyPresetId: 'agy-dsh-cordis',
     upstreamPresetId: 'cordis',
     upstreamPatch: '@deepseek-ai/dsh-web-app/presets/cordis.patch.yml',
     upstreamOrder: 4,
@@ -103,7 +106,7 @@ export const DSH_NATIVE_MODES = Object.freeze([
     usesPtcRegistry: false,
     usesCreatorTools: true,
     optimizations: Object.freeze({
-      stripHarnessIdentityOpener: true,
+      providerAwareIdentity: true,
       piEditPort: true,
       removeObservationTax: true,
       progressiveToolDisclosure: false,
@@ -138,12 +141,13 @@ export const HARNESS_GROUPS = Object.freeze([
       DSH_NATIVE_MODES.map((m) =>
         Object.freeze({
           presetId: m.presetId,
-          order: 10 + m.upstreamOrder,
+          order: m.upstreamOrder,
           name: m.label,
           description: m.description,
           group: 'dsh-native',
           dshNativeMode: m.id,
           upstreamPresetId: m.upstreamPresetId,
+          canonical: true,
           experimental: false,
           optimizations: m.optimizations,
         }),
@@ -154,7 +158,7 @@ export const HARNESS_GROUPS = Object.freeze([
     id: 'agy-optimized',
     name: 'AGY Optimized (Experimental)',
     experimental: true,
-    description: 'Experimental placeholder freezing the existing E2 arm (native AGY read_file + Pi edit + DSH write + DSH bash/jobs). Not redesigned to E4; no superiority claimed over AGY Native.',
+    description: 'Independent prompt preview and frozen E2 control. No performance claim over AGY Native.',
     presets: Object.freeze([
       Object.freeze({
         presetId: 'agy-optimized-e2',
@@ -166,6 +170,15 @@ export const HARNESS_GROUPS = Object.freeze([
         frozenArm: 'e2',
         experimental: true,
       }),
+      Object.freeze({
+        presetId: 'agy-optimized-preview',
+        order: 21,
+        name: 'AGY Optimized · Preview',
+        description: 'Independent experimental prompt candidate; E2 remains the control.',
+        group: 'agy-optimized',
+        dshNativeMode: null,
+        experimental: true,
+      }),
     ]),
   }),
 ])
@@ -175,6 +188,12 @@ export const ALL_PRESETS = Object.freeze(
 )
 
 const PRESET_BY_ID = new Map(ALL_PRESETS.map((p) => [p.presetId, p]))
+for (const mode of DSH_NATIVE_MODES) {
+  const canonical = PRESET_BY_ID.get(mode.presetId)
+  PRESET_BY_ID.set(mode.legacyPresetId, Object.freeze({
+    ...canonical, presetId: mode.legacyPresetId, canonical: false, compatibility: true,
+  }))
+}
 const DSH_MODE_BY_ID = new Map(DSH_NATIVE_MODES.map((m) => [m.id, m]))
 
 export function isValidPresetId(id) {
@@ -182,7 +201,8 @@ export function isValidPresetId(id) {
 }
 
 export function isAgyManagedPresetId(id) {
-  return isValidPresetId(id)
+  const preset = getPresetDescriptor(id)
+  return Boolean(preset && !preset.canonical)
 }
 
 export function getPresetDescriptor(presetId) {
@@ -205,7 +225,7 @@ export function parsePresetId(input) {
   if (PRESET_BY_ID.has(key)) return PRESET_BY_ID.get(key)
   if (key.startsWith('dsh-native:')) {
     const mode = key.slice('dsh-native:'.length)
-    const mapped = `agy-dsh-${mode}`
+    const mapped = mode
     if (PRESET_BY_ID.has(mapped)) return PRESET_BY_ID.get(mapped)
   }
   if (key === 'e2' || key === 'agy-optimized' || key === 'experimental-e2') {

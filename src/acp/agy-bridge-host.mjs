@@ -18,6 +18,7 @@
  *     fork (`node:sqlite` checkpoint + `VACUUM INTO`), compaction reseed, and restart.
  */
 import { randomUUID } from 'node:crypto'
+import { withAgyIdentity } from '../dsh-native/agy-identity.mjs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -919,7 +920,12 @@ export class AgyBridgeHost {
     }
     this.#cancelIdleStop()
 
-    const { system, messages } = splitSystemAndConversation(options)
+    const { system: composed, messages } = splitSystemAndConversation(options)
+    const system = withAgyIdentity(composed, {
+      provider: options.provider,
+      model: options.model,
+      enabled: options.agyIdentity === true,
+    })
     const step = {
       emitter,
       messages,

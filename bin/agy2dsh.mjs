@@ -183,12 +183,12 @@ function cmdHelp() {
   console.log(`agy2dsh v0.2.0 (pinned to DSH ${DSH_PINNED_VERSION})
 
 Usage:
-  agy2dsh groups                        List the 3 Harness Groups, 6 built-in presets, and third-party preset support
+  agy2dsh groups                        List the 3 Harness Groups, 7 selectable presets, and third-party preset support
   agy2dsh check [--dsh-bin ...]         Check DSH 0.2.3-alpha.3 pin, agy CLI, Google auth status, nc, and bubblewrap
   agy2dsh install-agy [--dir ...]       Install official SHA-512-verified agy binary into isolated managed directory
   agy2dsh auth status|login|logout      Inspect native AGY auth metadata or launch official \`agy acp --login\`
   agy2dsh patch-snippet [options]       Print orthogonal cordis.patch.yml override snippet
-      --preset <id>                       agy-native | agy-dsh-standard | agy-dsh-ptc | agy-dsh-minimal | agy-dsh-cordis | agy-optimized-e2
+      --preset <id>                       agy-native | standard | ptc | minimal | cordis | agy-optimized-e2 | agy-optimized-preview
       --permission <mode>                 workspace-write | danger-full-access | read-only
       --sandbox                           Enable optional bubblewrap OS confinement
       --compactor <mode>                  native | external

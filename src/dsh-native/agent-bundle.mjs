@@ -25,6 +25,8 @@ import {
   renderFrozenE2AgentMarkdown,
 } from '../e2/frozen-e2.mjs'
 
+import { OPTIMIZED_AGENT_NAME, renderOptimizedAgentMarkdown } from './optimized-preview.mjs'
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MCP_HOST_SCRIPT = join(HERE, 'mcp-host.mjs')
 
@@ -113,8 +115,8 @@ export function resolveHarnessAcpOverlay(presetId, {
       presetId: preset.presetId,
       group: preset.group,
       experimental: true,
-      agentName: FROZEN_E2_AGENT_NAME,
-      agentMarkdown: renderFrozenE2AgentMarkdown(),
+      agentName: preset.frozenArm ? FROZEN_E2_AGENT_NAME : OPTIMIZED_AGENT_NAME,
+      agentMarkdown: preset.frozenArm ? renderFrozenE2AgentMarkdown() : renderOptimizedAgentMarkdown(),
       mcpServerName: serverName,
       mcpTools: tools,
       mcpToolEagerness: Object.fromEntries(tools.map((t) => [t, { eager: true }])),
