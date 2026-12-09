@@ -20,7 +20,7 @@ test('native bundle page registers only while served; stages a version-fenced mo
   first.children.find(x=>x?.props?.label==='provider').props.pick(JSON.stringify(['other','example']))
   assert.equal(ops.length,0)
   await render().props.onSave()
-  assert.deepEqual(JSON.parse(JSON.stringify(ops)),[[[{op:'set',path:['compactor','summarizationProvider'],value:'other'},{op:'set',path:['compactor','summarizationModel'],value:'example'},{op:'unset',path:['compactor','reasoningEffort']}],11]])
+  assert.deepEqual(JSON.parse(JSON.stringify(ops)),[[[{op:'set',path:['compactor','summarizationProvider'],value:'other'},{op:'set',path:['compactor','summarizationModel'],value:'example'}],11]])
   disposers.reverse().forEach(fn=>fn());assert.equal(page,null)
 })
 test('host read samples current volatile values without dropping unedited host-only config',()=>{

@@ -9,7 +9,7 @@ export function settingsSchema(z) {
     acp: z.object({standardAutoDefer:vol(z.boolean().default(true)), mcpChannelMode:vol(z.union(['auto','unified','dual'].map(x=>z.const(x))).default('auto'))}),
     enhancements:z.object({piEdit:vol(z.boolean().default(true))}),
     prompt:z.object({identity:z.object({enabled:vol(z.boolean().default(true))})}),
-    compactor:z.object({summarizationProvider:str(),summarizationModel:str(),reasoningEffort:str()})
+    compactor:z.object({summarizationProvider:str(),summarizationModel:str()})
   })
 }
 export function readSettings(raw) {
