@@ -6,8 +6,7 @@ export function settingsSchema(z) {
   const str = () => vol(z.string())
   return z.object({
     defaultPreset: vol(z.string().default('agy-native')),
-    acp: z.object({standardAutoDefer:vol(z.boolean().default(true)), mcpChannelMode:vol(z.union(['auto','unified','dual'].map(x=>z.const(x))).default('auto'))}),
-    enhancements:z.object({piEdit:vol(z.boolean().default(true))}),
+    acp: z.object({mcpChannelMode:vol(z.union(['auto','unified','dual'].map(x=>z.const(x))).default('auto'))}),
     prompt:z.object({identity:z.object({enabled:vol(z.boolean().default(true))})}),
     compactor:z.object({summarizationProvider:str(),summarizationModel:str()})
   })
