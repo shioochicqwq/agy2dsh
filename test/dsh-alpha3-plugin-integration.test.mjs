@@ -162,7 +162,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       assert.ok(authCookie, `expected dsh-auth-* cookie, got ${JSON.stringify(setCookies)}`)
 
       const base = `http://127.0.0.1:${port}`
-      const hostPath = `${base}/agy2dsh/host-actions`
+      const hostPath = `${base}/api/agy2dsh.host-actions`
       const statusHeaders = { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', Origin: base }
       const noCookie = await httpRequest(hostPath, { method: 'POST', headers: statusHeaders, body: '{"action":"status"}' })
       assert.notEqual(noCookie.status, 200, 'host diagnostics are inside the DSH connection authentication fence')

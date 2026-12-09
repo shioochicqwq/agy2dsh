@@ -6,7 +6,7 @@ import {
 } from '../acp/agy-binary.mjs'
 import { inspectAgyAuth, runNativeAgyLogin } from '../acp/agy-auth.mjs'
 
-export const HOST_ACTION_PATH = '/agy2dsh/host-actions'
+export const HOST_ACTION_PATH = '/api/agy2dsh.host-actions'
 const HEADER = 'x-agy2dsh-action'
 const ACTIONS = new Set(['version', 'install', 'update', 'login'])
 const READABLE_STATUS = new Set(['authenticated', 'unauthenticated', 'expired', 'invalid'])
@@ -76,13 +76,25 @@ export function createHostActionHandler(getConfig, {
         req.headers.get('content-type')?.split(';')[0] !== 'application/json') {
       return reply(403, { ok: false, code: 'invalid-request-context' })
     }
+    const reader = req.body?.getReader()
+    if (!reader) return reply(400, { ok: false, code: 'invalid-request' })
     let input
     try {
-      const text = await req.text()
-      if (text.length > 128) return reply(413, { ok: false, code: 'oversized-request' })
+      const chunks = []
+      let bytes = 0
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        bytes += value.byteLength
+        if (bytes > 128) return reply(413, { ok: false, code: 'oversized-request' })
+        chunks.push(value)
+      }
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))
       input = JSON.parse(text)
     } catch {
       return reply(400, { ok: false, code: 'invalid-request' })
+    } finally {
+      reader.releaseLock()
     }
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
         Object.keys(input).length !== 1 || typeof input.action !== 'string') {

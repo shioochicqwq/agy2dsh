@@ -83,7 +83,7 @@ export function apply(ctx, rawConfig = {}) {
       wire.connection.fetch.register({
         path: HOST_ACTION_PATH,
         methods: ['POST'],
-        requestBody: 'buffered',
+        requestBody: 'streaming',
         fetch: (request) => handle(new Request(request, {
           signal: AbortSignal.any([request.signal, lifecycle.signal]),
         })),

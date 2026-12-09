@@ -6,7 +6,7 @@ import { normalizeConfig } from '../src/config.mjs'
 
 const origin = 'https://test.example'
 const policy = hostActionPolicy({AGY2DSH_WEB_ACTION_ORIGIN: origin, AGY2DSH_WEB_ACTIONS: 'version,install,update,login'})
-const request = (data, headers = {}, method = 'POST') => new Request(origin + '/agy2dsh/host-actions', {
+const request = (data, headers = {}, method = 'POST') => new Request(origin + '/api/agy2dsh.host-actions', {
   method,
   headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', ...headers },
   ...(method === 'GET' ? {} : { body: JSON.stringify(data) }),

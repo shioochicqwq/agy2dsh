@@ -74,7 +74,7 @@ window.__ModuleLoader__.load({id:'agy2dsh',factory(require) {
   return {inject:['slots','locale','configForms','remote','remote.session'],apply(ctx){
     ctx.effect(()=>ctx.locale.register(ns,{en,zh}),'agy2dsh dictionaries')
     const hostAction=async(action)=>{
-      const result=await window.fetch('/agy2dsh/host-actions',{method:'POST',credentials:'same-origin',
+      const result=await window.fetch('/api/agy2dsh.host-actions',{method:'POST',credentials:'same-origin',
         headers:{'Content-Type':'application/json','X-Agy2dsh-Action':'1'},body:JSON.stringify({action})})
       return await result.json()
     }
