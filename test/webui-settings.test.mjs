@@ -1,0 +1,29 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import vm from 'node:vm'
+import {readSettings} from '../src/webui/schema.mjs'
+
+test('native bundle page registers only while served; stages a version-fenced model pair, not a primary selection',async()=>{
+  let manifest, page, props, state=[],index=0
+  const disposers=[],ops=[],components=Object.fromEntries(['SettingsForm','Switch','Button','Menu'].map(x=>[x,x]))
+  const react={createElement:(type,props,...children)=>({type,props,children}),useEffect(){},useSyncExternalStore:(_sub,get)=>get(),useState(init){const i=index++;return [i in state?state[i]:init,v=>{state[i]=typeof v==='function'?v(i in state?state[i]:init):v}]}}
+  vm.runInNewContext(readFileSync(new URL('../src/webui/client.js',import.meta.url),'utf8'),{window:{__ModuleLoader__:{load:m=>{manifest=m}}}})
+  assert.equal(manifest.id,'agy2dsh')
+  const mod=manifest.factory(id=>id==='react'?react:id==='@deepseek-ai/dsh-client-ui-primitives/client'?components:assert.fail(id))
+  const form={getSnapshot:()=>({status:'ready',value:{},writable:true,revision:11}),mutate:async(...args)=>{ops.push(args);return true}}
+  const ctx={locale:{register:()=>()=>{}},remote:{session:{},settings:{}},configForms:{get:()=>form,whileServed:(ids,fn)=>{assert.equal(ids.join(), 'agy2dsh');return fn()}},slots:{inject:(_n,fn)=>fn(),register:(s,p)=>{assert.equal(s.key,'agy2dsh');assert.equal(s.name,'plugins.bundle.config');page=p;props=s.inject();return()=>{page=null}}},effect:fn=>disposers.push(fn())}
+  mod.apply(ctx)
+  const render=()=>{index=0;return page({...props,t:key=>key})}
+  const first=render()
+  assert.equal(first.type,'SettingsForm')
+  first.children.find(x=>x?.props?.label==='provider').props.pick(JSON.stringify(['other','example']))
+  assert.equal(ops.length,0)
+  await render().props.onSave()
+  assert.deepEqual(JSON.parse(JSON.stringify(ops)),[[[{op:'set',path:['compactor','summarizationProvider'],value:'other'},{op:'set',path:['compactor','summarizationModel'],value:'example'},{op:'unset',path:['compactor','reasoningEffort']}],11]])
+  disposers.reverse().forEach(fn=>fn());assert.equal(page,null)
+})
+test('host read samples current volatile values without dropping unedited host-only config',()=>{
+  let mode=true; const x={acp:{standardAutoDefer:{get:()=>mode},executable:'/host/agy'},extra:['x']}
+  assert.equal(readSettings(x).acp.standardAutoDefer,true);mode=false;assert.deepEqual(readSettings(x),{acp:{standardAutoDefer:false,executable:'/host/agy'},extra:['x']})
+})
