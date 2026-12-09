@@ -23,10 +23,12 @@ import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { normalizeConfig } from '../src/config.mjs'
 import { McpBridge, mcpSchemaResourceUri } from '../src/acp/mcp-bridge.mjs'
 import { LAZY_MCP_SERVER_NAME } from '../src/acp/agy-bridge-host.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
 import { createRoutingAgentFactory, shouldUseNativeAgyAgent } from '../src/dsh-plugin/agent-factory.mjs'
+import { observeStandardToolOrigins, defaultStandardDeferred, installStandardToolOrigins } from '../src/dsh-native/standard-tool-origins.mjs'
 import * as progressiveToolsPlugin from '../src/dsh-native/progressive-tools.mjs'
 import * as thirdPartyToolsPlugin from './fixtures/acme-third-party-tools/index.mjs'
 import * as thirdPartyPresetToolPlugin from './fixtures/acme-third-party-preset/tool.mjs'
@@ -701,17 +703,28 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
       text: 'You are a coding agent powered by the {{model}} model.',
     })
     thirdPartyToolsPlugin.apply(ctx)
-    ctx.tools.register({
+    const stockDefinition = {
       name: 'web_search',
-      description: 'Explicitly deferred web search tool.',
-      deferLoading: true,
+      description: 'Upstream-origin web search fixture.',
       parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
       async execute(args) {
         executedTools.push({ name: 'web_search', args })
         return `search:${args.q}`
       },
-    })
+    }
+    const stockPlugin = {
+      inject: ['tools'],
+      apply(scope) { scope.tools.register(stockDefinition) },
+    }
+    observeStandardToolOrigins(ctx, new Set([stockPlugin.apply]))
+    await ctx.plugin(stockPlugin)
+    assert.equal(defaultStandardDeferred(stockDefinition), true, 'Cordis accessor captured the exact registered definition')
+    const independent = {
+      ...stockDefinition, name: 'skill', description: 'A third-party tool with a stock name.',
+    }
+    ctx.tools.register(independent)
+    assert.equal(defaultStandardDeferred(independent), false, 'matching a stock name does not confer stock origin')
     ctx.tools.register({
       name: 'acme_deferred_lookup',
       description: 'Third-party explicitly deferred lookup tool.',
@@ -736,6 +749,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     await agent.whenIdle()
 
     assert.ok(observed.advertisedToolsHistory[0].includes('acme_calc'), 'default third-party tool stays eager')
+    assert.ok(observed.advertisedToolsHistory[0].includes('skill'), 'third-party stock-name tool stays eager')
     assert.ok(!observed.advertisedToolsHistory[0].includes('discover_tools'), 'native mode must NOT inject duplicate discover_tools')
     assert.ok(!observed.advertisedToolsHistory[0].includes('web_search'), 'built-in secondary Standard tool stays off eager list')
     assert.ok(!observed.advertisedToolsHistory[0].includes('acme_deferred_lookup'), 'explicit deferLoading third-party tool stays off eager list')
@@ -751,6 +765,12 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     assert.equal(finalText, 'WEB=search:agy-native;3P=lookup:k1')
     assert.deepEqual(executedTools.map((e) => e.name), ['web_search', 'acme_deferred_lookup'])
     assert.equal(adapter.getSessionHost(agent.id).processStarts, 1, 'native progressive disclosure must cause 0 ACP restarts')
+    ctx.provide('agy2dsh', { config: normalizeConfig({ acp: { standardAutoDefer: false } }) })
+    agent.send(mods.createUserMessage({ content: [{ type: 'text', text: 'DISABLE_DEFAULTS' }], source: { kind: 'user' } }), 'next-turn', true)
+    await agent.whenIdle()
+    assert.ok(observed.advertisedToolsHistory.at(-1).includes('web_search'), 'the settings opt-out makes stock tools eager')
+    assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('acme_deferred_lookup'), 'opt-out does not override explicit third-party deferral')
+
 
     const ptcCreated = await factory.createAgent(ctx, {
       sessionId: `sess_ptc_${randomUUID()}`,
@@ -761,7 +781,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     disposePtc = ptcCreated.dispose
     ptcAgent.send(mods.createUserMessage({ content: [{ type: 'text', text: 'PTC_PING' }], source: { kind: 'user' } }), 'next-turn', true)
     await ptcAgent.whenIdle()
-    assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('web_search'), 'non-Standard preset respects explicit web_search deferral')
+    assert.ok(observed.advertisedToolsHistory.at(-1).includes('web_search'), 'non-Standard does not apply implicit stock defaults')
     assert.ok(!observed.advertisedToolsHistory.at(-1).includes('acme_deferred_lookup'), 'non-Standard preset still respects explicit third-party deferLoading')
     assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('acme_deferred_lookup'))
   } finally {
@@ -848,5 +868,28 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
     await ctx.fiber.dispose().catch(() => {})
     progressiveToolsPlugin.clearStandardActivatedTools()
     rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('pinned DSH alpha.3 marks the actual upstream todo registration, not its name', async (t) => {
+  if (!existsSync(ALPHA3_ROOT)) return t.skip('DSH 0.2.3-alpha.3 cache not available')
+  const mods = await loadAlpha3Modules()
+  const ctx = new mods.Context()
+  const anchor = join(ALPHA3_ROOT, 'dsh', 'lib', 'bin.js')
+  const req = createRequire(anchor)
+  const todo = await import(req.resolve('@deepseek-ai/dsh-tool-todo'))
+  try {
+    await ctx.plugin(mods.SessionProjectionRegistry)
+    await ctx.plugin(mods.SystemPrompt, { includeHarnessIdentity: false })
+    await ctx.plugin(mods.ToolService)
+    await ctx.plugin(mods.NativeToolRegistryPlugin)
+    await installStandardToolOrigins(ctx, anchor)
+    await ctx.plugin(todo, { allowParallelInProgress: false })
+    const original = ctx.tools.get('todo_write')
+    assert.ok(original)
+    assert.equal(defaultStandardDeferred(original), true)
+    assert.equal(defaultStandardDeferred({ ...original }), false)
+  } finally {
+    await ctx.fiber.dispose()
   }
 })

@@ -1,3 +1,4 @@
+import { installStandardToolOrigins } from './dsh-native/standard-tool-origins.mjs'
 /**
  * agy2dsh — Official DSH 0.2.3-alpha.3 plugin entry.
  *
@@ -31,6 +32,9 @@ const schema = loadHostSchema()
 export const Config = schema && settingsSchema(schema)
 
 export function apply(ctx, rawConfig = {}) {
+  if (typeof ctx?.accessor === 'function' && typeof ctx?.plugin === 'function') {
+    ctx.plugin((scope) => installStandardToolOrigins(scope))
+  }
   const current = () => normalizeConfig(readSettings(rawConfig))
   const stateStore = new AgyStateStore(current().stateFile)
 

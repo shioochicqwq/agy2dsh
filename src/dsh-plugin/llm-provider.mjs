@@ -11,6 +11,7 @@
  * registers `antigravity-acp` in DSH's configurable-provider & model-discovery
  * directories, and bridges DSH `AttachmentStore` images + `replayState` checkpoints.
  */
+import { defaultStandardDeferred } from '../dsh-native/standard-tool-origins.mjs'
 import { getPresetDescriptor } from '../harness-groups.mjs'
 import { tmpdir } from 'node:os'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
@@ -272,7 +273,7 @@ export function createAgyLlmAdapter(
     return fromRegistry ?? session.header?.agentPreset ?? undefined
   }
 
-  function resolveDeferredToolNamesFromRegistry(sessionId) {
+  function resolveDeferredToolNamesFromRegistry(sessionId, standardDefaults) {
     const deferred = new Set()
     const tools = getService('tools')
     if (!tools) return deferred
@@ -280,14 +281,15 @@ export function createAgyLlmAdapter(
     const agents = getService('agents')
     if (sessionId && typeof agents?.get === 'function') {
       const agent = agents.get(sessionId)
-      scopeKey = agent?.scope?.key
+      scopeKey = agent?.scope ? agent : undefined
     }
     try {
-      const schemas = typeof tools.getSchemas === 'function'
-        ? tools.getSchemas(scopeKey)
-        : (typeof tools.getAll === 'function' ? tools.getAll(scopeKey) : [])
+      const schemas = typeof tools.getAll === 'function'
+        ? tools.getAll(scopeKey)
+        : (typeof tools.getSchemas === 'function' ? tools.getSchemas(scopeKey) : [])
       for (const tool of schemas ?? []) {
-        if (tool?.deferLoading === true && typeof tool.name === 'string') {
+        if (typeof tool?.name === 'string' && (tool.deferLoading === true ||
+          (standardDefaults && tool.deferLoading !== false && defaultStandardDeferred(tool)))) {
           deferred.add(tool.name)
         }
       }
@@ -305,19 +307,20 @@ export function createAgyLlmAdapter(
     // reflect removals immediately). Rehydrate any explicit `deferLoading: true`
     // declared on registered DSH / third-party tools so AGY's native lazy MCP
     // channel honors every plugin's own deferral choice across ALL presets!
-    const registryDeferred = resolveDeferredToolNamesFromRegistry(options.sessionId)
+    const listed = resolveSessionPreset(options.sessionId)
+    const presetId = typeof listed === 'string' ? listed : listed?.id
+    const standard = getPresetDescriptor(presetId)?.optimizations?.progressiveToolDisclosure === true
+    const registryDeferred = resolveDeferredToolNamesFromRegistry(
+      options.sessionId, standard && config.acp.standardAutoDefer,
+    )
     const rehydrated = registryDeferred.size > 0
       ? options.tools.map((tool) => (
-          tool?.deferLoading === true || registryDeferred.has(tool.name)
+          tool?.deferLoading === true || (tool && tool.deferLoading !== false && registryDeferred.has(tool.name))
             ? { ...tool, deferLoading: true }
             : tool
         ))
       : options.tools
 
-    // Standard defaults are scoped by descriptor, not imposed on other presets.
-    const listed = resolveSessionPreset(options.sessionId)
-    const presetId = typeof listed === 'string' ? listed : listed?.id
-    const standard = getPresetDescriptor(presetId)?.optimizations?.progressiveToolDisclosure === true
     if (config.acp.progressiveDisclosure === 'fallback' &&
         (!standard || !rehydrated.some((tool) => tool.name === 'discover_tools'))) {
       // No discovery surface in this scope; do not hide any tool permanently.
@@ -333,9 +336,8 @@ export function createAgyLlmAdapter(
     const projected = applyProgressiveDisclosure('standard', rehydrated, activated, {
       onlyKnownBuiltins: true,
       preserveExplicitDefer: true,
-      // alpha.3 exposes winning definitions and their schemas, not the
-      // declaring plugin. Do not mistake a third-party replacement of a stock
-      // tool name for that stock tool; explicit schema deferral is authoritative.
+      // Defaults have already been projected from known stock registrations.
+      // Never infer a registration's origin from a schema name here.
       defaultDefer: false,
     })
     return { ...options, tools: projected }

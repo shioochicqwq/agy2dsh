@@ -16,7 +16,7 @@
 | AGY Optimized | `agy-optimized-preview` | AGY 循环加候选提示词和工具；不宣称优于原版 | 同 AGY Native |
 | 实验对照 | `agy-optimized-e2` 等 | 不作为正式产品模式；E2 实验源码冻结 | 不以产品策略改写对照条件 |
 
-**升级与第三方插件。** 新会话用原生四个 ID（继续使用 DSH 自带本地化与模型默认值）。旧 `agy-dsh-*` 会话通过带有 Legacy 标识的兼容项续用，不迁移、不改写会话或现场桥接白名单。部署时，如独立桥接白名单需创建原生模式会话，再由管理员加入对应原生 ID。本分支未改任何现场配置。Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。如自定义列表已挂同名 `edit`，请只保留一个实现（去掉 `agy2dsh-pi-edit`，或换回上游 tool-fs 的 edit）；第三方 preset 无需改动。alpha.3 的公开工具接口不提供注册来源。Standard 的原生 MCP 通道只按显式 `deferLoading` 延迟工具，不按名称猜测，也不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
+**升级与第三方插件。** 新会话用原生四个 ID（继续使用 DSH 自带本地化与模型默认值）。旧 `agy-dsh-*` 会话通过带有 Legacy 标识的兼容项续用，不迁移、不改写会话或现场桥接白名单。部署时，如独立桥接白名单需创建原生模式会话，再由管理员加入对应原生 ID。本分支未改任何现场配置。Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。如自定义列表已挂同名 `edit`，请只保留一个实现（去掉 `agy2dsh-pi-edit`，或换回上游 tool-fs 的 edit）；第三方 preset 无需改动。alpha.3 的公开工具接口不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
 
 **模型身份。** 仅在 DSH 经 `antigravity-acp` 调用 Gemini 主会话时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider/模型、辅助调用或 AGY Native；可在统一插件配置的 `prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
 
@@ -92,7 +92,7 @@ dsh web --host 127.0.0.1 --port 3080
 ### 工具渐进披露与回退策略（AGY 1.5.26 原生单通道 + 1.5.25 回退）
 - **默认模式（`acp.progressiveDisclosure: 'native'`, `acp.mcpChannelMode: 'auto'`）**：
   - **DSH 决定急切/延迟，AGY 执行原生渐进披露，DSH 执行工具并保留宿主权限**：
-    - 仅尊重工具自身显式声明的 `deferLoading: true`；没有声明的工具不按名称自动延迟。AGY Native 和冻结 E2 不借用这条 DSH ToolRegistry 路径。
+    - Standard 默认延迟可确认来自上游注册的次要工具；其余未声明的工具仍保持急切。所有预设都保留自己的显式披露策略。AGY Native 和冻结 E2 不借用这条 DSH ToolRegistry 路径。
     - **AGY `>= 1.5.26`（`unified` 单通道，自动启用）**：利用 AGY 1.5.26 原生变更（client-configured ACP `mcpServers` 默认延迟加载，支持逐工具 `_meta["antigravity/alwaysLoad"]: true` 显式急切声明），将急切与延迟工具合并到**单个** ACP `session/new` / `session/load` stdio `mcpServers` 桥（`dsh-tools` + 纯 Node [src/acp/mcp-stdio-relay.mjs](./src/acp/mcp-stdio-relay.mjs)），**彻底移除 `--ide-mcp-port` 与 `nc`（netcat）依赖**。急切工具在 `tools/list` 携带 `_meta["antigravity/alwaysLoad"]: true` 直接声明为 `mcp_dsh-tools_<name>`；延迟工具省略该标记，由 AGY 延迟注册并通过 `read_resource`（`mcp-schema://dsh-tools/<tool>.json`）+ `call_mcp_tool` 按需调用；单次 `notifications/tools/list_changed` 即可在同一 PID 上原子刷新急切与延迟工具。
     - **AGY `< 1.5.26`（`dual` 双通道自动回退，或显式设 `acp.mcpChannelMode: 'dual'`）**：保留 1.5.25 实测双通道（`--ide-mcp-port` `ide-tools` 承载急切工具 + ACP stdio `dsh-deferred` 承载延迟工具）。
     - **`excludeDefaultComponents: true` 边界（1.5.26 实测确认）**：`agy2dsh-bridge` 保持 `tools: []` + `excludeDefaultComponents: true`（避免注入 AGY 自身身份、规则、本地工具或 `<artifacts>` 样板）。实测确认 AGY 1.5.26 在此配置下仍省略默认 `<mcp_servers>` 提示词段但原生保留 `call_mcp_tool`/`list_resources`/`read_resource`，因此**仅当存在延迟工具时**向 `_meta.antigravity.systemPrompt.append` 尾部追加紧凑 `<mcp_servers>` 索引段；无延迟工具的会话零额外提示词开销。
