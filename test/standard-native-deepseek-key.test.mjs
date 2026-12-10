@@ -35,7 +35,7 @@ test('the native vault handoff only selects the exact reference without creating
   await assert.rejects(readNativeDeepSeekReference(path, mockParser), error =>
     error.message === 'native DeepSeek reference unavailable' && !error.stack.includes('secret-a'))
   chmodSync(path, 0o640)
-  await assert.rejects(readNativeDeepSeekReference(path, mockParser), /native DeepSeek reference unavailable/)
+  await assert.rejects(readNativeDeepSeekReference(path, mockParser), { reason: 'credential-file-mode' })
 })
 
 test('private DSH child receives only the native env key and no secret is reported', (t) => {
@@ -145,4 +145,17 @@ test('active route allows only one exact static native loopback row and preserve
     await assert.rejects(readExistingDeepSeekLoopback(path, { parseEntryYaml }), error =>
       error.message === 'existing DeepSeek loopback configuration unavailable' && !error.stack.includes('sentinel'))
   }
+  for (const [entries, reason] of [
+    [[], 'route-root-id-missing'],
+    [[row(permitted), row(permitted)], 'route-root-id-ambiguous'],
+    [[{ id: 'llm-deepseek' }], 'route-config-type'],
+    [[row(42)], 'route-base-url-type'],
+    [[row('http://127.0.0.1.example.net/sentinel')], 'route-loopback-grammar'],
+  ]) {
+    writeFileSync(path, JSON.stringify(entries))
+    await assert.rejects(readExistingDeepSeekLoopback(path, { parseEntryYaml }), error =>
+      error.reason === reason && !error.stack.includes('sentinel'))
+  }
+  chmodSync(path, 0o666)
+  await assert.rejects(readExistingDeepSeekLoopback(path, { parseEntryYaml }), { reason: 'route-patch-mode' })
 })

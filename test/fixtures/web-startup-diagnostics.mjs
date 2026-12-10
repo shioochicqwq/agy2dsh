@@ -1,5 +1,22 @@
 // Startup output may contain a one-use URL or provider diagnostics. Never emit
 // the lines themselves. The fixed vocabulary is safe for host-run reporting.
+const NATIVE_HANDOFF_REASONS = new Set([
+  'handoff-ambient-conflict', 'handoff-unclassified',
+  'route-parser-unavailable', 'credential-parser-unavailable', 'credential-parser-version',
+  'route-patch-path', 'route-patch-open', 'route-patch-stat', 'route-patch-type', 'route-patch-mode',
+  'route-patch-size', 'route-patch-read', 'route-yaml-schema', 'route-root-not-list',
+  'route-root-id-missing', 'route-root-id-ambiguous', 'route-provider-name', 'route-provider-disabled',
+  'route-config-type', 'route-api-key-reference', 'route-base-url-missing', 'route-base-url-type',
+  'route-loopback-grammar', 'route-loopback-url', 'route-loopback-origin', 'route-localhost-lookup',
+  'credential-file-path', 'credential-file-open', 'credential-file-stat', 'credential-file-type',
+  'credential-file-mode', 'credential-file-size', 'credential-file-read', 'credential-vault-schema',
+  'credential-ref-missing', 'credential-ref-format',
+])
+
+export function nativeHandoffReason(value) {
+  return NATIVE_HANDOFF_REASONS.has(value) ? value : 'handoff-unclassified'
+}
+
 const RULES = [
   ['startup-native-credential-handoff', /STD_GATE=deepseek-native-in-memory-handoff-failed/i],
   ['setup-package-manager-missing', /spawn(?:Sync)? pnpm ENOENT|pnpm(?:\.mjs)?: not found|Missing existing host tool: pnpm/i],
@@ -35,6 +52,9 @@ export function createWebStartupDiagnostics() {
       const scan = stream.tail + data.toString('utf8').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
       for (const [label, rule] of RULES) {
         if (rule.test(scan)) tags.add(label)
+      }
+      for (const match of scan.matchAll(/STD_GATE=deepseek-native-in-memory-handoff-failed reason=([a-z-]+)(?=[\s'"])/g)) {
+        tags.add('startup-native-' + nativeHandoffReason(match[1]))
       }
       stream.tail = scan.slice(-512)
     },

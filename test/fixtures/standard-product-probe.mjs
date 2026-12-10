@@ -78,7 +78,10 @@ export function makeStandardProductOverlay(dump, config) {
   }
   let overlay = root.trimEnd().replace(/^  config:\s*$/m, `  config:\n    acp:\n      geminiDir: ${JSON.stringify(config.geminiDir)}`)
   overlay += '\n- id: harness-dev-context\n  disabled: true\n'
-  if (config.stage === 'tools') return overlay
+  if (config.stage === 'tools') {
+    // No native vault or watcher is needed for the independent Sonnet tool smoke.
+    return overlay + '- id: credentials\n  config:\n    watch: false\n'
+  }
   const standard = /^- id: preset-standard\n[\s\S]+?(?=^- id: \S+|$(?![\s\S]))/m.exec(dump)?.[0]
   if (!standard) throw new Error('missing pinned Standard entry')
   // Read the mounted Standard row from the actual host; add only the route
