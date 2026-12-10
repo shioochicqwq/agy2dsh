@@ -9,7 +9,7 @@ if [[ $# != 4 || ! ${AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN:-} == 1 ]]; then
   exit 2
 fi
 stage=${AGY2DSH_STANDARD_PRODUCT_PROBE:-full}
-[[ $stage == full || $stage == tools ]] || { echo 'Expected tools or full' >&2; exit 2; }
+[[ $stage == preflight || $stage == full || $stage == tools ]] || { echo 'Expected preflight, tools or full' >&2; exit 2; }
 for cmd in node npm pnpm bwrap python3; do
   command -v "$cmd" >/dev/null || { echo "Missing existing host tool: $cmd" >&2; exit 2; }
 done
@@ -28,7 +28,7 @@ root=$(realpath -e -- "$login_home/.gemini")
   { echo 'Existing AGY state and writable-config mount destinations required' >&2; exit 2; }
 
 vault=
-if [[ $stage == full ]]; then
+if [[ $stage != tools ]]; then
   vault=$(realpath -e -- "$4")
   [[ -f $vault && -r $vault ]] || { echo 'Existing native DSH credential source is not readable by DSH' >&2; exit 2; }
 fi

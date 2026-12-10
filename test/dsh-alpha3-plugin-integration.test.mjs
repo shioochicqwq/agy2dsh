@@ -25,6 +25,7 @@ import http from 'node:http'
 import {verifyWebSettings} from './fixtures/verify-web-settings.mjs'
 import {captureWebSettings} from './fixtures/capture-web-settings.mjs'
 import { requestedProductProbe, runProductModelProbe } from './fixtures/alpha3-product-model-probe.mjs'
+import { createWebStartupDiagnostics } from './fixtures/web-startup-diagnostics.mjs'
 import {
   createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe,
 } from './fixtures/standard-product-probe.mjs'
@@ -73,24 +74,44 @@ async function stopWeb(child) {
   }
 }
 
-async function waitForWebLaunch(child) {
+function loopbackStatus(port) {
+  return new Promise(resolve => {
+    const request = http.get({ host: '127.0.0.1', port, path: '/', timeout: 750 }, response => {
+      response.resume()
+      resolve(response.statusCode)
+    })
+    request.once('timeout', () => { request.destroy(); resolve(undefined) })
+    request.once('error', () => resolve(undefined))
+  })
+}
+
+async function waitForWebLaunch(child, { diagnosticPort, timeoutMs = 35_000 } = {}) {
   // Never put a launch token or child stderr into assertion output.
-  child.stderr.resume()
+  const diagnostics = diagnosticPort && createWebStartupDiagnostics()
+  const onErrData = chunk => diagnostics?.observe('stderr', chunk)
+  child.stderr.on('data', onErrData)
   let buffered = ''
   try {
     return await new Promise((resolve, reject) => {
       const clean = () => {
         clearTimeout(timer)
         child.stdout.off('data', onOut)
+        child.stderr.off('data', onErrData)
+        child.stderr.resume()
         child.off('exit', onExit)
         child.off('error', onError)
         child.stdout.resume()
       }
-      const fail = (description) => { clean(); reject(new Error(description)) }
-      const timer = setTimeout(() => fail('dsh web startup timeout'), 35_000)
+      const fail = async (description) => {
+        clean()
+        const observed = diagnostics && await loopbackStatus(diagnosticPort)
+        reject(new Error(diagnostics ? `${description}; ${diagnostics.summary(observed)}` : description))
+      }
+      const timer = setTimeout(() => void fail('dsh web startup timeout'), timeoutMs)
       const onExit = (code) => fail(`dsh web exited early (${code})`)
       const onError = () => fail('could not start dsh web')
       const onOut = (chunk) => {
+        diagnostics?.observe('stdout', chunk)
         buffered = (buffered + chunk.toString('utf8')).slice(-16_384)
         const m = /https?:\/\/127\.0\.0\.1:\d+\/\?token=\S+/.exec(buffered)
         if (m) { clean(); resolve(m[0]) }
@@ -194,6 +215,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     // 2. Real DSH plugin install into isolated web profile
     runDsh(['plugin', '--profile', 'web', 'add', tgzPath,
       ...(installerPaths ? ['--store-dir', installerPaths.npm_config_store_dir, '--offline'] : [])])
+    if (standardProductProbe) console.log('DSH Standard startup: private installer completed')
 
     // 3. Real DSH --dump-config verification
     const dump = runDsh(['--profile', 'web', '--dump-config'])
@@ -238,16 +260,30 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       const titleGenerator = probeConfig.split('\n- id: session-title-llm\n')[1]?.split('\n- ')[0]
       assert.ok(!titleGenerator || /\bdisabled:\s*true\b/.test(titleGenerator),
         'the background title model must be off before allowing inference')
+      if (standardProductProbe) {
+        const devContext = probeConfig.split('\n- id: harness-dev-context\n')[1]?.split('\n- ')[0]
+        assert.ok(!devContext || /\bdisabled:\s*true\b/.test(devContext), 'the incompatible Web developer context must be disabled')
+        if (standardProductProbe.stage !== 'tools') {
+          const standard = standardRow(probeConfig)
+          assert.ok(standard && /summarizationProvider:\s*['"]?deepseek-official/.test(standard) &&
+            /summarizationModel:\s*['"]?deepseek-flash/.test(standard), 'pinned Standard did not compose its intended summary route')
+        }
+        console.log('DSH Standard startup: disposable profile composition verified')
+      }
     }
     const child = spawn(process.execPath, [ALPHA3_BIN, 'web',
       ...(productProbe ? ['--patch', liveOverlay] : []),
-      '--host', '127.0.0.1', '--port', String(port)], {
+      '--host', '127.0.0.1', '--port', String(port),
+      ...(standardProductProbe ? ['--no-open'] : [])], {
       cwd: workDir,
-      env: { ...env, ...(productProbe?.kind === 'sonnet' ? { AGY2DSH_DISABLE_LIVE_PROBE: '0' } : {}) },
+      env: { ...env, ...(productProbe?.kind === 'sonnet' && standardProductProbe?.stage !== 'preflight'
+        ? { AGY2DSH_DISABLE_LIVE_PROBE: '0' } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
-    const launchUrl = await waitForWebLaunch(child)
+    const launchUrl = await waitForWebLaunch(child, standardProductProbe ?
+      { diagnosticPort: port, timeoutMs: 55_000 } : undefined)
+    if (standardProductProbe) console.log('DSH Standard startup: authenticated launch entry published')
 
     try {
       // Exact ccch1mneyyy/dsh-Go DshHttpCarrier launch-token login -> signed cookie
@@ -286,6 +322,10 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         const selected = created.result
         assert.ok(created.status === 200 && selected?.ok === true &&
           selected.value?.agentPreset === 'standard', 'Standard product probe could not create its test session')
+        if (standardProductProbe.stage === 'preflight') {
+          console.log('DSH Standard startup: official profile and Standard session ready; no model probe')
+          return
+        }
         await runStandardProductProbe(rpc, {
           config: standardProductProbe, target: fixtureTarget, sessionId: selected.value.sessionId,
         })

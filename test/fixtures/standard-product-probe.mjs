@@ -26,9 +26,9 @@ function existingPath(value, kind) {
 export function requestedStandardProductProbe(env, modelProbe) {
   const stage = env.AGY2DSH_STANDARD_PRODUCT_PROBE
   if (!stage) return null
-  if (!['tools', 'full'].includes(stage) || modelProbe?.kind !== 'sonnet' ||
+  if (!['preflight', 'tools', 'full'].includes(stage) || modelProbe?.kind !== 'sonnet' ||
       modelProbe.existingLoginNativeOnly || modelProbe.modes.length !== 1 || modelProbe.modes[0] !== 'standard') {
-    throw new Error('Standard product probe must select only Sonnet / Standard; stage is tools or full')
+    throw new Error('Standard product probe must select only Sonnet / Standard; stage is preflight, tools or full')
   }
   const geminiDir = existingPath(env.AGY2DSH_STANDARD_AGY_ROOT, 'AGY state root')
   const mountSource = existingPath(env.AGY2DSH_STANDARD_AGENTS_MOUNT, 'empty agent mount source')
@@ -44,7 +44,7 @@ export function requestedStandardProductProbe(env, modelProbe) {
   }
   const nativeCredentials = env.AGY2DSH_STANDARD_DSH_CREDENTIALS
   let credentials
-  if (stage === 'full' && nativeCredentials) {
+  if (stage !== 'tools' && nativeCredentials) {
     credentials = existingPath(nativeCredentials, 'native DSH credential source')
     // Require the operator to make the actual source path read-only in this namespace.
     // The test does not open it; only DSH's native credential plugin resolves its entry.
@@ -55,7 +55,7 @@ export function requestedStandardProductProbe(env, modelProbe) {
       throw new Error('native DSH credential source must be on a read-only mount')
     }
   }
-  if (stage === 'full' && !credentials && !env.DEEPSEEK_API_KEY) {
+  if (stage !== 'tools' && !credentials && !env.DEEPSEEK_API_KEY) {
     throw new Error('full Standard probe requires the authorized existing DeepSeek credential path or environment')
   }
   return { stage, geminiDir, credentials }
@@ -68,7 +68,7 @@ export function makeStandardProductOverlay(dump, config) {
   }
   let overlay = root.trimEnd().replace(/^  config:\s*$/m, `  config:\n    acp:\n      geminiDir: ${JSON.stringify(config.geminiDir)}`)
   overlay += '\n- id: harness-dev-context\n  disabled: true\n'
-  if (config.stage !== 'full') return overlay
+  if (config.stage === 'tools') return overlay
   const standard = /^- id: preset-standard\n[\s\S]+?(?=^- id: \S+|$(?![\s\S]))/m.exec(dump)?.[0]
   if (!standard) throw new Error('missing pinned Standard entry')
   // Read the mounted Standard row from the actual host; add only the route
