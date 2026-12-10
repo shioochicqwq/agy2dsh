@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isScopedFixtureOperation } from './fixtures/standard-fixture-approvals.mjs'
-import { createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe, recordStandardReceipt } from './fixtures/standard-product-probe.mjs'
+import { createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe, recordStandardReceipt, retryFacts } from './fixtures/standard-product-probe.mjs'
 
 test('Standard probe config reuses the pinned roster and stock compactor', () => {
   const installed = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
@@ -24,6 +24,18 @@ test('Standard probe config reuses the pinned roster and stock compactor', () =>
   assert.throws(() => requestedStandardProductProbe({ AGY2DSH_STANDARD_PRODUCT_PROBE: 'full' }, {
     kind: 'sonnet', modes: ['agy-native'],
   }), /only Sonnet \/ Standard/)
+})
+
+test('retry receipt reads alpha.3 durable failure metadata without emitting raw messages', () => {
+  const privateValue = 'private-test-message'
+  const retry = { type: 'llm/retry', data: { retry: 1, retryId: privateValue,
+    failure: { code: 'RATE_LIMIT', status: 429, message: 'Antigravity CLI rate limited: ' + privateValue } } }
+  const started = { type: 'llm/retry-started', data: { retry: 1, retryId: privateValue } }
+  assert.deepEqual(retryFacts([retry, started]), { index: 1, failure: 'RATE_LIMIT', http: 429, scope: 'acp-rate-limit' })
+  assert.deepEqual(retryFacts([started]), { index: 0, failure: 'none', http: 'none', scope: 'none' })
+  const unknown = { type: 'llm/retry', data: { retry: 2,
+    failure: { code: privateValue, status: 999, message: privateValue } } }
+  assert.deepEqual(retryFacts([retry, started, unknown]), { index: 2, failure: 'other', http: 'none', scope: 'undisclosed' })
 })
 
 test('Standard fixture accepts only completed tools, a durable DeepSeek checkpoint, and same-session continuation', async (t) => {

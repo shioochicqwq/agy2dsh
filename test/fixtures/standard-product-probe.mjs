@@ -164,17 +164,48 @@ function hasCompletedTool(events, names, required) {
       (!names.includes('bash') || result.data.message.content?.some(block => block.type === 'text' && block.text.includes('FIXTURE_CHECK_OK')))))
 }
 
+function boundedFailure(error) {
+  const known = [
+    'AUTH', 'TRANSPORT', 'RATE_LIMIT', 'TIMEOUT', 'ABORTED', 'CANCELLED', 'BAD_REQUEST', 'INVALID_REQUEST',
+    'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'SERVICE_UNAVAILABLE', 'CONTEXT_OVERFLOW', 'INTERNAL',
+    'NOT_FOUND', 'QUOTA', 'EMPTY_RESPONSE', 'SERVER', 'INVALID_TOOL_ARGUMENTS', 'MODEL_UNSUPPORTED',
+    'CONTEXT_WINDOW_EXCEEDED', 'MALFORMED_RESPONSE', 'STREAM_CLOSED', 'UNKNOWN',
+  ]
+  const failure = known.includes(error?.code) ? error.code : (error ? 'other' : 'none')
+  const status = error?.status ?? error?.statusCode
+  return { failure, http: Number.isInteger(status) && status >= 100 && status <= 599 ? status : 'none' }
+}
+
 function terminalFacts(journal) {
   const reason = journal.findLast(e => e.type === 'turn/end')?.data?.reason
   const kind = typeof reason === 'string' ? reason : reason?.kind
   const terminal = ['completed','stop','error','cancelled','aborted','interrupted','max-tokens','forked'].includes(kind) ?
     kind : (kind ? 'other' : 'none')
-  const error = reason?.error ?? reason?.failure
-  const known = ['AUTH','TRANSPORT','RATE_LIMIT','TIMEOUT','ABORTED','CANCELLED','BAD_REQUEST','INVALID_REQUEST',
-    'MISSING_CREDENTIAL','INVALID_CREDENTIAL','SERVICE_UNAVAILABLE','CONTEXT_OVERFLOW','INTERNAL','NOT_FOUND']
-  const failure = known.includes(error?.code) ? error.code : (error ? 'other' : 'none')
-  const status = error?.status ?? error?.statusCode
-  return { terminal, failure, http: Number.isInteger(status) && status >= 100 && status <= 599 ? status : 'none' }
+  return { terminal, ...boundedFailure(reason?.error ?? reason?.failure) }
+}
+
+export function retryFacts(journal) {
+  // alpha.3 keeps the actual failure on llm/retry; llm/retry-started contains
+  // only retry ID, attempt number and turn/step. Never copy any message/ID out.
+  const last = journal.findLast(e => e.type === 'llm/retry')?.data
+  const message = last?.failure?.message
+  let scope = last ? 'undisclosed' : 'none'
+  if (typeof message === 'string') {
+    if (message === 'Antigravity CLI setup timed out') scope = 'bridge-setup-timeout'
+    else if (message === 'agy-acp-timeout') scope = 'acp-timeout'
+    else if (message === 'agy-acp-invalid-params') scope = 'acp-invalid-params'
+    else if (message === 'agy-acp-method-unavailable') scope = 'acp-method-unavailable'
+    else if (message === 'agy-acp-request-failed') scope = 'acp-request-failed'
+    else if (message === 'agy-quota-or-rate-limit' || message.startsWith('Antigravity CLI rate limited: ')) scope = 'acp-rate-limit'
+    else if (message === 'agy-auth-required') scope = 'acp-auth-required'
+    else if (message === 'Antigravity CLI ended the request without a usable response') scope = 'acp-empty-response'
+    else if (message === 'Antigravity ACP did not advertise the selected model' ||
+      message === 'Antigravity ACP reported a different active model') scope = 'acp-model-selection'
+    else if (message === 'agy-disconnected' || /^Antigravity CLI exited with code [0-9]+$/.test(message)) scope = 'acp-exit'
+    else if (message === 'Antigravity CLI bridge is already running a request for this session') scope = 'bridge-overlapping-step'
+  }
+  return { ...boundedFailure(last?.failure), scope,
+    index: Number.isSafeInteger(last?.retry) && last.retry > 0 ? last.retry : 0 }
 }
 
 export async function runStandardProductProbe(rpc, { config, target, sessionId, approvals }) {
@@ -254,11 +285,12 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId, 
       const facts = terminalFacts(journal)
       const count = kind => journal.filter(e => e.type === kind).length
       const counts = { turns: count('turn/start'), steps: count('step/start'), endedSteps: count('step/end'), headers: count('request/header'),
-        assistants: count('assistant/message'), calls: count('tool/call'), results: count('tool/result'),
+        assistants: count('assistant/message'), attempts: count('assistant/attempt'), calls: count('tool/call'), results: count('tool/result'),
         asks: count('approval/asked'), retries: count('llm/retry-started') }
+      const retry = retryFacts(journal)
       recordStandardReceipt('result', { phase, ...facts, route: routeOk, marker: markOk,
-        read: readOk, edit: editOk, check: checkOk, counts },
-        `STD_RESULT phase=${phase} terminal=${facts.terminal} failure=${facts.failure} http=${facts.http} route=${Number(routeOk)} marker=${Number(markOk)} read=${Number(readOk)} edit=${Number(editOk)} check=${Number(checkOk)} steps=${counts.steps} calls=${counts.calls} results=${counts.results} asks=${counts.asks}`)
+        read: readOk, edit: editOk, check: checkOk, counts, retry },
+        `STD_RESULT phase=${phase} terminal=${facts.terminal} failure=${facts.failure} http=${facts.http} route=${Number(routeOk)} marker=${Number(markOk)} read=${Number(readOk)} edit=${Number(editOk)} check=${Number(checkOk)} steps=${counts.steps} calls=${counts.calls} results=${counts.results} asks=${counts.asks} retries=${counts.retries} retryFailure=${retry.failure} retryScope=${retry.scope}`)
       assert.ok(reason === 'idle', `${phase}: failed to reach bounded idle`)
       standardWorkflow(`${phase}-turn-idle`)
       assert.ok(routeOk, `${phase}: committed assistant model route did not match Sonnet`)

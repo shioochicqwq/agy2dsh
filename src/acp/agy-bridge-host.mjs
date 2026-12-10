@@ -535,7 +535,14 @@ export async function startDefaultBridgeTransport({
         ...(nativeAutoCompactOverride ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: nativeAutoCompactOverride } : {}),
       },
       onUpdate: (params) => onUpdate({ sessionId: params?.sessionId, update: params?.update }),
-      onRequest: () => ({ outcome: { outcome: 'cancelled' } }),
+      onRequest: (msg) => {
+        if (msg.method !== 'session/request_permission') return false
+        // ACP's callback is an acknowledgement that we already wrote a reply,
+        // not the reply itself. Native tools never run in this DSH bridge;
+        // their permissions must not be confused with the DSH MCP tools below.
+        conn.respond(msg.id, { outcome: { outcome: 'cancelled' } })
+        return true
+      },
     })
   } catch (err) {
     unifiedBridge?.close()
