@@ -145,15 +145,42 @@ function hasCompletedTool(events, names, required) {
       (!names.includes('bash') || result.data.message.content?.some(block => block.type === 'text' && block.text.includes('FIXTURE_CHECK_OK')))))
 }
 
-export async function runStandardProductProbe(rpc, { config, target, sessionId }) {
+function terminalFacts(journal) {
+  const reason = journal.findLast(e => e.type === 'turn/end')?.data?.reason
+  const kind = typeof reason === 'string' ? reason : reason?.kind
+  const terminal = ['completed','stop','error','cancelled','aborted','interrupted','max-tokens','forked'].includes(kind) ?
+    kind : (kind ? 'other' : 'none')
+  const error = reason?.error ?? reason?.failure
+  const known = ['AUTH','TRANSPORT','RATE_LIMIT','TIMEOUT','ABORTED','CANCELLED','BAD_REQUEST','INVALID_REQUEST',
+    'MISSING_CREDENTIAL','INVALID_CREDENTIAL','SERVICE_UNAVAILABLE','CONTEXT_OVERFLOW','INTERNAL','NOT_FOUND']
+  const failure = known.includes(error?.code) ? error.code : (error ? 'other' : 'none')
+  const status = error?.status ?? error?.statusCode
+  return { terminal, failure, http: Number.isInteger(status) && status >= 100 && status <= 599 ? status : 'none' }
+}
+
+export async function runStandardProductProbe(rpc, { config, target, sessionId, approvals }) {
   const call = rpcCaller(rpc)
   const request = args => ({ request: { sessionId, ...args } })
   const readEvents = async afterSeq => {
-    const output = await call('session/events', { request: { address: { kind: 'session', sessionId }, maxMessages: 40 } })
-    return records(output).filter(e => e.seq > afterSeq)
+    const events = new Map()
+    let beforeSeq
+    for (let page = 0; page < 6; page++) {
+      const output = await call('session/events', { request: {
+        address: { kind: 'session', sessionId }, maxMessages: 40,
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+      } })
+      const batch = records(output).filter(e => Number.isSafeInteger(e?.seq))
+      for (const e of batch) if (e.seq > afterSeq) events.set(e.seq, e)
+      if (!output.hasMore || batch.some(e => e.seq <= afterSeq)) break
+      const next = Math.min(...batch.map(e => e.seq))
+      if (!Number.isFinite(next) || (beforeSeq !== undefined && next >= beforeSeq)) break
+      beforeSeq = next
+    }
+    return [...events.values()].sort((a, b) => a.seq - b.seq)
   }
   const turn = async (text, expect, phase, requireRead) => {
     const { cursor } = await call('session/state', request({}))
+    let admittedApprovalCount = 0
     try {
       console.log(`STD_WORKFLOW=${phase}-prompt-submitting`)
       const admitted = await call('session/prompt', request({
@@ -161,19 +188,48 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId }
       }))
       assert.ok(admitted.accepted, `${phase}: prompt was not accepted`)
       console.log(`STD_WORKFLOW=${phase}-prompt-accepted`)
-      const wait = await call('session/wait', request({ timeoutMs: 110_000, afterSeq: cursor, maxMessages: 40 }), 120_000)
-      assert.ok(wait.reason === 'idle' && wait.output?.truncated === false, `${phase}: failed to reach bounded idle`)
-      console.log(`STD_WORKFLOW=${phase}-turn-idle`)
-      const last = records(wait.output).find(e => e.type === 'assistant/message')?.data?.message
-      const marker = phase === 'first' ? 'STANDARD_FIRST_OK' : 'STANDARD_CONTINUED_OK'
-      assert.ok(last?.source?.provider === 'antigravity-acp' && last?.source?.model === PRIMARY,
-        `${phase}: committed assistant model route did not match Sonnet`)
-      const content = last?.content?.filter(block => block.type === 'text').map(block => block.text).join('').trim()
-      assert.ok(content === marker, `${phase}: exact assistant marker not found`)
+      const deadline = Date.now() + 110_000
+      let reason
+      for (;;) {
+        const remaining = deadline - Date.now()
+        assert.ok(remaining > 0, `${phase}: bounded deadline expired`)
+        const wait = await call('session/wait', request({ timeoutMs: remaining, afterSeq: cursor, maxMessages: 40 }),
+          remaining + 7_000)
+        reason = ['idle','timeout','input-required'].includes(wait?.reason) ? wait.reason : 'other'
+        const pending = ['approval','question','other'].filter(kind => wait?.state?.pendingInput?.includes(kind))
+        const truncation = wait?.output?.truncated === true ? 'true' : wait?.output?.truncated === false ? 'false' : 'unknown'
+        console.log(`STD_WAIT phase=${phase} reason=${reason} truncated=${truncation} pending=${pending.join('+') || 'none'}`)
+        if (reason !== 'input-required') break
+        if (!approvals || pending.length !== 1 || pending[0] !== 'approval' || Date.now() > deadline) break
+        const frames = await approvals.readPending()
+        if (!frames.length || frames.length + admittedApprovalCount > (phase === 'first' ? 3 : 2)) {
+          throw new Error(`${phase}: no bounded matching fixture approval available`)
+        }
+        const journal = await readEvents(cursor)
+        for (const frame of frames) {
+          await approvals.allowOnce(call, frame, journal, { target, phase })
+          admittedApprovalCount++
+        }
+        console.log(`STD_APPROVAL phase=${phase} allowedOnce=${admittedApprovalCount}`)
+      }
       const journal = await readEvents(cursor)
-      if (requireRead) assert.ok(hasCompletedTool(journal, ['read', 'read_file'], 'fixture.json'), 'first: no matching read result')
-      assert.ok(hasCompletedTool(journal, ['edit', 'apply_patch'], 'fixture.json'), `${phase}: no matching edit result`)
-      assert.ok(hasCompletedTool(journal, ['bash'], `node check.mjs ${phase}`), `${phase}: no successful DSH bash check`)
+      const last = journal.findLast(e => e.type === 'assistant/message')?.data?.message
+      const marker = phase === 'first' ? 'STANDARD_FIRST_OK' : 'STANDARD_CONTINUED_OK'
+      const routeOk = last?.source?.provider === 'antigravity-acp' && last?.source?.model === PRIMARY
+      const content = last?.content?.filter(block => block.type === 'text').map(block => block.text).join('').trim()
+      const markOk = content === marker
+      const readOk = hasCompletedTool(journal, ['read', 'read_file'], 'fixture.json')
+      const editOk = hasCompletedTool(journal, ['edit', 'apply_patch'], 'fixture.json')
+      const checkOk = hasCompletedTool(journal, ['bash'], `node check.mjs ${phase}`)
+      const facts = terminalFacts(journal)
+      console.log(`STD_RESULT phase=${phase} terminal=${facts.terminal} failure=${facts.failure} http=${facts.http} route=${Number(routeOk)} marker=${Number(markOk)} read=${Number(readOk)} edit=${Number(editOk)} check=${Number(checkOk)}`)
+      assert.ok(reason === 'idle', `${phase}: failed to reach bounded idle`)
+      console.log(`STD_WORKFLOW=${phase}-turn-idle`)
+      assert.ok(routeOk, `${phase}: committed assistant model route did not match Sonnet`)
+      assert.ok(markOk, `${phase}: exact assistant marker not found`)
+      if (requireRead) assert.ok(readOk, 'first: no matching read result')
+      assert.ok(editOk, `${phase}: no matching edit result`)
+      assert.ok(checkOk, `${phase}: no successful DSH bash check`)
       assert.ok(JSON.parse(readFileSync(target, 'utf8')).phase === expect, `${phase}: fixture does not have the expected content`)
     } catch (error) {
       await call('session/cancel', request({})).catch(() => {})

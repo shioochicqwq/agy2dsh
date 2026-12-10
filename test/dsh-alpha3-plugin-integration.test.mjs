@@ -25,6 +25,7 @@ import http from 'node:http'
 import {verifyWebSettings} from './fixtures/verify-web-settings.mjs'
 import {captureWebSettings} from './fixtures/capture-web-settings.mjs'
 import { requestedProductProbe, runProductModelProbe } from './fixtures/alpha3-product-model-probe.mjs'
+import { openFixtureApprovalEvents } from './fixtures/standard-fixture-approvals.mjs'
 import { createWebStartupDiagnostics } from './fixtures/web-startup-diagnostics.mjs'
 import {
   createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe,
@@ -377,9 +378,16 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
           console.log('DSH Standard startup: official profile and Standard session ready; no model probe')
           return
         }
-        await runStandardProductProbe(rpc, {
-          config: standardProductProbe, target: fixtureTarget, sessionId: selected.value.sessionId,
-        })
+        const approvals = await openFixtureApprovalEvents({
+          base, authCookie, alphaBin: ALPHA3_BIN, sessionId: selected.value.sessionId,
+        }).catch(() => undefined)
+        console.log(approvals ? 'STD_WORKFLOW=fixture-approval-channel-ready' :
+          'STD_WORKFLOW=fixture-approval-channel-unavailable')
+        try {
+          await runStandardProductProbe(rpc, {
+            config: standardProductProbe, target: fixtureTarget, sessionId: selected.value.sessionId, approvals,
+          })
+        } finally { approvals?.close() }
         return
       }
       const hostPath = `${base}/api/agy2dsh.host-actions`

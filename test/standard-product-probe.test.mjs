@@ -4,6 +4,7 @@ import { chmodSync, mkdirSync, readFileSync, mkdtempSync, rmSync, symlinkSync, w
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { isScopedFixtureOperation } from './fixtures/standard-fixture-approvals.mjs'
 import { createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe } from './fixtures/standard-product-probe.mjs'
 
 test('Standard probe config reuses the pinned roster and stock compactor', () => {
@@ -54,7 +55,7 @@ test('Standard fixture accepts only completed tools, a durable DeepSeek checkpoi
           content: [{ type: 'text', text: first ? 'STANDARD_FIRST_OK' : 'STANDARD_CONTINUED_OK' }] } })
         return ok({ accepted: true })
       }
-      case 'session/wait': return ok({ reason: 'idle', output: { truncated: false,
+      case 'session/wait': return ok({ reason: 'idle', output: { truncated: true,
         records: records.filter(row => row.event.seq > args.request.afterSeq && row.event.type === 'assistant/message').reverse() } })
       case 'session/events': return ok({ records: [...records] })
       case 'commands/execute': {
@@ -116,4 +117,59 @@ test('operator wrapper uses a fresh direct pnpm shim and stops if the agents bin
   assert.match(output, /STD_EARLY=pnpm-shim-ready/)
   assert.match(output, /STD_SETUP_FAIL stage=generated-agents-bind .*setup-mount-guard/)
   assert.doesNotMatch(output, /STD_EARLY=agy-wrapper-version-verified|STD_EARLY=npm-pack-verified/)
+})
+
+test('only an exact expected fixture operation is eligible for a one-shot approval', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-standard-approval-policy-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const target = createStandardFixture(cwd)
+  const scope = { target, phase: 'first' }
+  const match = (name, args, extra = {}) => isScopedFixtureOperation(
+    { name, callId: 'test-one', arguments: JSON.stringify(args) },
+    { toolName: name, callId: 'test-one', ...extra }, scope)
+  assert.ok(match('read', { path: 'fixture.json' }))
+  assert.ok(match('edit', { path: target, edits: [{ oldText: 'initial', newText: 'stage-one' }] }))
+  assert.ok(match('bash', { command: 'node check.mjs first', workdir: cwd }))
+  assert.ok(!match('bash', { command: 'node check.mjs first', mode: 'danger-full-access' }))
+  assert.ok(!match('bash', { command: 'node check.mjs first; unwanted' }))
+  assert.ok(!match('bash', { command: 'node check.mjs first' }, { reason: 'run outside the sandbox' }))
+  assert.ok(!match('read', { path: '../fixture.json' }))
+  assert.ok(!match('read', { path: target }, { callId: 'a-different-tool-call' }))
+  assert.ok(!match('edit', { path: target, edits: [{ oldText: 'initial', newText: 'unapproved' }] }))
+  assert.ok(!match('apply_patch', { patch: 'fixture.json' }))
+})
+
+test('pending approval uses the existing admitted turn; unknown pending input never admits another prompt', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-standard-pending-unit-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const target = createStandardFixture(cwd)
+  for (const pendingKind of ['approval', 'question', 'timeout']) {
+    const methods = []
+    let answers = 0
+    writeFileSync(target, '{"phase":"initial"}')
+    const rpc = async (endpoint) => {
+      methods.push(endpoint)
+      const ok = value => ({ status: 200, result: { ok: true, value } })
+      if (endpoint === 'session/selectModel') return ok({ selected:{ provider:'antigravity-acp', model:'claude-sonnet-5-5' } })
+      if (endpoint === 'session/state') return ok({ cursor:0 })
+      if (endpoint === 'session/prompt' || endpoint === 'session/cancel') return ok({ accepted:true })
+      if (endpoint === 'session/wait') return ok(answers || pendingKind === 'timeout' ?
+        { reason:'timeout', state:{ pendingInput:[] }, output:{ truncated:true, records:[] } } :
+        { reason:'input-required', state:{ pendingInput:[pendingKind] }, output:{ truncated:false, records:[] } })
+      if (endpoint === 'session/events') return ok({ records:[
+        { type:'event', event:{ seq:1, type:'turn/end', data:{ reason:{ kind:'error', error:{ code:'TRANSPORT' } } } } },
+      ] })
+      throw new Error('unexpected endpoint')
+    }
+    const approvals = {
+      async readPending() { return [{}] },
+      async allowOnce() { answers++ },
+    }
+    await assert.rejects(runStandardProductProbe(rpc, { config:{ stage:'full' }, target, sessionId:'one-session', approvals }),
+      /failed to reach bounded idle/)
+    assert.equal(answers, pendingKind === 'approval' ? 1 : 0)
+    assert.equal(methods.filter(method => method === 'session/prompt').length, 1)
+    assert.equal(methods.at(-1), 'session/cancel')
+    assert.ok(!methods.includes('commands/execute'))
+  }
 })
