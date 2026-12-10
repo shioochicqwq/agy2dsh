@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
 import { resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
+import { planCompactionHandoff } from '../acp/reconcile.mjs'
 import {
   buildSessionCatalogView,
   isCompatibleAgyAgent,
@@ -452,7 +453,10 @@ export function createAgyLlmAdapter(
       if (isAuxiliary) {
         const ephemeral = buildHost()
         try {
-          for await (const chunk of ephemeral.stream(effectiveOptions, { cwd, resolveImage })) {
+          const session = effectiveOptions.sessionId && getService('sessions')?.get?.(effectiveOptions.sessionId)
+          const nativeState = effectiveOptions.sessionId && getService('agy2dsh')?.stateStore?.get?.(effectiveOptions.sessionId)
+          const handoff = planCompactionHandoff(effectiveOptions, session, nativeState)
+          for await (const chunk of ephemeral.stream(effectiveOptions, { cwd, resolveImage, ...(handoff ? { handoff } : {}) })) {
             yield chunk
           }
         } finally {

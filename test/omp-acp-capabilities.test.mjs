@@ -43,6 +43,7 @@ import {
   lateToolResultPrompt,
   ledgerEntries,
   planTurn,
+  planCompactionHandoff,
   replayPrompt,
   toolResultDelivery,
   transcriptDigest,
@@ -966,4 +967,78 @@ test('DSH ACP bridge aborts before inference when the acknowledged model differs
   } finally {
     await host.dispose()
   }
+})
+
+test('compaction handoff forks a complete native checkpoint without replaying oversized selected history', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-handoff-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const id = randomUUID()
+  const original = createFakeAgySqliteDb(dir, id)
+  const prefix = { role: 'user', content: [{ type: 'text', text: 'X'.repeat(200000) }] }
+  const tail = { role: 'assistant', content: [{ type: 'text', text: 'latest state' }] }
+  const live = [prefix, tail]
+  const digest = transcriptDigest(live)
+  const checkpoint = readConversationCheckpoint(dir, id, digest)
+  tail.source = { replayState: { response: { type: 'antigravityCli', conversationId: id, digest, checkpoint } } }
+  const instruction = { role: 'user', content: [{ type: 'text', text: 'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a checkpoint.' }] }
+  const options = { provider: 'antigravity-acp', model: 'gemini-4-neon', purpose: 'compaction', messages: [prefix, instruction] }
+  const session = { deriveMessages: () => live }
+  const handoff = planCompactionHandoff(options, session)
+  assert.equal(handoff.kind, 'live-handoff')
+  assert.equal(handoff.plan.conversationId, id)
+  assert.equal(handoff.plan.replay.length, 1)
+  assert.ok(handoff.plan.replay[0].content[0].text.includes('Handoff note:'))
+  assert.ok(handoff.plan.replay[0].content[0].text.length < 1000)
+  const unknown = { ...options, messages: [prefix, { role: 'user', content: [{ type: 'text', text: 'Custom summarizer' }] }] }
+  assert.equal(planCompactionHandoff(unknown, session), undefined)
+  assert.equal(planCompactionHandoff({ ...options, messages: [{ ...prefix, content: [{ type: 'text', text: 'different' }] }, instruction] }, session), undefined)
+  assert.equal(planCompactionHandoff({ ...options, messages: [...live, instruction] }, session).kind, 'exact-prefix')
+  const nativeLive = [prefix, { ...tail, source: undefined }]
+  const nativeState = { nativeId: id, nativeCheckpoint: { conversationId: id, digest, checkpoint } }
+  assert.equal(planCompactionHandoff(options, { deriveMessages: () => nativeLive }, nativeState).kind, 'live-handoff')
+  assert.equal(planCompactionHandoff(options, { deriveMessages: () => nativeLive }, { ...nativeState, nativeContextDirty: true }), undefined)
+  let loadedId
+  let sent
+  const before = readFileSync(original)
+  const host = new AgyBridgeHost({
+    geminiDir: dir,
+    startTransport: async (opts) => {
+      let exit
+      return {
+        exited: new Promise(r => { exit = r }),
+        close() { exit(0) },
+        connection: {
+          async initialize() { return { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' } } },
+          async loadSession(params) {
+            loadedId = params.sessionId
+            assert.notEqual(loadedId, id)
+            assert.ok(existsSync(conversationStorePath(dir, loadedId)))
+            return { configOptions: [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }] }
+          },
+          async newSession() { assert.fail('handoff must not start an empty conversation') },
+          async setSessionConfigOption() { return { configOptions: [] } },
+          async closeSession() {},
+          async cancel() {},
+          async prompt(params) {
+            sent = params.prompt
+            opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'handoff summary' } } })
+            return { stopReason: 'end_turn', usage: { inputTokens: 100000, outputTokens: 10 } }
+          },
+        },
+      }
+    },
+  })
+  try {
+    const chunks = []
+    for await (const chunk of host.stream(options, { handoff })) chunks.push(chunk)
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    assert.equal(sent.length, 1)
+    assert.match(sent[0].text, /Handoff note:/)
+    assert.ok(sent[0].text.length < 1000)
+  } finally {
+    await host.dispose({ deleteOwned: true })
+  }
+  assert.ok(loadedId)
+  assert.equal(existsSync(conversationStorePath(dir, loadedId)), false)
+  assert.deepEqual(readFileSync(original), before)
 })

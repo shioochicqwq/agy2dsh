@@ -11,7 +11,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
-import { deleteConversation } from '../acp/conversation-store.mjs'
+import { deleteConversation, readConversationCheckpoint } from '../acp/conversation-store.mjs'
+import { splitSystemAndConversation, transcriptDigest } from '../acp/reconcile.mjs'
 import { presentNativeArtifact } from './artifact-present.mjs'
 import { isNativePlanPermission, reviewNativePlan } from './plan-review.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
@@ -137,6 +138,7 @@ export class AgyAcpAgent {
 
     this.nativeId = saved?.nativeId || null
     this.appliedCompactionId = saved?.appliedCompactionId ?? null
+    this.nativeCheckpoint = saved?.nativeCheckpoint ?? null
     this.nativeReplayPending = saved?.nativeReplayPending === true
     this.nativeContextDirty = saved?.nativeContextDirty === true
     this.launchPolicy = undefined
@@ -253,6 +255,7 @@ export class AgyAcpAgent {
       experimental: this.policy.experimental,
       permissionPreset: this.policy.permissionPreset,
       appliedCompactionId: this.appliedCompactionId,
+      nativeCheckpoint: this.nativeCheckpoint,
       nativeReplayPending: this.nativeReplayPending,
       nativeContextDirty: this.nativeContextDirty,
       nativeStatus: this.nativeStatus,
@@ -846,6 +849,17 @@ export class AgyAcpAgent {
       if (stopReason === 'end_turn' && this.policy.compactor.enabled) {
         this.nativeReplayPending = false
         this.nativeContextDirty = turnState.nativeCompacted === true
+        this.nativeCheckpoint = null
+        if (!this.nativeContextDirty && !this.historyIncomplete && !this._nativeHasRunningTasks() &&
+            typeof this.session.deriveMessages === 'function') {
+          try {
+            const { messages } = splitSystemAndConversation({ messages: this.session.deriveMessages() })
+            const digest = transcriptDigest(messages)
+            const checkpoint = readConversationCheckpoint(this.config.acp.geminiDir || defaultGeminiDir(),
+              this.nativeId, digest, this.config.acp.appDataDir)
+            this.nativeCheckpoint = { conversationId: this.nativeId, digest, checkpoint }
+          } catch { /* no verified checkpoint; retain ordinary replay fallback */ }
+        }
         this._persistState()
       }
       if (stopReason === 'end_turn') {
@@ -1297,6 +1311,7 @@ export class AgyAcpAgent {
     const oldCompactionId = this.appliedCompactionId
     const oldPrevious = this.previousNativeIds
     const oldOptions = this.configOptions
+    const oldCheckpoint = this.nativeCheckpoint
     const oldPending = this.nativeReplayPending
     const oldDirty = this.nativeContextDirty
     let candidateId
@@ -1323,6 +1338,7 @@ export class AgyAcpAgent {
       this.nativeId = candidateId
       this.generation = oldGeneration + 1
       this.appliedCompactionId = checkpoint?.id ?? null
+      this.nativeCheckpoint = null
       this.nativeReplayPending = true
       this.nativeContextDirty = false
       this.previousNativeIds = [...oldPrevious, { nativeId: oldId, generation: oldGeneration, compactionId: checkpoint?.id ?? null }]
@@ -1336,6 +1352,7 @@ export class AgyAcpAgent {
       this.appliedCompactionId = oldCompactionId
       this.previousNativeIds = oldPrevious
       this.configOptions = oldOptions
+      this.nativeCheckpoint = oldCheckpoint
       this.nativeReplayPending = oldPending
       this.nativeContextDirty = oldDirty
       if (candidateId) {

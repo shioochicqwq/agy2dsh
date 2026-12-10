@@ -24,7 +24,7 @@ import { AGY_PROVIDER_ID, resolveSharedConfig } from '../config.mjs'
 import { getPresetDescriptor } from '../harness-groups.mjs'
 
 export const name = 'agy2dsh-agent-factory'
-export const inject = ['agents', 'sessions', 'sessionProjections']
+export const inject = ['agents', 'sessions', 'sessionProjections', 'agy2dsh']
 
 const NATIVE_ACP_AGENT_GROUPS = new Set(['agy-native', 'agy-optimized'])
 
@@ -70,7 +70,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
   emitAgentEvent,
 } = {}) {
   const config = resolveSharedConfig(ctx, rawConfig)
-  const store = stateStore ?? new AgyStateStore(config.stateFile)
+  const store = stateStore ?? ctx.get?.('agy2dsh')?.stateStore ?? new AgyStateStore(config.stateFile)
   const liveAgyAgents = new Map()
   const resolveNative = async () => {
     await nativeReady

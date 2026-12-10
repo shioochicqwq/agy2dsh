@@ -906,13 +906,13 @@ export class AgyBridgeHost {
   }
 
   /** Stream one DSH `LlmAdapter.stream(options)` step as canonical `StreamChunk`s. */
-  stream(options, { cwd = process.cwd(), resolveImage } = {}) {
+  stream(options, { cwd = process.cwd(), resolveImage, handoff } = {}) {
     const queue = createAsyncQueue()
     const emitter = new DshStepEmitter(queue, {
       provider: options.provider,
       model: options.model,
     })
-    void this.#runStep(options, { cwd, resolveImage: resolveImage ?? this.#options.resolveImage }, emitter).catch(
+    void this.#runStep(options, { cwd, resolveImage: resolveImage ?? this.#options.resolveImage, handoff }, emitter).catch(
       (err) => {
         const aborted = Boolean(options?.signal?.aborted)
         const failure = classifyDshFailure(err, { geminiDir: this.#geminiDir })
@@ -922,7 +922,7 @@ export class AgyBridgeHost {
     return queue
   }
 
-  async #runStep(options, { cwd, resolveImage }, emitter) {
+  async #runStep(options, { cwd, resolveImage, handoff }, emitter) {
     if (this.#step) {
       throw new Error('Antigravity CLI bridge is already running a request for this session')
     }
@@ -937,6 +937,7 @@ export class AgyBridgeHost {
     const step = {
       emitter,
       messages,
+      summaryOnly: options.purpose === 'compaction',
       done: deferred(),
       interrupted: deferred(),
       controller: new AbortController(),
@@ -1026,7 +1027,10 @@ export class AgyBridgeHost {
       let effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
       let systemKey = effectiveSystem
 
-      let plan = planTurn(messages, this.#ledger)
+      // The handoff is a verified restore plan from the adapter, never a live
+      // main-session resume. On fork/load failure, replay only the original
+      // selected request, subject to the normal transport guard.
+      let plan = handoff?.plan ?? planTurn(messages, this.#ledger)
       const parkedTurnMoves =
         this.#pending?.state !== 'detached' &&
         this.#pending !== undefined &&
@@ -1525,6 +1529,10 @@ export class AgyBridgeHost {
   async #onToolCall(token, name, args, callerId) {
     const agy = this.#process
     if (!agy || agy.token !== token) return errorOutput('Tool call belongs to a stopped process.')
+    if (this.#step?.summaryOnly) {
+      this.#fail(new Error('Antigravity compaction requested a tool; no execution occurred. Please retry.'))
+      return errorOutput('Compaction is text-only; no execution occurred.')
+    }
     const tool = agy.tools.get(name)
     if (!tool) {
       const shown = String(name ?? '').slice(0, 128)
@@ -1737,7 +1745,7 @@ export class AgyBridgeHost {
     const digest = transcriptDigest(transcript)
     let checkpoint
     const nativeCompacted = this.#conversation?.nativeCompacted === true
-    if (response?.stopReason === 'end_turn' && !nativeCompacted) {
+    if (response?.stopReason === 'end_turn' && !nativeCompacted && !step.summaryOnly) {
       try {
         checkpoint = this.#options.readCheckpoint(this.#geminiDir, turn.conversationId, digest, this.#appDataDir)
       } catch {

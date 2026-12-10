@@ -228,6 +228,59 @@ export function planTurn(messages, ledger) {
   return { kind: 'fresh', replay: [...messages] }
 }
 
+/**
+ * OMP-style handoff: an independent side request forks a recorded turn-end
+ * checkpoint, then sends the summary instruction as new input.
+ *
+ * Basic DSH compaction normally sends only a selected prefix. Prefer its exact
+ * prefix checkpoint. If the cut is inside a turn, use the verified live tail
+ * checkpoint instead, but only for the recognizable stock summary instruction
+ * and a genuine prefix of the current surface. Unknown third-party prompts
+ * keep their original input semantics.
+ *
+ * The host must fall back to the original request, never replay the expanded
+ * history, if the fork cannot be verified or loaded.
+ */
+export function planCompactionHandoff(options, session, nativeState) {
+  if (options.purpose !== 'compaction' || !session?.deriveMessages) return undefined
+  const { messages: requested } = splitSystemAndConversation(options)
+  const instruction = requested.at(-1)
+  if (instruction?.role !== 'user' || requested.length < 2) return undefined
+  const exact = planTurn(requested, undefined)
+  if (exact.kind === 'restore' && exact.replay.length === 1) {
+    return { plan: exact, kind: 'exact-prefix' }
+  }
+  const { messages: live } = splitSystemAndConversation({ messages: session.deriveMessages() })
+  const region = requested.slice(0, -1)
+  if (region.length > live.length || transcriptDigest(region) !== transcriptDigest(live.slice(0, region.length))) return undefined
+  const fullDigest = transcriptDigest(live)
+  let checkpoint
+  // Native ACP agents record the same WAL-safe checkpoint at a settled turn.
+  const native = nativeState?.nativeCheckpoint
+  if (native && !nativeState.nativeContextDirty && !nativeState.nativeReplayPending && !nativeState.historyIncomplete &&
+      native.conversationId === nativeState.nativeId && native.digest === fullDigest) {
+    checkpoint = native
+  } else {
+    const full = planTurn([...live, instruction], undefined)
+    if (full.kind === 'restore' && full.replay.length === 1 && full.digest === fullDigest) checkpoint = full
+  }
+  if (!checkpoint) return undefined
+  const fullRegion = region.length === live.length
+  if (!fullRegion && !extractMessageText(instruction).startsWith('You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE')) {
+    return undefined
+  }
+  const prompt = fullRegion ? instruction : {
+    ...instruction,
+    content: [{ type: 'text', text: extractMessageText(instruction) +
+      '\n\nHandoff note: this isolated fork also holds recent context that will remain verbatim after the checkpoint. Prioritize durable facts, decisions, constraints, file changes and unresolved work from the earlier conversation; use the recent context to keep the handoff current. Do not repeat recent tool output or perform any action.' }],
+  }
+  return {
+    kind: fullRegion ? 'exact-prefix' : 'live-handoff',
+    plan: { kind: 'restore', conversationId: checkpoint.conversationId, digest: checkpoint.digest,
+      checkpoint: checkpoint.checkpoint, replay: [prompt] },
+  }
+}
+
 /** Resolve tool name for a DSH ToolResultMessage by inspecting prior assistant tool-call blocks. */
 export function findToolName(messages, toolCallId) {
   if (!toolCallId) return 'tool'
