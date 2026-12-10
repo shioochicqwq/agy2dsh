@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe } from './fixtures/standard-product-probe.mjs'
@@ -69,4 +70,48 @@ test('Standard fixture accepts only completed tools, a durable DeepSeek checkpoi
   await runStandardProductProbe(rpc, { config: { stage:'full' }, target, sessionId:'one-session' })
   assert.deepEqual(calls.filter(c => c === 'session/prompt' || c === 'commands/execute'),
     ['session/prompt', 'commands/execute', 'session/prompt'])
+})
+
+test('operator wrapper uses a fresh direct pnpm shim and stops if the agents bind is absent', {
+  skip: process.platform !== 'linux',
+}, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-standard-runner-unit-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const bin = join(root, 'bin')
+  const runtime = join(root, 'fake-runtime')
+  const loginHome = join(root, 'fake-account')
+  const dshCli = join(runtime, 'node_modules', '@deepseek-ai', 'dsh', 'lib')
+  for (const directory of [bin, dshCli, join(loginHome, '.gemini', 'antigravity-cli'), join(loginHome, '.gemini', 'config', 'agents')]) {
+    mkdirSync(directory, { recursive: true })
+  }
+  const script = (name, source) => {
+    const path = join(bin, name)
+    writeFileSync(path, '#!/bin/sh\n' + source + '\n')
+    chmodSync(path, 0o700)
+    return path
+  }
+  symlinkSync(process.execPath, join(bin, 'node'))
+  script('npm', 'exit 51')
+  // Do not mount anything in this unit test. The real guard must reject this.
+  script('bwrap', '[ "$#" -gt 0 ] || exit 53; while [ "$1" != -- ]; do shift; done; shift; exec "$@"')
+  const agy = script('agy', 'exit 52')
+  const pnpm = join(root, 'pinned pnpm.mjs')
+  writeFileSync(pnpm, "if (process.argv[2] !== '--version') process.exit(54); console.log('12.26.0')\n")
+  writeFileSync(join(dshCli, 'bin.js'), 'process.exit(55)\n')
+  const vault = join(root, 'fake-vault')
+  writeFileSync(vault, '', { mode: 0o600 })
+  const invocation = spawnSync('bash', [
+    'test/fixtures/run-standard-existing-login-host.sh', runtime, agy, loginHome, vault,
+  ], {
+    env: { ...process.env, PATH: bin + ':/usr/bin:/bin', TMPDIR: join(root, 'stale-absent'),
+      AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN: '1', AGY2DSH_STANDARD_PRODUCT_PROBE: 'preflight',
+      AGY2DSH_STANDARD_PNPM_ENTRY: pnpm,
+    },
+    encoding: 'utf8', timeout: 15_000,
+  })
+  const output = invocation.stdout + invocation.stderr
+  assert.equal(invocation.status, 1, output)
+  assert.match(output, /STD_EARLY=pnpm-shim-ready/)
+  assert.match(output, /STD_SETUP_FAIL stage=generated-agents-bind .*setup-mount-guard/)
+  assert.doesNotMatch(output, /STD_EARLY=agy-wrapper-version-verified|STD_EARLY=npm-pack-verified/)
 })

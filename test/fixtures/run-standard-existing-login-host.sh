@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Operator-only existing-account smoke. No model request before mount/preflight checks.
-set -euo pipefail
+set -Eeuo pipefail
 set +x
 umask 077
+phase=runner-entered
+printf 'STD_EARLY=%s\n' "$phase"
+mark() { phase=$1; printf 'STD_EARLY=%s\n' "$phase"; }
+gate() { printf 'STD_GATE=%s\n' "$1" >&2; exit 2; }
+trap 'rc=$?; printf "STD_RUNNER_FAIL phase=%s status=%s\n" "$phase" "$rc" >&2' ERR
 
 if [[ $# != 4 || ! ${AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN:-} == 1 ]]; then
   echo 'Usage (explicit operator opt-in required): run-standard-existing-login-host.sh ALPHA3_APP AGY_BIN AGY_LOGIN_HOME DSH_CREDENTIALS_FILE' >&2
@@ -10,40 +15,59 @@ if [[ $# != 4 || ! ${AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN:-} == 1 ]]; then
 fi
 stage=${AGY2DSH_STANDARD_PRODUCT_PROBE:-full}
 [[ $stage == preflight || $stage == full || $stage == tools ]] || { echo 'Expected preflight, tools or full' >&2; exit 2; }
-for cmd in node npm pnpm bwrap python3; do
-  command -v "$cmd" >/dev/null || { echo "Missing existing host tool: $cmd" >&2; exit 2; }
+for cmd in node npm bwrap python3; do
+  command -v "$cmd" >/dev/null || gate "toolchain-$cmd-missing"
 done
-runtime=$(realpath -e -- "$1")
-real_agy=$(realpath -e -- "$2")
-login_home=$(realpath -e -- "$3")
-root=$(realpath -e -- "$login_home/.gemini")
+node_bin=$(realpath -e -- "$(command -v node)") || gate toolchain-node-path
+pnpm_entry=
+pnpm_exe=
+if [[ -n ${AGY2DSH_STANDARD_PNPM_ENTRY:-} ]]; then
+  pnpm_entry=$(realpath -e -- "$AGY2DSH_STANDARD_PNPM_ENTRY") || gate toolchain-pnpm-entry-missing
+  [[ -r $pnpm_entry && -f $pnpm_entry && $pnpm_entry == *.mjs ]] || gate toolchain-pnpm-entry-invalid
+else
+  pnpm_exe=$(command -v pnpm) || gate toolchain-pnpm-missing
+  [[ -x $pnpm_exe && $pnpm_exe == /* ]] || gate toolchain-pnpm-path-invalid
+fi
+mark toolchain-ready
+runtime=$(realpath -e -- "$1") || gate dsh-runtime-path-missing
+real_agy=$(realpath -e -- "$2") || gate agy-executable-path-missing
+login_home=$(realpath -e -- "$3") || gate agy-login-home-missing
+root=$(realpath -e -- "$login_home/.gemini") || gate agy-root-path-missing
 [[ -r $runtime/node_modules/@deepseek-ai/dsh/lib/bin.js && -x $real_agy ]] ||
-  { echo 'Missing preinstalled pinned DSH runtime or executable AGY' >&2; exit 2; }
+  gate pinned-runtime-or-executable-missing
 
 # Mount destinations must already exist. Do not mkdir or copy anything in the
 # owner profile. A symlinked state directory also requires separate inspection.
 [[ -d $root/antigravity-cli && -d $root/config/agents &&
    $(realpath -e -- "$root/antigravity-cli") == "$root/antigravity-cli" &&
    $(realpath -e -- "$root/config/agents") == "$root/config/agents" ]] ||
-  { echo 'Existing AGY state and writable-config mount destinations required' >&2; exit 2; }
+  gate agy-mount-targets-missing
 
 vault=
 if [[ $stage != tools ]]; then
-  vault=$(realpath -e -- "$4")
-  [[ -f $vault && -r $vault ]] || { echo 'Existing native DSH credential source is not readable by DSH' >&2; exit 2; }
+  vault=$(realpath -e -- "$4") || gate credential-path-missing
+  [[ -f $vault && -r $vault ]] || gate credential-path-unreadable
+  mode=$(stat -c '%a' -- "$vault") || gate credential-mode-unavailable
+  [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 077) == 0 )) || gate credential-not-owner-only
 fi
 
-corepack_home=${COREPACK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/node/corepack}
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/agy2dsh-standard-host.XXXXXX")
+mark existing-mount-paths-ready
+corepack_home=${COREPACK_HOME:-$login_home/.cache/node/corepack}
+# Use a fresh known writable mount, not an inherited stale TMPDIR.
+scratch=$(mktemp -d /tmp/agy2dsh-standard-host.XXXXXX) || gate scratch-create-failed
 trap 'rm -rf -- "$scratch"' EXIT
-mkdir "$scratch"/{home,agents,tmp,cache,data,state,run,config,npm-cache,pnpm-home,pnpm-store}
+mkdir "$scratch"/{bin,home,agents,tmp,cache,data,state,run,config,npm-cache,pnpm-home,pnpm-store}
 touch "$scratch/home/.agy2dsh-disposable-profile"
 
 # The usual ACP child has a restricted inherited environment. The wrapper
 # conveys only known paths, no keys. Preserve the product's compaction hint.
-python3 - "$scratch" "$real_agy" "$login_home" "$root" <<'PY'
+python3 - "$scratch" "$real_agy" "$login_home" "$root" "$node_bin" "$pnpm_entry" "$pnpm_exe" <<'PY'
 import pathlib, shlex, sys
-d, binary, home, root = sys.argv[1:]
+d, binary, home, root, node, pnpm_entry, pnpm_exe = sys.argv[1:]
+shim = pathlib.Path(d) / 'bin' / 'pnpm'
+command = [node, pnpm_entry] if pnpm_entry else [pnpm_exe]
+shim.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+shim.chmod(0o700)
 p = pathlib.Path(d) / 'agy-wrapper'
 fixed = ('/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 AGY_CLI_DISABLE_AUTO_UPDATE=1 HOME=' +
          shlex.quote(home) + ' TMPDIR=' + shlex.quote(d + '/tmp') +
@@ -61,6 +85,7 @@ esac
 """.replace('ROOT_VALUE', shlex.quote(root)) + 'exec ' + fixed + ' "$@"\n')
 p.chmod(0o700)
 PY
+mark scratch-shims-ready
 
 # Only generated bridge definition and disposable DSH files are redirected.
 # AGY's ordinary native state is writable at its original path; DSH's
@@ -72,9 +97,11 @@ isolation=(--ro-bind / /
   --bind "$scratch/agents" "$root/config/agents")
 if [[ -n $vault ]]; then isolation+=(--ro-bind "$vault" "$vault"); fi
 
+mark namespace-requested
 bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
-  -u AGY2DSH_TEST_CHROME -u AGY2DSH_TEST_SCREENSHOTS \
-  HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache" \
+  -u AGY2DSH_TEST_CHROME -u AGY2DSH_TEST_SCREENSHOTS -u NODE_TEST_CONTEXT -u NODE_OPTIONS -u NODE_PATH \
+  PATH="$scratch/bin:$PATH" AGY2DSH_EXPECTED_PNPM_SHIM="$scratch/bin/pnpm" \
+  HOME="$scratch/home" TMPDIR="$scratch/tmp" TMP="$scratch/tmp" TEMP="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache" \
   XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/run" \
   XDG_CONFIG_HOME="$scratch/config" PNPM_HOME="$scratch/pnpm-home" \
   COREPACK_HOME="$corepack_home" COREPACK_ENABLE_NETWORK=0 COREPACK_DEFAULT_TO_LATEST=0 \
@@ -85,4 +112,14 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u AGY2DSH_PRODUCT_EXISTING_L
   AGY2DSH_PRODUCT_ISOLATION_CONFIRMED=1 AGY2DSH_STANDARD_PRODUCT_PROBE="$stage" \
   AGY2DSH_STANDARD_AGY_ROOT="$root" AGY2DSH_STANDARD_AGENTS_MOUNT="$scratch/agents" \
   AGY2DSH_STANDARD_DSH_CREDENTIALS="$vault" \
-  node --test --test-name-pattern='real DSH 0.2.3-alpha.3 install' test/dsh-alpha3-plugin-integration.test.mjs
+  /bin/sh -eu -c '
+    printf "%s\n" STD_EARLY=namespace-entered
+    [ "$(command -v pnpm)" = "$AGY2DSH_EXPECTED_PNPM_SHIM" ] ||
+      { printf "%s\n" STD_GATE=pnpm-shim-not-resolved >&2; exit 2; }
+    version=$(pnpm --version 2>/dev/null) ||
+      { printf "%s\n" STD_GATE=pnpm-shim-execution-failed >&2; exit 2; }
+    [ "$version" = 12.26.0 ] ||
+      { printf "%s\n" STD_GATE=pnpm-shim-version-mismatch >&2; exit 2; }
+    printf "%s\n" STD_EARLY=pnpm-shim-ready
+    exec "$@"
+  ' agy2dsh-standard "$node_bin" --test --test-name-pattern='real DSH 0.2.3-alpha.3 install' test/dsh-alpha3-plugin-integration.test.mjs

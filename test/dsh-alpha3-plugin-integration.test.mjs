@@ -31,8 +31,29 @@ import {
 } from './fixtures/standard-product-probe.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-const productProbe = requestedProductProbe()
-const standardProductProbe = requestedStandardProductProbe(process.env, productProbe)
+const standardRequested = Boolean(process.env.AGY2DSH_STANDARD_PRODUCT_PROBE)
+function earlyPhase(phase) {
+  if (standardRequested) console.log(`STD_EARLY=${phase}`)
+}
+function standardOperation(phase, operation) {
+  if (!standardRequested) return operation()
+  try {
+    return operation()
+  } catch (error) {
+    const diagnostics = createWebStartupDiagnostics()
+    if (typeof error?.message === 'string') diagnostics.observe('stderr', error.message)
+    if (typeof error?.stack === 'string') diagnostics.observe('stderr', error.stack)
+    if (error?.stdout) diagnostics.observe('stdout', error.stdout)
+    if (error?.stderr) diagnostics.observe('stderr', error.stderr)
+    const errno = ['ENOENT', 'EACCES', 'EPERM', 'EROFS', 'ETIMEDOUT', 'UV_EINVAL'].includes(error?.code) ? error.code : 'none'
+    const status = Number.isInteger(error?.status) ? error.status : 'none'
+    throw new Error(`STD_SETUP_FAIL stage=${phase} status=${status} errno=${errno} ${diagnostics.summary(undefined)}`)
+  }
+}
+earlyPhase('node-module-loaded')
+const productProbe = standardOperation('product-opt-in', () => requestedProductProbe())
+const standardProductProbe = standardOperation('generated-agents-bind', () => requestedStandardProductProbe(process.env, productProbe))
+earlyPhase('generated-agents-bind-verified')
 const ALPHA3_BIN = [
   process.env.AGY2DSH_DSH_ALPHA3_DIR,
   join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
@@ -128,11 +149,13 @@ async function waitForWebLaunch(child, { diagnosticPort, timeoutMs = 35_000 } = 
 
 test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: standardProductProbe ? 360_000 : (productProbe ? 300_000 : 120_000) }, async (t) => {
   if (!existsSync(ALPHA3_BIN)) {
+    if (standardProductProbe) console.log('STD_GATE=pinned-dsh-runtime-not-visible-inside-namespace')
     if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.2.3-alpha.3 runtime')
     t.skip(`DSH 0.2.3-alpha.3 runtime not staged at ${ALPHA3_BIN}`)
     return
   }
 
+  earlyPhase('pinned-dsh-runtime-visible')
   if (productProbe) {
     let version
     try {
@@ -140,11 +163,18 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         env: { ...process.env, HOME: productProbe.home }, encoding: 'utf8', timeout: 8_000,
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim()
-    } catch { assert.fail('isolated AGY wrapper did not report its version') }
-    assert.ok(/(?:^|\s)1\.5\.26(?:$|\s)/.test(version), 'product probe requires wrapper for AGY 1.5.26')
+    } catch {
+      if (standardProductProbe) console.log('STD_GATE=agy-wrapper-execution-failed')
+      assert.fail('isolated AGY wrapper did not report its version')
+    }
+    const validVersion = /(?:^|\s)1\.5\.26(?:$|\s)/.test(version)
+    if (standardProductProbe && !validVersion) console.log('STD_GATE=agy-wrapper-version-mismatch')
+    assert.ok(validVersion, 'product probe requires wrapper for AGY 1.5.26')
+    earlyPhase('agy-wrapper-version-verified')
   }
 
-  const workDir = mkdtempSync(join(tmpdir(), 'agy2dsh-alpha3-e2e-'))
+  const workDir = standardOperation('dsh-scratch', () => mkdtempSync(join(tmpdir(), 'agy2dsh-alpha3-e2e-')))
+  earlyPhase('dsh-scratch-ready')
   const dshHome = join(workDir, 'dsh-home')
   const packDir = join(workDir, 'pack')
   const installerPaths = standardProductProbe && {
@@ -178,47 +208,56 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
   const runDsh = (args) => execFileSync(process.execPath, [ALPHA3_BIN, ...args], {
     cwd: workDir,
     env,
+    ...(standardProductProbe ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}),
     encoding: 'utf8',
     timeout: 60_000,
   })
 
   try {
     if (installerPaths) {
-      for (const directory of Object.values(installerPaths)) mkdirSync(directory, { mode: 0o700 })
-      writeFileSync(env.npm_config_userconfig, '')
-      writeFileSync(env.npm_config_globalconfig, '')
-      const store = execFileSync('pnpm', ['store', 'path', '--store-dir', installerPaths.npm_config_store_dir, '--offline'], {
-        cwd: workDir, env, encoding: 'utf8', timeout: 20_000,
-      }).trim()
-      assert.ok(store === installerPaths.npm_config_store_dir || store.startsWith(installerPaths.npm_config_store_dir + '/'),
-        'Standard probe requires pnpm store, cache and locks under temporary writable state')
+      standardOperation('installer-state', () => {
+        for (const directory of Object.values(installerPaths)) mkdirSync(directory, { mode: 0o700 })
+        writeFileSync(env.npm_config_userconfig, '')
+        writeFileSync(env.npm_config_globalconfig, '')
+      })
+      earlyPhase('installer-state-ready')
+      standardOperation('pnpm-store-path', () => {
+        const store = execFileSync('pnpm', ['store', 'path', '--store-dir', installerPaths.npm_config_store_dir, '--offline'], {
+          cwd: workDir, env, encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim()
+        assert.ok(store === installerPaths.npm_config_store_dir || store.startsWith(installerPaths.npm_config_store_dir + '/'),
+          'Standard probe requires pnpm store, cache and locks under temporary writable state')
+      })
+      earlyPhase('pnpm-store-path-verified')
     }
 
     // Verify exact pinned version 0.2.3-alpha.3
-    const ver = runDsh(['--version']).trim()
-    assert.equal(ver, '0.2.3-alpha.3')
+    standardOperation('dsh-version', () => assert.equal(runDsh(['--version']).trim(), '0.2.3-alpha.3'))
+    earlyPhase('dsh-version-verified')
 
     // 1. Pack agy2dsh as a real npm tarball
-    execFileSync('mkdir', ['-p', packDir])
+    standardOperation('npm-pack-directory', () => mkdirSync(packDir, { recursive: true }))
     const packArgs = installerPaths ? ['pack', ROOT, '--pack-destination', packDir, '--offline'] :
       ['pack', '--pack-destination', packDir]
-    const packOut = execFileSync('npm', packArgs, {
+    const packOut = standardOperation('npm-pack', () => execFileSync('npm', packArgs, {
       cwd: installerPaths ? workDir : ROOT,
-      ...(installerPaths ? { env } : {}),
+      ...(installerPaths ? { env, stdio: ['ignore', 'pipe', 'pipe'] } : {}),
       encoding: 'utf8',
       timeout: 30_000,
-    }).trim()
+    }).trim())
     const tgzName = packOut.split('\n').pop().trim()
     const tgzPath = join(packDir, tgzName)
-    assert.ok(existsSync(tgzPath), `tarball created at ${tgzPath}`)
+    standardOperation('npm-pack-artifact', () => assert.ok(existsSync(tgzPath), 'tarball not created'))
+    earlyPhase('npm-pack-verified')
 
     // 2. Real DSH plugin install into isolated web profile
-    runDsh(['plugin', '--profile', 'web', 'add', tgzPath,
-      ...(installerPaths ? ['--store-dir', installerPaths.npm_config_store_dir, '--offline'] : [])])
+    standardOperation('dsh-plugin-add', () => runDsh(['plugin', '--profile', 'web', 'add', tgzPath,
+      ...(installerPaths ? ['--store-dir', installerPaths.npm_config_store_dir, '--offline'] : [])]))
+    earlyPhase('dsh-plugin-add-verified')
     if (standardProductProbe) console.log('DSH Standard startup: private installer completed')
 
     // 3. Real DSH --dump-config verification
-    const dump = runDsh(['--profile', 'web', '--dump-config'])
+    const dump = standardOperation('dsh-config-dump', () => runDsh(['--profile', 'web', '--dump-config']))
     assert.match(dump, /agy2dsh\/agent-factory/)
     assert.match(dump, /agy2dsh\/llm-provider/)
     assert.doesNotMatch(dump, /includeHarnessIdentity:\s*false/)

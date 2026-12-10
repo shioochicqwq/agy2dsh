@@ -1,6 +1,13 @@
 // Startup output may contain a one-use URL or provider diagnostics. Never emit
 // the lines themselves. The fixed vocabulary is safe for host-run reporting.
 const RULES = [
+  ['setup-package-manager-missing', /spawn(?:Sync)? pnpm ENOENT|pnpm(?:\.mjs)?: not found|Missing existing host tool: pnpm/i],
+  ['setup-pnpm-offline-artifact', /ERR_PNPM_NO_OFFLINE|absent from the store|cannot .*offline/i],
+  ['setup-pnpm-option', /ERR_PNPM_CONFIG|Unknown option|unsupported package manager option/i],
+  ['setup-pnpm-install', /ERR_PNPM_|pnpm add|package manager exited/i],
+  ['setup-npm-pack', /npm (?:error|ERR!)|npm pack/i],
+  ['setup-mount-guard', /verified writable scratch agents bind|read-only mount|bwrap:.*(?:mount|bind)/i],
+  ['setup-account-home', /explicit disposable HOME|marked independent test HOME|uv_os_get_passwd/i],
   ['startup-required-plugin', /startup failed|required plugins? did not activate|plugin tree failed to load/i],
   ['startup-inactive-plugin', /failed plugins|entries? did not activate|waiting for services|failed to import/i],
   ['startup-module-resolution', /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|cannot find (?:package|module)|is not resolvable/i],
