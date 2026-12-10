@@ -1,6 +1,7 @@
 // Startup output may contain a one-use URL or provider diagnostics. Never emit
 // the lines themselves. The fixed vocabulary is safe for host-run reporting.
 const RULES = [
+  ['startup-native-credential-handoff', /STD_GATE=deepseek-native-in-memory-handoff-failed/i],
   ['setup-package-manager-missing', /spawn(?:Sync)? pnpm ENOENT|pnpm(?:\.mjs)?: not found|Missing existing host tool: pnpm/i],
   ['setup-pnpm-offline-artifact', /ERR_PNPM_NO_OFFLINE|absent from the store|cannot .*offline/i],
   ['setup-pnpm-option', /ERR_PNPM_CONFIG|Unknown option|unsupported package manager option/i],

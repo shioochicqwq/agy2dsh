@@ -1,0 +1,94 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readNativeDeepSeekReference } from './fixtures/standard-native-deepseek-key.mjs'
+import { createStandardFixture, makeStandardProductOverlay } from './fixtures/standard-product-probe.mjs'
+
+const FAKE = 'sk-only-a-unit-fixture-value'
+const mockParser = {
+  renderFlatLayoutMigration(text) {
+    return text.startsWith('DEEPSEEK_API_KEY:') ? 'version: 1\nrefs:\n  ' + text : undefined
+  },
+  parseCredentialsDocument(text) {
+    const matches = [...text.matchAll(/^  DEEPSEEK_API_KEY: (.+)$/gm)]
+    if (!text.startsWith('version: 1\nrefs:\n') || matches.length !== 1) {
+      throw new Error('simulated original rejected content: ' + text)
+    }
+    return { refs: new Map([['DEEPSEEK_API_KEY', matches[0][1]]]) }
+  },
+}
+
+test('the native vault handoff only selects the exact reference without creating sibling files', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-native-vault-unit-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'vault')
+  for (const fixture of ['DEEPSEEK_API_KEY: ' + FAKE, 'version: 1\nrefs:\n  DEEPSEEK_API_KEY: ' + FAKE]) {
+    writeFileSync(path, fixture, { mode: 0o600 })
+    assert.equal(await readNativeDeepSeekReference(path, mockParser), FAKE)
+    assert.equal(readFileSync(path, 'utf8'), fixture)
+    assert.deepEqual(readdirSync(dir), ['vault'])
+  }
+  writeFileSync(path, 'version: 1\nrefs:\n  DEEPSEEK_API_KEY: secret-a\n  DEEPSEEK_API_KEY: secret-b')
+  await assert.rejects(readNativeDeepSeekReference(path, mockParser), error =>
+    error.message === 'native DeepSeek reference unavailable' && !error.stack.includes('secret-a'))
+  chmodSync(path, 0o640)
+  await assert.rejects(readNativeDeepSeekReference(path, mockParser), /native DeepSeek reference unavailable/)
+})
+
+test('private DSH child receives only the native env key and no secret is reported', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-native-key-child-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const native = join(dir, 'node_modules', '@deepseek-ai', 'dsh-credentials-local')
+  mkdirSync(native, { recursive: true })
+  writeFileSync(join(native, 'package.json'), JSON.stringify({
+    type: 'module', version: '0.2.3-alpha.3', exports: { '.': './main.mjs', './package.json': './package.json' },
+  }))
+  writeFileSync(join(native, 'main.mjs'), 'export const renderFlatLayoutMigration=' + mockParser.renderFlatLayoutMigration.toString().replace(/^renderFlatLayoutMigration/, 'function') +
+    '\nexport const parseCredentialsDocument=' + mockParser.parseCredentialsDocument.toString().replace(/^parseCredentialsDocument/, 'function'))
+  const child = join(dir, 'dsh-web-fixture.mjs')
+  writeFileSync(child, `if (process.env.DEEPSEEK_API_KEY !== ${JSON.stringify(FAKE)} ||
+    process.env.AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT !== undefined ||
+    process.env.DEEPSEEK_BASE_URL !== undefined) process.exit(2);
+    console.log('PRIVATE_ENV_OK');`)
+  const vault = join(dir, 'vault')
+  const legacy = 'DEEPSEEK_API_KEY: ' + FAKE
+  writeFileSync(vault, legacy, { mode: 0o600 })
+  const env = { ...process.env, AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT: vault, DEEPSEEK_BASE_URL: 'https://example.invalid' }
+  delete env.DEEPSEEK_API_KEY
+  const result = spawnSync(process.execPath, ['--import',
+    new URL('./fixtures/standard-native-deepseek-key.mjs', import.meta.url).href, child], { env, encoding: 'utf8' })
+  assert.equal(result.status, 0)
+  assert.equal(result.stdout, 'PRIVATE_ENV_OK\n')
+  assert.equal(result.stderr, '')
+  assert.equal(readFileSync(vault, 'utf8'), legacy)
+  assert.ok(!Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT'))
+  assert.deepEqual(readdirSync(dir).sort(), ['dsh-web-fixture.mjs', 'node_modules', 'vault'])
+})
+
+test('fixture refuses inherited credentials from a DSH tool subprocess without printing them', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-standard-check-env-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const target = createStandardFixture(dir)
+  writeFileSync(target, '{"phase":"stage-one"}')
+  const env = { ...process.env, DEEPSEEK_API_KEY: FAKE }
+  const unsafe = spawnSync(process.execPath, ['check.mjs', 'first'], { cwd: dir, env, encoding: 'utf8' })
+  assert.equal(unsafe.status, 3)
+  assert.equal(unsafe.stdout + unsafe.stderr, '')
+  delete env.DEEPSEEK_API_KEY
+  const safe = spawnSync(process.execPath, ['check.mjs', 'first'], { cwd: dir, env, encoding: 'utf8' })
+  assert.equal(safe.status, 0)
+  assert.equal(safe.stdout, 'FIXTURE_CHECK_OK\n')
+})
+
+test('in-memory Standard overlay pins native DeepSeek API and never configures a writable vault path', () => {
+  const dump = '- id: agy2dsh\n  name: agy2dsh\n  config:\n    defaultPreset: agy-native\n' +
+    readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8').split('# BEGIN GENERATED NATIVE PRESETS')[1]
+  const overlay = makeStandardProductOverlay(dump, { stage: 'full', geminiDir: '/agy-root',
+    credentials: '/private-native-vault', credentialsInMemory: true })
+  assert.match(overlay, /baseURL: https:\/\/api\.deepseek\.com\/anthropic\n    apiKeyEnv: DEEPSEEK_API_KEY/)
+  assert.match(overlay, /id: credentials\n  config:\n    watch: false/)
+  assert.doesNotMatch(overlay, /private-native-vault/)
+})

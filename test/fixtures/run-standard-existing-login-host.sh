@@ -98,7 +98,8 @@ isolation=(--ro-bind / /
 if [[ -n $vault ]]; then isolation+=(--ro-bind "$vault" "$vault"); fi
 
 mark namespace-requested
-bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
+bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
+  -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
   -u AGY2DSH_TEST_CHROME -u AGY2DSH_TEST_SCREENSHOTS -u NODE_TEST_CONTEXT -u NODE_OPTIONS -u NODE_PATH \
   PATH="$scratch/bin:$PATH" AGY2DSH_EXPECTED_PNPM_SHIM="$scratch/bin/pnpm" \
   HOME="$scratch/home" TMPDIR="$scratch/tmp" TMP="$scratch/tmp" TEMP="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache" \
@@ -111,7 +112,7 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u AGY2DSH_PRODUCT_EXISTING_L
   AGY2DSH_PRODUCT_AGY_WRAPPER="$scratch/agy-wrapper" AGY2DSH_PRODUCT_TEST_HOME="$scratch/home" \
   AGY2DSH_PRODUCT_ISOLATION_CONFIRMED=1 AGY2DSH_STANDARD_PRODUCT_PROBE="$stage" \
   AGY2DSH_STANDARD_AGY_ROOT="$root" AGY2DSH_STANDARD_AGENTS_MOUNT="$scratch/agents" \
-  AGY2DSH_STANDARD_DSH_CREDENTIALS="$vault" \
+  AGY2DSH_STANDARD_DSH_CREDENTIALS="$vault" AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF=1 \
   /bin/sh -eu -c '
     printf "%s\n" STD_EARLY=namespace-entered
     [ "$(command -v pnpm)" = "$AGY2DSH_EXPECTED_PNPM_SHIM" ] ||

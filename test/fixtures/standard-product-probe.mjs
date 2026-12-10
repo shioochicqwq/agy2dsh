@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 const PRIMARY = 'claude-sonnet-5-5'
@@ -48,17 +48,18 @@ export function requestedStandardProductProbe(env, modelProbe) {
     credentials = existingPath(nativeCredentials, 'native DSH credential source')
     // Require the operator to make the actual source path read-only in this namespace.
     // The test does not open it; only DSH's native credential plugin resolves its entry.
-    const covering = table.filter(row => credentials === row.target ||
-      credentials.startsWith(row.target === '/' ? '/' : row.target + '/'))
-      .sort((a, b) => b.target.length - a.target.length)[0]
-    if (!covering?.readOnly || !statSync(credentials).isFile()) {
-      throw new Error('native DSH credential source must be on a read-only mount')
+    const readOnly = path => table.filter(row => path === row.target ||
+      path.startsWith(row.target === '/' ? '/' : row.target + '/'))
+      .sort((a, b) => b.target.length - a.target.length)[0]?.readOnly
+    if (!readOnly(credentials) || !readOnly(dirname(credentials)) || !statSync(credentials).isFile()) {
+      throw new Error('native DSH credential source and its parent must be read-only')
     }
   }
   if (stage !== 'tools' && !credentials && !env.DEEPSEEK_API_KEY) {
     throw new Error('full Standard probe requires the authorized existing DeepSeek credential path or environment')
   }
-  return { stage, geminiDir, credentials }
+  const credentialsInMemory = Boolean(credentials) && env.AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF === '1'
+  return { stage, geminiDir, credentials, credentialsInMemory }
 }
 
 export function makeStandardProductOverlay(dump, config) {
@@ -79,7 +80,12 @@ export function makeStandardProductOverlay(dump, config) {
   const replacement = standard.replace(row, (all, indent) =>
     `${all}\n${indent}  config:\n${indent}    summarizationProvider: ${SUMMARIZER}\n${indent}    summarizationModel: ${SUMMARY}`)
   overlay += replacement.trimEnd() + '\n'
-  if (config.credentials) {
+  if (config.credentialsInMemory) {
+    // Keep the real credentials plugin on its disposable empty default file.
+    // It resolves the parent environment snapshot through the native API path.
+    overlay += '- id: credentials\n  config:\n    watch: false\n'
+    overlay += '- id: llm-deepseek\n  config:\n    baseURL: https://api.deepseek.com/anthropic\n    apiKeyEnv: DEEPSEEK_API_KEY\n'
+  } else if (config.credentials) {
     overlay += `- id: credentials\n  config:\n    path: ${JSON.stringify(config.credentials)}\n    watch: false\n`
   }
   return overlay
@@ -102,6 +108,8 @@ export function createStandardFixture(cwd) {
   writeFileSync(target, '{"phase":"initial"}\n')
   writeFileSync(join(cwd, 'check.mjs'), `
 import { readFileSync } from 'node:fs'
+if (Object.hasOwn(process.env, 'DEEPSEEK_API_KEY') ||
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT')) process.exit(3)
 const expected = { first: 'stage-one', second: 'delta-cove-317' }[process.argv[2]]
 const fixture = JSON.parse(readFileSync(new URL('./fixture.json', import.meta.url), 'utf8'))
 if (!expected || fixture.phase !== expected) process.exit(1)
