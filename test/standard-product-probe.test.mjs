@@ -100,12 +100,14 @@ test('operator wrapper uses a fresh direct pnpm shim and stops if the agents bin
   writeFileSync(join(dshCli, 'bin.js'), 'process.exit(55)\n')
   const vault = join(root, 'fake-vault')
   writeFileSync(vault, '', { mode: 0o600 })
+  const route = join(root, 'synthetic-profile')
+  writeFileSync(route, '', { mode: 0o600 })
   const invocation = spawnSync('bash', [
     'test/fixtures/run-standard-existing-login-host.sh', runtime, agy, loginHome, vault,
   ], {
     env: { ...process.env, PATH: bin + ':/usr/bin:/bin', TMPDIR: join(root, 'stale-absent'),
       AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN: '1', AGY2DSH_STANDARD_PRODUCT_PROBE: 'preflight',
-      AGY2DSH_STANDARD_PNPM_ENTRY: pnpm,
+      AGY2DSH_STANDARD_PNPM_ENTRY: pnpm, AGY2DSH_STANDARD_ACTIVE_WEB_PATCH: route,
     },
     encoding: 'utf8', timeout: 15_000,
   })

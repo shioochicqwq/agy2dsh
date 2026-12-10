@@ -15,8 +15,8 @@ if [[ $# != 4 || ! ${AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN:-} == 1 ]]; then
 fi
 stage=${AGY2DSH_STANDARD_PRODUCT_PROBE:-full}
 [[ $stage == preflight || $stage == full || $stage == tools ]] || { echo 'Expected preflight, tools or full' >&2; exit 2; }
-if [[ $stage == full && ${AGY2DSH_STANDARD_OFFICIAL_DEEPSEEK_ORIGIN_CONFIRMED:-} != 1 ]]; then
-  gate deepseek-official-origin-unverified
+if [[ $stage == full && ${AGY2DSH_STANDARD_EXISTING_DEEPSEEK_ROUTE_CONFIRMED:-} != 1 ]]; then
+  gate deepseek-existing-loopback-route-unverified
 fi
 for cmd in node npm bwrap python3; do
   command -v "$cmd" >/dev/null || gate "toolchain-$cmd-missing"
@@ -47,11 +47,15 @@ root=$(realpath -e -- "$login_home/.gemini") || gate agy-root-path-missing
   gate agy-mount-targets-missing
 
 vault=
+active_web_patch=
 if [[ $stage != tools ]]; then
   vault=$(realpath -e -- "$4") || gate credential-path-missing
   [[ -f $vault && -r $vault ]] || gate credential-path-unreadable
   mode=$(stat -c '%a' -- "$vault") || gate credential-mode-unavailable
   [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 077) == 0 )) || gate credential-not-owner-only
+  [[ ${AGY2DSH_STANDARD_ACTIVE_WEB_PATCH:-} == /* ]] || gate configured-web-patch-required
+  active_web_patch=$(realpath -e -- "$AGY2DSH_STANDARD_ACTIVE_WEB_PATCH") || gate configured-web-patch-missing
+  [[ -f $active_web_patch && -r $active_web_patch ]] || gate configured-web-patch-unreadable
 fi
 
 mark existing-mount-paths-ready
@@ -98,11 +102,16 @@ isolation=(--ro-bind / /
   --bind "$scratch" "$scratch"
   --bind "$root/antigravity-cli" "$root/antigravity-cli"
   --bind "$scratch/agents" "$root/config/agents")
-if [[ -n $vault ]]; then isolation+=(--ro-bind "$vault" "$vault"); fi
+if [[ -n $vault ]]; then
+  isolation+=(--ro-bind "$vault" "$vault" --ro-bind "$active_web_patch" "$active_web_patch")
+fi
+if [[ $stage == preflight ]]; then isolation+=(--unshare-net); fi
 
 mark namespace-requested
 bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
   -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY \
+  -u AGY2DSH_STANDARD_PRIVATE_ACTIVE_WEB_PATCH -u AGY2DSH_STANDARD_PRIVATE_ROUTE_KEY \
+  -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy -u NODE_USE_ENV_PROXY \
   -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
   -u AGY2DSH_TEST_CHROME -u AGY2DSH_TEST_SCREENSHOTS -u NODE_TEST_CONTEXT -u NODE_OPTIONS -u NODE_PATH \
   PATH="$scratch/bin:$PATH" AGY2DSH_EXPECTED_PNPM_SHIM="$scratch/bin/pnpm" \
@@ -117,6 +126,7 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
   AGY2DSH_PRODUCT_ISOLATION_CONFIRMED=1 AGY2DSH_STANDARD_PRODUCT_PROBE="$stage" \
   AGY2DSH_STANDARD_AGY_ROOT="$root" AGY2DSH_STANDARD_AGENTS_MOUNT="$scratch/agents" \
   AGY2DSH_STANDARD_DSH_CREDENTIALS="$vault" AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF=1 \
+  AGY2DSH_STANDARD_ACTIVE_WEB_PATCH="$active_web_patch" \
   /bin/sh -eu -c '
     printf "%s\n" STD_EARLY=namespace-entered
     [ "$(command -v pnpm)" = "$AGY2DSH_EXPECTED_PNPM_SHIM" ] ||

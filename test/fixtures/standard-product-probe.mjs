@@ -43,7 +43,7 @@ export function requestedStandardProductProbe(env, modelProbe) {
     throw new Error('refusing to write an AGY bridge definition without a verified writable scratch agents bind')
   }
   const nativeCredentials = env.AGY2DSH_STANDARD_DSH_CREDENTIALS
-  let credentials
+  let credentials, activeWebPatch
   if (stage !== 'tools' && nativeCredentials) {
     credentials = existingPath(nativeCredentials, 'native DSH credential source')
     // Require the operator to make the actual source path read-only in this namespace.
@@ -54,15 +54,21 @@ export function requestedStandardProductProbe(env, modelProbe) {
     if (!readOnly(credentials) || !readOnly(dirname(credentials)) || !statSync(credentials).isFile()) {
       throw new Error('native DSH credential source and its parent must be read-only')
     }
+    if (env.AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF === '1') {
+      activeWebPatch = existingPath(env.AGY2DSH_STANDARD_ACTIVE_WEB_PATCH, 'active Web profile patch')
+      if (!readOnly(activeWebPatch) || !readOnly(dirname(activeWebPatch)) || !statSync(activeWebPatch).isFile()) {
+        throw new Error('active Web profile patch and its parent must be read-only')
+      }
+    }
   }
   if (stage !== 'tools' && !credentials && !env.DEEPSEEK_API_KEY) {
     throw new Error('full Standard probe requires the authorized existing DeepSeek credential path or environment')
   }
   const credentialsInMemory = Boolean(credentials) && env.AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF === '1'
-  if (stage === 'full' && credentialsInMemory && env.AGY2DSH_STANDARD_OFFICIAL_DEEPSEEK_ORIGIN_CONFIRMED !== '1') {
-    throw new Error('STD_GATE=deepseek-official-origin-unverified')
+  if (stage === 'full' && credentialsInMemory && env.AGY2DSH_STANDARD_EXISTING_DEEPSEEK_ROUTE_CONFIRMED !== '1') {
+    throw new Error('STD_GATE=deepseek-existing-loopback-route-unverified')
   }
-  return { stage, geminiDir, credentials, credentialsInMemory }
+  return { stage, geminiDir, credentials, credentialsInMemory, activeWebPatch }
 }
 
 export function makeStandardProductOverlay(dump, config) {
@@ -87,7 +93,7 @@ export function makeStandardProductOverlay(dump, config) {
     // Keep the real credentials plugin on its disposable empty default file.
     // It resolves the parent environment snapshot through the native API path.
     overlay += '- id: credentials\n  config:\n    watch: false\n'
-    overlay += '- id: llm-deepseek\n  config:\n    baseURL: https://api.deepseek.com/anthropic\n    apiKeyEnv: DEEPSEEK_API_KEY\n'
+    overlay += '- id: llm-deepseek\n  config:\n    baseURL: !!js process.env.AGY2DSH_STANDARD_PRIVATE_ROUTE_KEY\n    apiKeyEnv: DEEPSEEK_API_KEY\n'
   } else if (config.credentials) {
     overlay += `- id: credentials\n  config:\n    path: ${JSON.stringify(config.credentials)}\n    watch: false\n`
   }
@@ -113,6 +119,8 @@ export function createStandardFixture(cwd) {
 import { readFileSync } from 'node:fs'
 if (Object.hasOwn(process.env, 'DEEPSEEK_API_KEY') ||
     Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT') ||
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_ACTIVE_WEB_PATCH') ||
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_ROUTE_KEY') ||
     Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY')) process.exit(3)
 const expected = { first: 'stage-one', second: 'delta-cove-317' }[process.argv[2]]
 const fixture = JSON.parse(readFileSync(new URL('./fixture.json', import.meta.url), 'utf8'))

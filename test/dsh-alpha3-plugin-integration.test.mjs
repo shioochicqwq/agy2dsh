@@ -320,6 +320,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       env: { ...env,
         ...(standardProductProbe?.credentialsInMemory ?
           { AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT: standardProductProbe.credentials,
+            AGY2DSH_STANDARD_PRIVATE_ACTIVE_WEB_PATCH: standardProductProbe.activeWebPatch,
             AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY: standardProductProbe.stage === 'preflight' ? '1' : '0' } : {}),
         ...(productProbe?.kind === 'sonnet' && standardProductProbe?.stage !== 'preflight' ?
           { AGY2DSH_DISABLE_LIVE_PROBE: '0' } : {}) },
@@ -331,7 +332,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     if (standardProductProbe) console.log('DSH Standard startup: authenticated launch entry published')
     if (standardProductProbe?.credentialsInMemory) {
       console.log(standardProductProbe.stage === 'preflight' ?
-        'STD_AUTH=deepseek-native-reference-validated-no-injection' : 'STD_AUTH=official-deepseek-native-in-memory')
+        'STD_AUTH=configured-loopback-and-native-reference-validated-no-injection' : 'STD_AUTH=configured-loopback-native-in-memory')
     }
 
     try {
