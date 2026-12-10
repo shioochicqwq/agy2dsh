@@ -928,3 +928,42 @@ test('AgyBridgeHost covers streaming, tool parking, hold-limit detach, model/eff
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('DSH ACP bridge aborts before inference when the acknowledged model differs', { timeout: 3000 }, async () => {
+  let prompts = 0
+  let sets = 0
+  const { promise: exited, resolve: exit } = Promise.withResolvers()
+  const requestedModel = 'claude-sonnet-5-5'
+  const advertised = [{
+    id: 'model', category: 'model', currentValue: 'gemini-4-neon',
+    options: [{ value: 'gemini-4-neon' }, { value: requestedModel }],
+  }]
+  const host = new AgyBridgeHost({
+    startTransport: async () => ({
+      pid: 77445,
+      exited,
+      close() { exit(0) },
+      sessionMcpServers: [],
+      hasEagerBridge: false,
+      hasLazyBridge: false,
+      connection: {
+        initialize: async () => ({ protocolVersion: 1 }),
+        newSession: async () => ({ sessionId: randomUUID(), configOptions: advertised }),
+        setSessionConfigOption: async () => { sets++; return { configOptions: advertised } },
+        prompt: async () => { prompts++; return { stopReason: 'end_turn' } },
+      },
+    }),
+  })
+  try {
+    const chunks = []
+    for await (const chunk of host.stream({
+      provider: 'antigravity-acp', model: requestedModel,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'bounded fixture input' }] }],
+    })) chunks.push(chunk)
+    assert.equal(sets, 1)
+    assert.equal(prompts, 0)
+    assert.equal(chunks.findLast((chunk) => chunk.type === 'finish')?.reason?.kind, 'error')
+  } finally {
+    await host.dispose()
+  }
+})

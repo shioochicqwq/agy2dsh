@@ -47,7 +47,7 @@ function createFakeAcpConnector(behavior = {}) {
         if (method === 'session/new') {
           return {
             sessionId: behavior.nativeId || `native-${launches.length}`,
-            configOptions: [
+            configOptions: behavior.modelOptions ?? [
               { id: 'model', category: 'model', name: 'Model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
               { id: 'thought_level', category: 'thought_level', name: 'Effort', currentValue: 'high', options: [{ value: 'high', name: 'High' }, { value: 'low', name: 'Low' }] },
             ],
@@ -57,6 +57,7 @@ function createFakeAcpConnector(behavior = {}) {
           if (behavior.failResume) throw new Error('resume-failed')
           return { sessionId: params.sessionId, configOptions: [] }
         }
+        if (method === 'session/set_config_option' && behavior.onSetConfig) return behavior.onSetConfig(params)
         if (method === 'session/prompt') {
           if (behavior.onPrompt) {
             return await behavior.onPrompt({ params, opts, conn, launch })
@@ -423,4 +424,34 @@ test('native launch resolves the host sandbox and rejects stale or out-of-sessio
     { outcome: 'selected', optionId: 'no' },
     { outcome: 'cancelled' },
   ])
+})
+
+
+test('an unavailable or incorrectly acknowledged native model never sends an ACP prompt', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-model-fence-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const selection = { provider: 'antigravity-acp', model: 'claude-sonnet-5-5' }
+  for (const advertised of [false, true]) {
+    const values = ['gemini-4-neon', ...(advertised ? [selection.model] : [])]
+    const modelOptions = [{
+      id: 'model', type: 'select', category: 'model', currentValue: 'gemini-4-neon',
+      options: values.map(value => ({ value, name: value })),
+    }]
+    const { connect, launches } = createFakeAcpConnector({
+      modelOptions, onSetConfig: () => ({ configOptions: modelOptions }),
+    })
+    const session = makeFakeSession('model-fence-' + advertised, dir)
+    const agent = new AgyAcpAgent({
+      ctx: {}, session, presetId: 'agy-native', stateStore: new AgyStateStore(join(dir, 'state')),
+      config: normalizeConfig({ acp: { executable: '/nonexistent' } }), connect,
+    })
+    agent.model.select(selection)
+    agent.send('bounded fixture message')
+    await agent.whenIdle()
+    const methods = launches[0].requests.map((request) => request.method)
+    assert.equal(methods.includes('session/set_config_option'), advertised)
+    assert.equal(methods.includes('session/prompt'), false)
+    assert.equal(session.events.findLast((event) => event.type === 'turn/end').data.reason, 'error')
+    await agent.dispose()
+  }
 })

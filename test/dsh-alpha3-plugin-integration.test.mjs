@@ -24,8 +24,10 @@ import { fileURLToPath } from 'node:url'
 import http from 'node:http'
 import {verifyWebSettings} from './fixtures/verify-web-settings.mjs'
 import {captureWebSettings} from './fixtures/capture-web-settings.mjs'
+import { requestedProductProbe, runProductModelProbe } from './fixtures/alpha3-product-model-probe.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const productProbe = requestedProductProbe()
 const ALPHA3_BIN = [
   process.env.AGY2DSH_DSH_ALPHA3_DIR,
   join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
@@ -37,7 +39,7 @@ const ALPHA3_BIN = [
 
 function httpRequest(url, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request(url, { method, headers }, (res) => {
+    const req = http.request(url, { method, headers, timeout: 40_000 }, (res) => {
       const chunks = []
       res.on('data', (c) => chunks.push(c))
       res.on('end', () => {
@@ -48,16 +50,73 @@ function httpRequest(url, { method = 'GET', headers = {}, body } = {}) {
         })
       })
     })
+    req.on('timeout', () => req.destroy(new Error('DSH loopback HTTP timed out')))
     req.on('error', reject)
     if (body !== undefined) req.write(body)
     req.end()
   })
 }
 
-test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: 120_000 }, async (t) => {
+async function stopWeb(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const stopped = new Promise((resolve) => child.once('close', resolve))
+  const force = setTimeout(() => child.kill('SIGKILL'), 4000)
+  try {
+    child.kill('SIGTERM')
+    await stopped
+  } finally {
+    clearTimeout(force)
+  }
+}
+
+async function waitForWebLaunch(child) {
+  // Never put a launch token or child stderr into assertion output.
+  child.stderr.resume()
+  let buffered = ''
+  try {
+    return await new Promise((resolve, reject) => {
+      const clean = () => {
+        clearTimeout(timer)
+        child.stdout.off('data', onOut)
+        child.off('exit', onExit)
+        child.off('error', onError)
+        child.stdout.resume()
+      }
+      const fail = (description) => { clean(); reject(new Error(description)) }
+      const timer = setTimeout(() => fail('dsh web startup timeout'), 35_000)
+      const onExit = (code) => fail(`dsh web exited early (${code})`)
+      const onError = () => fail('could not start dsh web')
+      const onOut = (chunk) => {
+        buffered = (buffered + chunk.toString('utf8')).slice(-16_384)
+        const m = /https?:\/\/127\.0\.0\.1:\d+\/\?token=\S+/.exec(buffered)
+        if (m) { clean(); resolve(m[0]) }
+      }
+      child.stdout.on('data', onOut)
+      child.once('exit', onExit)
+      child.once('error', onError)
+    })
+  } catch (error) {
+    await stopWeb(child)
+    throw error
+  }
+}
+
+test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: productProbe ? 300_000 : 120_000 }, async (t) => {
   if (!existsSync(ALPHA3_BIN)) {
+    if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.2.3-alpha.3 runtime')
     t.skip(`DSH 0.2.3-alpha.3 runtime not staged at ${ALPHA3_BIN}`)
     return
+  }
+
+  if (productProbe) {
+    let version
+    try {
+      version = execFileSync(productProbe.wrapper, ['--version'], {
+        env: { ...process.env, HOME: productProbe.home }, encoding: 'utf8', timeout: 8_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim()
+    } catch { assert.fail('isolated AGY wrapper did not report its version') }
+    assert.ok(/(?:^|\s)1\.5\.26(?:$|\s)/.test(version), 'product probe requires wrapper for AGY 1.5.26')
   }
 
   const workDir = mkdtempSync(join(tmpdir(), 'agy2dsh-alpha3-e2e-'))
@@ -68,6 +127,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     DSH_HOME: dshHome,
     DSH_TELEMETRY_DISABLED: '1',
     AGY2DSH_DISABLE_LIVE_PROBE: '1',
+    ...(productProbe ? { HOME: productProbe.home, AGY_BIN: productProbe.wrapper } : {}),
     AGY2DSH_WEB_ACTIONS: '',
     AGY2DSH_WEB_ACTION_ORIGIN: '',
   }
@@ -127,31 +187,23 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
 
     // 4. Start real DSH 0.2.3-alpha.3 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
     const port = 34000 + Math.floor(Math.random() * 4000)
-    const child = spawn(process.execPath, [ALPHA3_BIN, 'web', '--host', '127.0.0.1', '--port', String(port)], {
+    const liveOverlay = join(workDir, 'product-probe.patch.yml')
+    if (productProbe) {
+      writeFileSync(liveOverlay, '- id: session-title-llm\n  disabled: true\n')
+      const probeConfig = runDsh(['--profile', 'web', '--patch', liveOverlay, '--dump-config'])
+      const titleGenerator = probeConfig.split('\n- id: session-title-llm\n')[1]?.split('\n- ')[0]
+      assert.ok(!titleGenerator || /\bdisabled:\s*true\b/.test(titleGenerator),
+        'the background title model must be off before allowing inference')
+    }
+    const child = spawn(process.execPath, [ALPHA3_BIN, 'web',
+      ...(productProbe ? ['--patch', liveOverlay] : []),
+      '--host', '127.0.0.1', '--port', String(port)], {
       cwd: workDir,
-      env,
+      env: { ...env, ...(productProbe?.kind === 'sonnet' ? { AGY2DSH_DISABLE_LIVE_PROBE: '0' } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
-    let stdout = ''
-    let stderr = ''
-    const launchUrl = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`dsh web startup timeout\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`)), 35_000)
-      const onOut = (chunk) => {
-        stdout += chunk.toString('utf8')
-        const m = /https?:\/\/127\.0\.0\.1:\d+\/\?token=\S+/.exec(stdout)
-        if (m) {
-          clearTimeout(timer)
-          resolve(m[0])
-        }
-      }
-      child.stdout.on('data', onOut)
-      child.stderr.on('data', (c) => { stderr += c.toString('utf8') })
-      child.once('exit', (code) => {
-        clearTimeout(timer)
-        reject(new Error(`dsh web exited early (${code})\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`))
-      })
-    })
+    const launchUrl = await waitForWebLaunch(child)
 
     try {
       // Exact ccch1mneyyy/dsh-Go DshHttpCarrier launch-token login -> signed cookie
@@ -159,7 +211,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       assert.ok(loginRes.status >= 200 && loginRes.status < 400, `launch login status ${loginRes.status}`)
       const setCookies = loginRes.headers['set-cookie'] || []
       const authCookie = setCookies.map((c) => c.split(';')[0]).find((c) => c.startsWith('dsh-auth-'))
-      assert.ok(authCookie, `expected dsh-auth-* cookie, got ${JSON.stringify(setCookies)}`)
+      assert.ok(authCookie, 'expected dsh-auth-* cookie')
 
       const base = `http://127.0.0.1:${port}`
       const hostPath = `${base}/api/agy2dsh.host-actions`
@@ -220,6 +272,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
 
       // Verify creating sessions across all 3 Harness Groups over unmodified dsh-Go Typert Remote!
       const createdIds = []
+      const sessionsForProbe = new Map()
       for (const presetId of ['agy-native', 'standard', 'ptc', 'minimal', 'cordis', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2', 'agy-optimized-preview']) {
         const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: presetId } })
         assert.equal(created.status, 200, `session/create ${presetId}: ${JSON.stringify(created.envelope)}`)
@@ -227,7 +280,10 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         assert.equal(created.result?.ok, true, `session/create ${presetId} ok: ${JSON.stringify(created.envelope)}`)
         assert.equal(created.result.value.agentPreset, presetId)
         createdIds.push(created.result.value.sessionId)
+        sessionsForProbe.set(presetId, created.result.value.sessionId)
       }
+
+      if (productProbe) await runProductModelProbe(rpc, { config: productProbe, sessions: sessionsForProbe })
 
       // Verify sessions are persisted and visible in session/list (dsh-Go reconnect/resync contract)
       const listedAfter = await rpc('session/list', { _request: {} })
@@ -239,8 +295,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         assert.equal(row.agentAvailable, true, `expected agentAvailable=true for ${id}`)
       }
     } finally {
-      child.kill('SIGTERM')
-      await new Promise((r) => child.once('close', r))
+      await stopWeb(child)
     }
 
     // 4b. Install independent third-party DSH plugins (ZERO agy2dsh code) alongside agy2dsh
@@ -261,24 +316,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
-    let out2 = ''
-    let err2 = ''
-    const launchUrl2 = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`dsh web #2 timeout\n${out2}\n${err2}`)), 35_000)
-      child2.stdout.on('data', (c) => {
-        out2 += c.toString('utf8')
-        const m = /https?:\/\/127\.0\.0\.1:\d+\/\?token=\S+/.exec(out2)
-        if (m) {
-          clearTimeout(timer)
-          resolve(m[0])
-        }
-      })
-      child2.stderr.on('data', (c) => { err2 += c.toString('utf8') })
-      child2.once('exit', (code) => {
-        clearTimeout(timer)
-        reject(new Error(`dsh web #2 exited (${code})\n${out2}\n${err2}`))
-      })
-    })
+    const launchUrl2 = await waitForWebLaunch(child2)
     try {
       const login2 = await httpRequest(launchUrl2)
       const cookie2 = (login2.headers['set-cookie'] || []).map((c) => c.split(';')[0]).find((c) => c.startsWith('dsh-auth-'))
@@ -298,8 +336,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       assert.equal(env3p.result?.ok, true, `third-party preset session/create failed: ${res3p.body}`)
       assert.equal(env3p.result.value.agentPreset, 'acme-custom-harness')
     } finally {
-      child2.kill('SIGTERM')
-      await new Promise((r) => child2.once('close', r))
+      await stopWeb(child2)
     }
 
     // 5. Real DSH plugin uninstall & clean rollback check
@@ -315,6 +352,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
 })
 
 test('real local agy ACP protocol probe: binary/auth inspection, live model catalog, and --ide-mcp-port dynamic tools/list (zero inference tokens)', { timeout: 30_000 }, async (t) => {
+  if (productProbe) return t.skip('explicit product probe owns the only allowed ACP sessions')
   const { inspectAgyBinary } = await import('../src/acp/agy-binary.mjs')
   const { inspectAgyAuth } = await import('../src/acp/agy-auth.mjs')
   const { probeAgyModelCatalog } = await import('../src/dsh-plugin/llm-provider.mjs')

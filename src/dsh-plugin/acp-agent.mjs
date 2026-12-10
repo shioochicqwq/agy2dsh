@@ -24,6 +24,7 @@ import {
   buildElicitationResponse,
   createQuotaErrorFilter,
   createToolTracker,
+  currentAgyModel,
   inspectNativeBackgroundTasks,
   isCompatibleAgyAgent,
   isLegacyInteractionPermission,
@@ -147,6 +148,7 @@ export class AgyAcpAgent {
     this._cancelTimer = null
 
     const lastSelection = this.session.snapshotEvents?.().findLast((e) => e.type === 'model/selection')?.data
+    this._hasExplicitModel = Boolean(lastSelection?.provider && lastSelection?.model) || typeof options.model === 'string'
     this._selectedModel = lastSelection?.provider && lastSelection?.model ? lastSelection : {
       provider: this.options.provider || AGY_PROVIDER_ID,
       model: this.options.model || 'gemini-4-neon',
@@ -164,11 +166,11 @@ export class AgyAcpAgent {
             this._previewIdentityFor(this._selectedModel) !== this._previewIdentityFor(selection)) {
           throw new Error('Start a new Optimized Preview session to change the identity family')
         }
+        this._hasExplicitModel = true
         this._selectedModel = { ...selection }
         try {
           this.session.append('model/selection', { ...selection })
         } catch { /* ignore if session closed */ }
-        void this._syncModelToLiveAcp().catch(() => {})
       },
     }
 
@@ -426,12 +428,13 @@ export class AgyAcpAgent {
   }
 
   _buildOverlay(cwd = this.cwd) {
+    const selected = this._activeTurn?.selectedModel ?? this._selectedModel
     const overlay = resolveHarnessAcpOverlay(this.policy.presetId, {
       cwd,
       dshHome: process.env.DSH_HOME,
       permissionPreset: this.policy.permissionPreset,
-      model: this._selectedModel.model,
-      optimizedIdentity: this._previewIdentityFor(this._selectedModel),
+      model: selected.model,
+      optimizedIdentity: this._previewIdentityFor(selected),
     })
     if (overlay) {
       const bundleBase = this.config.acp.geminiDir || defaultGeminiDir()
@@ -513,7 +516,6 @@ export class AgyAcpAgent {
         this._persistState()
       }
       this.configOptions = normalizeConfigOptions(sessionRes?.configOptions, sessionRes?.modes)
-      await this._syncModelToLiveAcp()
       return conn
     } catch (err) {
       this.conn = null
@@ -598,40 +600,48 @@ export class AgyAcpAgent {
   async _syncModelToLiveAcp(conn = this.conn, nativeId = this.nativeId, configOptions = this.configOptions, { strict = false } = {}) {
     if (!conn || !nativeId) return
     const modelOpt = configOptions.find((o) => o.category === 'model')
+    const selected = this._activeTurn?.selectedModel ?? this._selectedModel
+    const explicit = this._activeTurn?.hasExplicitModel ?? this._hasExplicitModel
     const effortOpt = configOptions.find((o) => o.category === 'thought_level')
     if (strict && !modelOpt) throw new Error('AGY did not advertise a model selector for the replacement session')
-    if (modelOpt && this._selectedModel.model) {
+    let bundledEffort = false
+    if (modelOpt && selected.model) {
       const advertised = modelOpt.options.map((o) => o.value)
       const resolvedModel = resolveAgyModelValue(
-        this._selectedModel.model,
-        this._selectedModel.reasoningEffort,
-        advertised,
-        effortOpt?.currentValue,
+        selected.model, selected.reasoningEffort, advertised, effortOpt?.currentValue,
       )
-      if (strict && !advertised.includes(resolvedModel)) throw new Error('AGY could not preserve the original model')
-      if (advertised.includes(resolvedModel) && modelOpt.currentValue !== resolvedModel) {
-        await conn.request('session/set_config_option', {
-          sessionId: nativeId,
-          configId: modelOpt.id,
-          value: resolvedModel,
+      if (modelOpt.currentValue !== resolvedModel && !advertised.includes(resolvedModel)) {
+        throw new Error('Antigravity ACP did not advertise the selected model')
+      }
+      if (modelOpt.currentValue !== resolvedModel) {
+        const result = await conn.request('session/set_config_option', {
+          sessionId: nativeId, configId: modelOpt.id, value: resolvedModel,
         }, 15_000)
+        const current = currentAgyModel(result?.configOptions)
+        if (current !== undefined && current !== resolvedModel) throw new Error('Antigravity ACP reported a different active model')
         modelOpt.currentValue = resolvedModel
       }
+      bundledEffort = Boolean(selected.reasoningEffort && resolvedModel === `${selected.model}-${selected.reasoningEffort}`)
+    } else if (explicit && selected.model !== 'gemini-4-neon') {
+      // Some resume responses omit the catalogue. Do not infer a route
+      // from the CLI default for a different user-selected model.
+      const result = await conn.request('session/set_config_option', {
+        sessionId: nativeId, configId: 'model', value: selected.model,
+      }, 15_000)
+      if (currentAgyModel(result?.configOptions) !== selected.model) {
+        throw new Error('Antigravity ACP did not confirm the selected model')
+      }
     }
-    if (strict && this._selectedModel.reasoningEffort && (!effortOpt ||
-        !effortOpt.options.some((o) => o.value === this._selectedModel.reasoningEffort))) {
+    if (strict && selected.reasoningEffort && !bundledEffort && (!effortOpt ||
+        !effortOpt.options.some((o) => o.value === selected.reasoningEffort))) {
       throw new Error('AGY could not preserve the original reasoning effort')
     }
-    if (effortOpt && this._selectedModel.reasoningEffort && effortOpt.currentValue !== this._selectedModel.reasoningEffort) {
-      const valid = effortOpt.options.some((o) => o.value === this._selectedModel.reasoningEffort)
-      if (valid) {
-        await conn.request('session/set_config_option', {
-          sessionId: nativeId,
-          configId: effortOpt.id,
-          value: this._selectedModel.reasoningEffort,
-        }, 15_000)
-        effortOpt.currentValue = this._selectedModel.reasoningEffort
-      }
+    if (!bundledEffort && effortOpt && selected.reasoningEffort && effortOpt.currentValue !== selected.reasoningEffort &&
+        effortOpt.options.some((o) => o.value === selected.reasoningEffort)) {
+      await conn.request('session/set_config_option', {
+        sessionId: nativeId, configId: effortOpt.id, value: selected.reasoningEffort,
+      }, 15_000)
+      effortOpt.currentValue = selected.reasoningEffort
     }
   }
 
@@ -707,6 +717,8 @@ export class AgyAcpAgent {
     const toolTracker = createToolTracker()
 
     const turnState = {
+      selectedModel: { ...this._selectedModel },
+      hasExplicitModel: this._hasExplicitModel,
       turn,
       step,
       attemptId: makeAttemptId(),
@@ -730,6 +742,7 @@ export class AgyAcpAgent {
     try {
       const conn = await this._ensureConnected()
       await this._rebindCompactedSession(conn, abort.signal)
+      await this._syncModelToLiveAcp()
       abort.signal.throwIfAborted()
       this._recordRequestHeader()
       this.session.append('user/message', userMessage, { surfaceOp: 'append' })
@@ -858,8 +871,8 @@ export class AgyAcpAgent {
           role: 'assistant',
           content,
           source: {
-            provider: this._selectedModel.provider,
-            model: this._selectedModel.model,
+            provider: ts.selectedModel.provider,
+            model: ts.selectedModel.model,
           },
         },
         stream: ts.streamRecords,
@@ -937,9 +950,10 @@ export class AgyAcpAgent {
       const effectiveWindow = Number.isInteger(size) && size > 0 ? size : this._lastContextWindow
       if (Number.isFinite(used) && used >= 0 && Number.isInteger(effectiveWindow) && effectiveWindow > 0) {
         try {
+          const selected = ts?.selectedModel ?? this._selectedModel
           this.session.append('request/context', {
-            provider: this._selectedModel.provider,
-            model: this._selectedModel.model,
+            provider: selected.provider,
+            model: selected.model,
             contextWindow: effectiveWindow,
             usedTokens: Math.round(used),
           })
@@ -986,7 +1000,7 @@ export class AgyAcpAgent {
           message: {
             id: makeMessageId(),
             role: 'assistant',
-            source: { provider: this._selectedModel.provider, model: this._selectedModel.model },
+            source: { provider: ts.selectedModel.provider, model: ts.selectedModel.model },
             content: [{ type: 'tool-call', id: emitCall.callId, name: emitCall.name, arguments: args }],
           },
           stream: [],
@@ -1123,10 +1137,11 @@ export class AgyAcpAgent {
 
   _recordRequestHeader() {
     const current = this.session.requestHeader?.()
+    const selected = this._activeTurn?.selectedModel ?? this._selectedModel
     const config = {
-      provider: this._selectedModel.provider,
-      model: this._selectedModel.model,
-      ...(this._selectedModel.reasoningEffort ? { reasoningEffort: this._selectedModel.reasoningEffort } : {}),
+      provider: selected.provider,
+      model: selected.model,
+      ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}),
     }
     if (current?.config?.provider === config.provider && current.config.model === config.model &&
         current.config.reasoningEffort === config.reasoningEffort) return

@@ -86,6 +86,15 @@ const KNOWN_EFFORT_NAMES = {
 	max: 'Max',
 };
 
+/** The active AGY model acknowledgement; absent when an older reply omits
+ * config options. Do not treat a different reported value as successful. */
+export function currentAgyModel(configOptions) {
+	const option = Array.isArray(configOptions)
+		? configOptions.find((entry) => entry?.category === 'model' || entry?.id === 'model')
+		: undefined;
+	return typeof option?.currentValue === 'string' ? option.currentValue : undefined;
+}
+
 export function normalizeConfigOptions(rawOptions, rawModes) {
 	const result = [];
 	if (Array.isArray(rawOptions)) {

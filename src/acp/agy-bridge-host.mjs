@@ -23,6 +23,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openAgyAcp } from './agy-acp.mjs'
+import { currentAgyModel } from './agy-protocol-adapter.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
 import {
   defaultGeminiDir,
@@ -1387,12 +1388,17 @@ export class AgyBridgeHost {
     if (!conv) throw new Error('Antigravity CLI conversation is unavailable')
     const connection = this.#requireProcess().connection
     const agyModel = resolveAgyModelValue(modelId, effort, conv.agyModels, conv.defaultEffort)
+    if (conv.agyModels?.length && !conv.agyModels.includes(agyModel)) {
+      throw new Error('Antigravity ACP did not advertise the selected model')
+    }
     if (conv.agyModel !== agyModel) {
       const res = await connection.setSessionConfigOption({
         sessionId: conv.id,
         configId: 'model',
         value: agyModel,
       })
+      const current = currentAgyModel(res?.configOptions)
+      if (current !== undefined && agyModel !== current) throw new Error('Antigravity ACP reported a different active model')
       conv.agyModel = agyModel
       conv.agyModels = modelValuesFromConfig(res?.configOptions) ?? conv.agyModels
       conv.defaultEffort = thoughtLevelFromConfig(res?.configOptions) ?? conv.defaultEffort

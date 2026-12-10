@@ -1,0 +1,34 @@
+# Dec 10 release acceptance: product route still blocked
+
+Baseline: `ef11649`, DSH `0.2.3-alpha.3`, AGY `1.5.26`. Do not treat the bare ACP Sonnet result in [the prior report](./final-candidate-acp.md) as an agy2dsh result. No real model call, account mutation, runtime upgrade, deploy, or production change was performed in this round.
+
+## What changed
+
+The Native and Optimized Preview ACP agent previously skipped an unadvertised selection; the DSH LLM bridge accepted an explicitly contradictory model acknowledgment. Both could send a prompt and attribute its output to the requested route. Both now stop before `session/prompt` on an advertised-model mismatch or a conflicting acknowledged active model. Native/Preview snapshot model selection for a turn, so changing the UI selection cannot retarget that turn or mislabel its pending events. When Native/Preview get no model selector, an explicitly selected nondefault model must be acknowledged before prompting. Old ACP responses that omit an acknowledgment are not independent proof of model routing.
+
+The regular offline regression suite is still zero-model. A separate opt-in extension to the official Web host smoke exercises `session/create`, `session/selectModel`, `session/prompt` and `session/wait` over the authenticated DSH API, asserting exact output in a committed assistant message. Its wire-contract fixtures test matching and failure/cancellation behavior independently of the DSH installation. The smoke does not exercise model tools or approvals; it stops after the first failed wait or unexpected marker and requests cancellation without sending another prompt.
+
+## Operator run, isolated test only
+
+Use the already-installed exact alpha.3 runtime and existing AGY 1.5.26. The runtime directory must contain `node_modules/@deepseek-ai/dsh/lib/bin.js`; use the host's existing Node 24 and npm/pnpm. The command packs/installs the development plugin into a temporary DSH_HOME, starts DSH Web on loopback, disables auxiliary title generation and leaves production host actions off. The model catalogue handshake is permitted for Sonnet but does not send a prompt. The optional smoke admits at most one short user turn per requested mode; that is not a token cap.
+
+Supply a **separate**, independently authenticated disposable AGY test HOME, with `.agy2dsh-disposable-profile` present, and an operator-controlled executable wrapper to run the pinned AGY in that environment. The wrapper must honor this isolation and `--version`; do not use the production HOME, bind/unlink production session or credential files, or route through a paid BYOK endpoint. This test intentionally does not arrange authentication. A profile marker is a preflight guard, not a sandbox; isolate filesystem and service access at the operator boundary.
+
+```sh
+AGY_BIN=/nonexistent \
+AGY2DSH_DSH_ALPHA3_DIR=/path/to/existing/pinned-alpha3-app \
+AGY2DSH_PRODUCT_PROBE=sonnet \
+AGY2DSH_PRODUCT_AGY_WRAPPER=/path/to/isolated/agy-1.5.26-wrapper \
+AGY2DSH_PRODUCT_TEST_HOME=/path/to/independent-test-home \
+AGY2DSH_PRODUCT_ISOLATION_CONFIRMED=1 \
+node --test test/dsh-alpha3-plugin-integration.test.mjs
+```
+
+Default: **AGY Native only**. To check all six product paths in an approved run, set `AGY2DSH_PRODUCT_MODES=agy-native,standard,ptc,minimal,cordis,agy-optimized-preview`. Creator's canonical ID is `cordis`. For a zero-live-usage run, supply an independently isolated real AGY wrapper wired only to the local deterministic Gemini endpoint and set `AGY2DSH_PRODUCT_PROBE=mock`. The two paths expect different markers. No experimental E2 prompt is submitted.
+
+## Evidence and remaining gates
+
+- This checkout's RCM sandbox has Node 24, but no readable AGY 1.5.26 or exact DSH alpha.3 runtime. An available alpha.2 runtime is not a valid substitute. No authenticated disposable profile was available to the sandbox, and the approved host-agent attempt hit HTTP 402. No runtime was downloaded to work around this.
+- Offline: `AGY_BIN=/nonexistent AGY2DSH_DISABLE_LIVE_PROBE=1 node --test test/*.test.mjs`: 52 passed, 0 failed, 9 integration skips (missing runtime/binary). This includes the model guard, probe contract, transactional compaction, permissions and artifact fixtures, and WebUI host-action policy tests.
+- Earlier branch evidence establishes one real **bare ACP** Sonnet turn, real AGY binary with a deterministic local model at three adapter boundaries, and the pinned official Web/pack/install/remove path. These were not rerun as real end-to-end acceptance on this revision.
+- Still **release-blocking**: real Sonnet through six product paths, stock and third-party tool execution; manual/auto/cross-provider compaction plus task continuation; live permissions, artifacts, plan approval, cancellation and resume; and authorized install/update/login and edit-tool selection in the official WebUI. Keep those runs separate from the one-marker smoke and use isolated fixtures, accounts and state. Android, large benchmarks and production changes were deliberately excluded.
