@@ -351,7 +351,8 @@ export function createAgyLlmAdapter(
         const target = adapter.imageRequestTarget(provider, model, ref)
         const version = await attachments.readImageRequest(ref, target, signal)
         if (!version) return undefined
-        const bytes = version.bytes ?? version.data
+        // DSH RequestImageAttachment.bytes is the encoded length, not the payload.
+        const bytes = version.data
         const data = Buffer.isBuffer(bytes)
           ? bytes.toString('base64')
           : bytes instanceof Uint8Array

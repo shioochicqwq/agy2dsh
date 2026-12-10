@@ -205,3 +205,38 @@ test('AgyBridgeHost & LlmAdapter: tracks real per-model contextWindow from usage
   assert.equal(resolved.context.contextWindow, 1_000_000, 'resolveModel returns real ACP-observed model capacity')
   await adapter.disposeAll()
 })
+
+test('AGY auxiliary compaction resolves DSH request image data, not byte length', async () => {
+  const data = Uint8Array.from([1, 2, 3, 4])
+  const ref = { attachmentId: 'sha256:fixture', mediaType: 'image/png', bytes: 4, width: 1, height: 1 }
+  const reads = []
+  const disposals = []
+  let resolved
+  const adapter = createAgyLlmAdapter({}, {
+    enableLiveProbe: false,
+    ctx: { get: (key) => key === 'attachments' ? {
+      async readImageRequest(image, target) {
+        reads.push({ image, target })
+        return { data, bytes: data.byteLength, mediaType: 'image/png' }
+      },
+    } : undefined },
+    createHost: () => ({
+      async *stream(options, { resolveImage }) {
+        resolved = await resolveImage(ref)
+        yield { type: 'text-delta', text: 'summary' }
+      },
+      async dispose(options) { disposals.push(options) },
+    }),
+  })
+  for await (const chunk of adapter.stream({
+    sessionId: 'summary-test',
+    provider: 'antigravity-acp',
+    model: 'claude-sonnet-5-5',
+    purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: ref }] }],
+  })) {}
+  assert.deepEqual(resolved, { data: 'AQIDBA==', mimeType: 'image/png' })
+  assert.equal(reads.length, 1)
+  assert.deepEqual(disposals, [{ deleteOwned: true }])
+  assert.equal(adapter.getSessionHost('summary-test'), undefined)
+})
