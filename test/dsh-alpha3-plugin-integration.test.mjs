@@ -126,12 +126,30 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
   const workDir = mkdtempSync(join(tmpdir(), 'agy2dsh-alpha3-e2e-'))
   const dshHome = join(workDir, 'dsh-home')
   const packDir = join(workDir, 'pack')
+  const installerPaths = standardProductProbe && {
+    XDG_CACHE_HOME: join(workDir, 'pkg-cache'),
+    XDG_CONFIG_HOME: join(workDir, 'pkg-config'),
+    XDG_DATA_HOME: join(workDir, 'pkg-data'),
+    XDG_STATE_HOME: join(workDir, 'pkg-state'),
+    XDG_RUNTIME_DIR: join(workDir, 'pkg-runtime'),
+    TMPDIR: join(workDir, 'pkg-tmp'),
+    PNPM_HOME: join(workDir, 'pnpm-home'),
+    npm_config_cache: join(workDir, 'npm-cache'),
+    npm_config_store_dir: join(workDir, 'pnpm-store'),
+    npm_config_state_dir: join(workDir, 'pnpm-state'),
+    npm_config_cache_dir: join(workDir, 'pnpm-cache'),
+  }
   const env = {
     ...process.env,
     DSH_HOME: dshHome,
     DSH_TELEMETRY_DISABLED: '1',
     AGY2DSH_DISABLE_LIVE_PROBE: '1',
     ...(productProbe ? { HOME: productProbe.home, AGY_BIN: productProbe.wrapper } : {}),
+    ...(installerPaths ? {
+      ...installerPaths, npm_config_offline: 'true', COREPACK_ENABLE_NETWORK: '0',
+      npm_config_userconfig: join(installerPaths.XDG_CONFIG_HOME, 'npm-user.conf'),
+      npm_config_globalconfig: join(installerPaths.XDG_CONFIG_HOME, 'npm-global.conf'),
+    } : {}),
     AGY2DSH_WEB_ACTIONS: '',
     AGY2DSH_WEB_ACTION_ORIGIN: '',
   }
@@ -144,14 +162,28 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
   })
 
   try {
+    if (installerPaths) {
+      for (const directory of Object.values(installerPaths)) mkdirSync(directory, { mode: 0o700 })
+      writeFileSync(env.npm_config_userconfig, '')
+      writeFileSync(env.npm_config_globalconfig, '')
+      const store = execFileSync('pnpm', ['store', 'path', '--store-dir', installerPaths.npm_config_store_dir, '--offline'], {
+        cwd: workDir, env, encoding: 'utf8', timeout: 20_000,
+      }).trim()
+      assert.ok(store === installerPaths.npm_config_store_dir || store.startsWith(installerPaths.npm_config_store_dir + '/'),
+        'Standard probe requires pnpm store, cache and locks under temporary writable state')
+    }
+
     // Verify exact pinned version 0.2.3-alpha.3
     const ver = runDsh(['--version']).trim()
     assert.equal(ver, '0.2.3-alpha.3')
 
     // 1. Pack agy2dsh as a real npm tarball
     execFileSync('mkdir', ['-p', packDir])
-    const packOut = execFileSync('npm', ['pack', '--pack-destination', packDir], {
-      cwd: ROOT,
+    const packArgs = installerPaths ? ['pack', ROOT, '--pack-destination', packDir, '--offline'] :
+      ['pack', '--pack-destination', packDir]
+    const packOut = execFileSync('npm', packArgs, {
+      cwd: installerPaths ? workDir : ROOT,
+      ...(installerPaths ? { env } : {}),
       encoding: 'utf8',
       timeout: 30_000,
     }).trim()
@@ -160,7 +192,8 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     assert.ok(existsSync(tgzPath), `tarball created at ${tgzPath}`)
 
     // 2. Real DSH plugin install into isolated web profile
-    runDsh(['plugin', '--profile', 'web', 'add', tgzPath])
+    runDsh(['plugin', '--profile', 'web', 'add', tgzPath,
+      ...(installerPaths ? ['--store-dir', installerPaths.npm_config_store_dir, '--offline'] : [])])
 
     // 3. Real DSH --dump-config verification
     const dump = runDsh(['--profile', 'web', '--dump-config'])

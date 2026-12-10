@@ -33,9 +33,10 @@ if [[ $stage == full ]]; then
   [[ -f $vault && -r $vault ]] || { echo 'Existing native DSH credential source is not readable by DSH' >&2; exit 2; }
 fi
 
+corepack_home=${COREPACK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/node/corepack}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/agy2dsh-standard-host.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-mkdir "$scratch"/{home,agents,tmp,cache,data,npm-cache}
+mkdir "$scratch"/{home,agents,tmp,cache,data,state,run,config,npm-cache,pnpm-home,pnpm-store}
 touch "$scratch/home/.agy2dsh-disposable-profile"
 
 # The usual ACP child has a restricted inherited environment. The wrapper
@@ -74,7 +75,10 @@ if [[ -n $vault ]]; then isolation+=(--ro-bind "$vault" "$vault"); fi
 bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
   -u AGY2DSH_TEST_CHROME -u AGY2DSH_TEST_SCREENSHOTS \
   HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache" \
-  XDG_DATA_HOME="$scratch/data" npm_config_cache="$scratch/npm-cache" \
+  XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/run" \
+  XDG_CONFIG_HOME="$scratch/config" PNPM_HOME="$scratch/pnpm-home" \
+  COREPACK_HOME="$corepack_home" COREPACK_ENABLE_NETWORK=0 COREPACK_DEFAULT_TO_LATEST=0 \
+  npm_config_cache="$scratch/npm-cache" npm_config_store_dir="$scratch/pnpm-store" npm_config_offline=true \
   AGY_BIN=/nonexistent AGY2DSH_DSH_ALPHA3_DIR="$runtime" \
   AGY2DSH_PRODUCT_PROBE=sonnet AGY2DSH_PRODUCT_MODES=standard \
   AGY2DSH_PRODUCT_AGY_WRAPPER="$scratch/agy-wrapper" AGY2DSH_PRODUCT_TEST_HOME="$scratch/home" \
