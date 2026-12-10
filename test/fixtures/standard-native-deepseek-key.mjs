@@ -1,21 +1,23 @@
 // Test-only preload. This module runs inside the pinned DSH Web process, never
 // the installer or test parent. No credentials are written or returned over IO.
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { lookup } from 'node:dns/promises'
 import { createRequire } from 'node:module'
-import { isAbsolute } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { nativeHandoffReason } from './web-startup-diagnostics.mjs'
 
 const KEY_REF = 'DEEPSEEK_API_KEY'
 const INPUT_ENV = 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT'
 const ROUTE_ENV = 'AGY2DSH_STANDARD_PRIVATE_ACTIVE_WEB_PATCH'
+const ROUTE_MODE_ENV = 'AGY2DSH_STANDARD_PRIVATE_ROUTE_MODE'
 const LOADED_ROUTE_ENV = 'AGY2DSH_STANDARD_PRIVATE_ROUTE_KEY'
 const VALIDATE_ONLY_ENV = 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY'
 const MAX_VAULT_BYTES = 1024 * 1024
 const BASIS = '@deepseek-ai/dsh-credentials-local'
 const ROUTE_PARSER = '@deepseek-ai/cordis-plugin-include'
+const OFFICIAL_DEFAULT = 'https://api.deepseek.com/anthropic'
 
 function gate(reason, message = 'native credential handoff unavailable') {
   return Object.assign(new Error(message), { reason: nativeHandoffReason(reason) })
@@ -25,7 +27,7 @@ function reclassify(error, message) {
   return gate(error?.reason, message)
 }
 
-async function loadPinnedParser(bin) {
+async function loadPinnedParser(bin, routeMode) {
   if (!isAbsolute(bin ?? '')) throw gate('credential-parser-unavailable')
   const runtimeRequire = createRequire(bin)
   let credentialParser, routeParser
@@ -39,13 +41,17 @@ async function loadPinnedParser(bin) {
   if (typeof credentialParser.renderFlatLayoutMigration !== 'function' ||
       typeof credentialParser.parseCredentialsDocument !== 'function') throw gate('credential-parser-unavailable')
   try {
-    routeParser = await import(pathToFileURL(runtimeRequire.resolve(ROUTE_PARSER)).href)
+    routeParser = await import(pathToFileURL(runtimeRequire.resolve(
+      routeMode === 'official-default' ? '@deepseek-ai/dsh-app-boot' : ROUTE_PARSER)).href)
   } catch { throw gate('route-parser-unavailable') }
-  if (typeof routeParser.parseEntryYaml !== 'function') throw gate('route-parser-unavailable')
   return {
     renderFlatLayoutMigration: credentialParser.renderFlatLayoutMigration,
     parseCredentialsDocument: credentialParser.parseCredentialsDocument,
     parseEntryYaml: routeParser.parseEntryYaml,
+    loadProfileDirectory: routeParser.loadProfileDirectory,
+    loadOverlayPatches: routeParser.loadOverlayPatches,
+    composeEntries: routeParser.composeEntries,
+    installAnchor: join(dirname(bin), '..', 'package.json'),
   }
 }
 
@@ -147,19 +153,58 @@ export async function readExistingDeepSeekLoopback(path, { parseEntryYaml }) {
   }
 }
 
+/** Explicit, separately attested mode for an existing native default route.
+ * Compose only the saved layers using official boot-free helpers. The caller
+ * must independently have verified the active invocation has no overrides. */
+export function verifyExistingOfficialDeepSeekDefault(path, {
+  loadProfileDirectory, loadOverlayPatches, composeEntries, installAnchor,
+}) {
+  if (!isAbsolute(path ?? '') || basename(path) !== 'cordis.patch.yml' || basename(dirname(path)) !== 'web' ||
+      basename(dirname(dirname(path))) !== 'profiles') throw gate('route-native-profile-path')
+  if ([loadProfileDirectory, loadOverlayPatches, composeEntries].some(fn => typeof fn !== 'function')) {
+    throw gate('route-parser-unavailable')
+  }
+  let rows
+  try {
+    const profile = loadProfileDirectory('dsh', dirname(path), installAnchor)
+    if (profile.patchPath !== path || profile.skippedBundles.length !== 0) throw gate('route-native-compose-unavailable')
+    const homePatch = join(dirname(dirname(dirname(path))), 'cordis.patch.yml')
+    const layers = [...profile.layers.map(layer => layer.patches), profile.patches,
+      ...(existsSync(homePatch) ? [loadOverlayPatches('dsh', homePatch)] : [])]
+    rows = composeEntries(layers)
+  } catch { throw gate('route-native-compose-unavailable') }
+  if (!Array.isArray(rows)) throw gate('route-root-not-list')
+  const candidates = rows.filter(row => row?.id === 'llm-deepseek')
+  if (candidates.length === 0) throw gate('route-root-id-missing')
+  if (candidates.length > 1) throw gate('route-root-id-ambiguous')
+  const row = candidates[0]
+  if (row.name !== '@deepseek-ai/dsh-llm-deepseek-api-key') throw gate('route-provider-name')
+  if (row.disabled !== undefined && row.disabled !== false) throw gate('route-provider-disabled')
+  if (row.config !== undefined && (!row.config || typeof row.config !== 'object' || Array.isArray(row.config))) {
+    throw gate('route-config-type')
+  }
+  if (row.config?.apiKeyEnv !== undefined && row.config.apiKeyEnv !== KEY_REF) throw gate('route-api-key-reference')
+  if (row.config?.baseURL !== undefined) throw gate('route-native-default-not-effective')
+  return OFFICIAL_DEFAULT
+}
+
 if (process.env[INPUT_ENV] !== undefined) {
   const path = process.env[INPUT_ENV]
   const routePath = process.env[ROUTE_ENV]
+  const routeMode = process.env[ROUTE_MODE_ENV] ?? 'loopback'
   const validateOnly = process.env[VALIDATE_ONLY_ENV] === '1'
   delete process.env[INPUT_ENV]
   delete process.env[ROUTE_ENV]
+  delete process.env[ROUTE_MODE_ENV]
   delete process.env[VALIDATE_ONLY_ENV]
   try {
     if (process.env[KEY_REF] !== undefined || process.env[LOADED_ROUTE_ENV] !== undefined) {
       throw gate('handoff-ambient-conflict')
     }
-    const parser = await loadPinnedParser(process.argv[1])
-    const endpoint = await readExistingDeepSeekLoopback(routePath, parser)
+    if (routeMode !== 'loopback' && routeMode !== 'official-default') throw gate('route-mode-invalid')
+    const parser = await loadPinnedParser(process.argv[1], routeMode)
+    const endpoint = routeMode === 'official-default' ? verifyExistingOfficialDeepSeekDefault(routePath, parser) :
+      await readExistingDeepSeekLoopback(routePath, parser)
     const key = await readNativeDeepSeekReference(path, parser)
     delete process.env.DEEPSEEK_BASE_URL
     if (!validateOnly) {

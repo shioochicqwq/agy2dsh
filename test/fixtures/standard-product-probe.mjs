@@ -77,10 +77,16 @@ export function requestedStandardProductProbe(env, modelProbe) {
     throw new Error('full Standard probe requires the authorized existing DeepSeek credential path or environment')
   }
   const credentialsInMemory = Boolean(credentials) && env.AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF === '1'
-  if (stage === 'full' && credentialsInMemory && env.AGY2DSH_STANDARD_EXISTING_DEEPSEEK_ROUTE_CONFIRMED !== '1') {
-    throw new Error('STD_GATE=deepseek-existing-loopback-route-unverified')
+  const routeMode = env.AGY2DSH_STANDARD_EXISTING_DEEPSEEK_ROUTE_MODE ?? 'loopback'
+  if (!['loopback', 'official-default'].includes(routeMode)) throw new Error('STD_GATE=deepseek-route-mode-invalid')
+  if (credentialsInMemory && stage === 'full' && routeMode === 'official-default' &&
+      env.AGY2DSH_STANDARD_OFFICIAL_DEFAULT_ENV_VERIFIED !== '1') {
+    throw new Error('STD_GATE=deepseek-official-default-env-unverified')
   }
-  return { stage, geminiDir, credentials, credentialsInMemory, activeWebPatch }
+  if (stage === 'full' && credentialsInMemory && env.AGY2DSH_STANDARD_EXISTING_DEEPSEEK_ROUTE_CONFIRMED !== '1') {
+    throw new Error('STD_GATE=deepseek-existing-route-unverified')
+  }
+  return { stage, geminiDir, credentials, credentialsInMemory, activeWebPatch, routeMode }
 }
 
 export function makeStandardProductOverlay(dump, config) {
@@ -135,6 +141,7 @@ import { readFileSync } from 'node:fs'
 if (Object.hasOwn(process.env, 'DEEPSEEK_API_KEY') ||
     Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT') ||
     Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_ACTIVE_WEB_PATCH') ||
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_ROUTE_MODE') ||
     Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_ROUTE_KEY') ||
     Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY')) process.exit(3)
 const expected = { first: 'stage-one', second: 'delta-cove-317' }[process.argv[2]]

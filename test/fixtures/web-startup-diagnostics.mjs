@@ -2,6 +2,7 @@
 // the lines themselves. The fixed vocabulary is safe for host-run reporting.
 const NATIVE_HANDOFF_REASONS = new Set([
   'handoff-ambient-conflict', 'handoff-unclassified',
+  'route-mode-invalid', 'route-native-profile-path', 'route-native-compose-unavailable', 'route-native-default-not-effective',
   'route-parser-unavailable', 'credential-parser-unavailable', 'credential-parser-version',
   'route-patch-path', 'route-patch-open', 'route-patch-stat', 'route-patch-type', 'route-patch-mode',
   'route-patch-size', 'route-patch-read', 'route-yaml-schema', 'route-root-not-list',

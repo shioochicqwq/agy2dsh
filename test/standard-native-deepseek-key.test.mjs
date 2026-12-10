@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readExistingDeepSeekLoopback, readNativeDeepSeekReference } from './fixtures/standard-native-deepseek-key.mjs'
+import { readExistingDeepSeekLoopback, readNativeDeepSeekReference, verifyExistingOfficialDeepSeekDefault } from './fixtures/standard-native-deepseek-key.mjs'
 import { createStandardFixture, makeStandardProductOverlay } from './fixtures/standard-product-probe.mjs'
 
 const FAKE = 'sk-only-a-unit-fixture-value'
@@ -158,4 +158,41 @@ test('active route allows only one exact static native loopback row and preserve
   }
   chmodSync(path, 0o666)
   await assert.rejects(readExistingDeepSeekLoopback(path, { parseEntryYaml }), { reason: 'route-patch-mode' })
+})
+
+test('explicit official-default mode composes native bundle, active profile and home layers and rejects any reroute', t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-official-route-fixture-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const dir = join(home, 'profiles', 'web')
+  mkdirSync(dir, { recursive: true })
+  const active = join(dir, 'cordis.patch.yml')
+  const homePatch = join(home, 'cordis.patch.yml')
+  writeFileSync(active, '[]')
+  writeFileSync(homePatch, '[]')
+  const layers = [[{ bundle: true }], [{ profile: true }], [{ home: true }]]
+  let config
+  let skippedBundles = []
+  const deps = {
+    installAnchor: '/fixture/runtime/package.json',
+    loadProfileDirectory(_, path) {
+      assert.equal(path, dir)
+      return { patchPath: active, skippedBundles, layers: [{ patches: layers[0] }], patches: layers[1] }
+    },
+    loadOverlayPatches(_, path) {
+      assert.equal(path, homePatch)
+      return layers[2]
+    },
+    composeEntries(actual) {
+      assert.deepEqual(actual, layers)
+      return [{ id:'llm-deepseek', name:'@deepseek-ai/dsh-llm-deepseek-api-key', config }]
+    },
+  }
+  assert.equal(verifyExistingOfficialDeepSeekDefault(active, deps), 'https://api.deepseek.com/anthropic')
+  config = { baseURL: 'http://127.0.0.1:9444/sentinel' }
+  assert.throws(() => verifyExistingOfficialDeepSeekDefault(active, deps), { reason: 'route-native-default-not-effective' })
+  config = { apiKeyEnv: 'OTHER_PROVIDER' }
+  assert.throws(() => verifyExistingOfficialDeepSeekDefault(active, deps), { reason: 'route-api-key-reference' })
+  config = undefined
+  skippedBundles = [{ packageName:'known-incomplete' }]
+  assert.throws(() => verifyExistingOfficialDeepSeekDefault(active, deps), { reason: 'route-native-compose-unavailable' })
 })
