@@ -28,7 +28,7 @@ import { requestedProductProbe, runProductModelProbe } from './fixtures/alpha3-p
 import { openFixtureApprovalEvents } from './fixtures/standard-fixture-approvals.mjs'
 import { createWebStartupDiagnostics } from './fixtures/web-startup-diagnostics.mjs'
 import {
-  createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe,
+  createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe, standardWorkflow,
 } from './fixtures/standard-product-probe.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -148,7 +148,7 @@ async function waitForWebLaunch(child, { diagnosticPort, timeoutMs = 35_000 } = 
   }
 }
 
-test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: standardProductProbe ? 360_000 : (productProbe ? 300_000 : 120_000) }, async (t) => {
+test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: standardProductProbe?.stage === 'full' ? 600_000 : standardProductProbe ? 330_000 : productProbe ? 300_000 : 120_000 }, async (t) => {
   if (!existsSync(ALPHA3_BIN)) {
     if (standardProductProbe) console.log('STD_GATE=pinned-dsh-runtime-not-visible-inside-namespace')
     if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.2.3-alpha.3 runtime')
@@ -205,6 +205,9 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     AGY2DSH_WEB_ACTIONS: '',
     AGY2DSH_WEB_ACTION_ORIGIN: '',
   }
+
+  // Only the probe parent may write the receipt; subprocesses never see its path.
+  if (standardProductProbe) delete env.AGY2DSH_STANDARD_PRIVATE_RECEIPT
 
   const runDsh = (args) => execFileSync(process.execPath, [ALPHA3_BIN, ...args], {
     cwd: workDir,
@@ -373,7 +376,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         const selected = created.result
         assert.ok(created.status === 200 && selected?.ok === true &&
           selected.value?.agentPreset === 'standard', 'Standard product probe could not create its test session')
-        console.log('STD_WORKFLOW=standard-session-created')
+        standardWorkflow('standard-session-created')
         if (standardProductProbe.stage === 'preflight') {
           console.log('DSH Standard startup: official profile and Standard session ready; no model probe')
           return
@@ -381,8 +384,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         const approvals = await openFixtureApprovalEvents({
           base, authCookie, alphaBin: ALPHA3_BIN, sessionId: selected.value.sessionId,
         }).catch(() => undefined)
-        console.log(approvals ? 'STD_WORKFLOW=fixture-approval-channel-ready' :
-          'STD_WORKFLOW=fixture-approval-channel-unavailable')
+        standardWorkflow(approvals ? 'fixture-approval-channel-ready' : 'fixture-approval-channel-unavailable')
         try {
           await runStandardProductProbe(rpc, {
             config: standardProductProbe, target: fixtureTarget, sessionId: selected.value.sessionId, approvals,

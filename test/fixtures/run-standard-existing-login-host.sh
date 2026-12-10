@@ -65,6 +65,19 @@ scratch=$(mktemp -d /tmp/agy2dsh-standard-host.XXXXXX) || gate scratch-create-fa
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch"/{bin,home,agents,tmp,cache,data,state,run,config,npm-cache,pnpm-home,pnpm-store}
 touch "$scratch/home/.agy2dsh-disposable-profile"
+receipt="$scratch/standard-receipt.ndjson"
+: > "$receipt"
+receipt_output=${AGY2DSH_STANDARD_RECEIPT_OUTPUT:-}
+if [[ -n $receipt_output ]]; then
+  [[ $receipt_output == /* ]] || gate receipt-output-not-absolute
+  # Caller chooses a new output path. Never replace a prior result or follow
+  # a symlink, and bind only the newly created non-secret evidence file.
+  python3 - "$receipt_output" <<'PYRECEIPT' || gate receipt-output-not-new
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+os.close(fd)
+PYRECEIPT
+fi
 
 # The usual ACP child has a restricted inherited environment. The wrapper
 # conveys only known paths, no keys. Preserve the product's compaction hint.
@@ -106,13 +119,15 @@ if [[ -n $vault ]]; then
   isolation+=(--ro-bind "$vault" "$vault" --ro-bind "$active_web_patch" "$active_web_patch")
 fi
 if [[ $stage == preflight ]]; then isolation+=(--unshare-net); fi
+if [[ -n $receipt_output ]]; then isolation+=(--bind "$receipt_output" "$receipt"); fi
 
 mark namespace-requested
+status=0
 bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
   -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY \
   -u AGY2DSH_STANDARD_PRIVATE_ACTIVE_WEB_PATCH -u AGY2DSH_STANDARD_PRIVATE_ROUTE_KEY \
   -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy -u NODE_USE_ENV_PROXY \
-  -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
+  -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY -u AGY2DSH_STANDARD_RECEIPT_OUTPUT \
   -u AGY2DSH_TEST_CHROME -u AGY2DSH_TEST_SCREENSHOTS -u NODE_TEST_CONTEXT -u NODE_OPTIONS -u NODE_PATH \
   PATH="$scratch/bin:$PATH" AGY2DSH_EXPECTED_PNPM_SHIM="$scratch/bin/pnpm" \
   HOME="$scratch/home" TMPDIR="$scratch/tmp" TMP="$scratch/tmp" TEMP="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache" \
@@ -126,7 +141,7 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
   AGY2DSH_PRODUCT_ISOLATION_CONFIRMED=1 AGY2DSH_STANDARD_PRODUCT_PROBE="$stage" \
   AGY2DSH_STANDARD_AGY_ROOT="$root" AGY2DSH_STANDARD_AGENTS_MOUNT="$scratch/agents" \
   AGY2DSH_STANDARD_DSH_CREDENTIALS="$vault" AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF=1 \
-  AGY2DSH_STANDARD_ACTIVE_WEB_PATCH="$active_web_patch" \
+  AGY2DSH_STANDARD_ACTIVE_WEB_PATCH="$active_web_patch" AGY2DSH_STANDARD_PRIVATE_RECEIPT="$receipt" \
   /bin/sh -eu -c '
     printf "%s\n" STD_EARLY=namespace-entered
     [ "$(command -v pnpm)" = "$AGY2DSH_EXPECTED_PNPM_SHIM" ] ||
@@ -137,4 +152,12 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
       { printf "%s\n" STD_GATE=pnpm-shim-version-mismatch >&2; exit 2; }
     printf "%s\n" STD_EARLY=pnpm-shim-ready
     exec "$@"
-  ' agy2dsh-standard "$node_bin" --test --test-name-pattern='real DSH 0.2.3-alpha.3 install' test/dsh-alpha3-plugin-integration.test.mjs
+  ' agy2dsh-standard "$node_bin" --test --test-name-pattern='real DSH 0.2.3-alpha.3 install' test/dsh-alpha3-plugin-integration.test.mjs || status=$?
+
+if [[ -n $receipt_output ]]; then
+  printf 'STD_RECEIPT_EXPORTED=1\n'
+elif [[ -s $receipt ]]; then
+  while IFS= read -r row; do printf 'STD_RECEIPT %s\n' "$row"; done < "$receipt"
+fi
+if (( status != 0 )); then printf 'STD_RUNNER_FAIL phase=%s status=%d\n' "$phase" "$status" >&2; fi
+exit "$status"

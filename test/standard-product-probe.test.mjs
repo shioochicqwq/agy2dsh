@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isScopedFixtureOperation } from './fixtures/standard-fixture-approvals.mjs'
-import { createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe } from './fixtures/standard-product-probe.mjs'
+import { createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe, recordStandardReceipt } from './fixtures/standard-product-probe.mjs'
 
 test('Standard probe config reuses the pinned roster and stock compactor', () => {
   const installed = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
@@ -143,7 +143,7 @@ test('pending approval uses the existing admitted turn; unknown pending input ne
   const cwd = mkdtempSync(join(tmpdir(), 'agy-standard-pending-unit-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const target = createStandardFixture(cwd)
-  for (const pendingKind of ['approval', 'question', 'timeout']) {
+  for (const pendingKind of ['approval', 'question', 'timeout', 'running']) {
     const methods = []
     let answers = 0
     writeFileSync(target, '{"phase":"initial"}')
@@ -153,8 +153,9 @@ test('pending approval uses the existing admitted turn; unknown pending input ne
       if (endpoint === 'session/selectModel') return ok({ selected:{ provider:'antigravity-acp', model:'claude-sonnet-5-5' } })
       if (endpoint === 'session/state') return ok({ cursor:0 })
       if (endpoint === 'session/prompt' || endpoint === 'session/cancel') return ok({ accepted:true })
-      if (endpoint === 'session/wait') return ok(answers || pendingKind === 'timeout' ?
-        { reason:'timeout', state:{ pendingInput:[] }, output:{ truncated:true, records:[] } } :
+      if (endpoint === 'session/wait') return ok(answers || ['timeout', 'running'].includes(pendingKind) ?
+        { reason:'timeout', state:{ pendingInput:[], running:pendingKind === 'running' &&
+          methods.filter(method => method === 'session/wait').length === 1 }, output:{ truncated:true, records:[] } } :
         { reason:'input-required', state:{ pendingInput:[pendingKind] }, output:{ truncated:false, records:[] } })
       if (endpoint === 'session/events') return ok({ records:[
         { type:'event', event:{ seq:1, type:'turn/end', data:{ reason:{ kind:'error', error:{ code:'TRANSPORT' } } } } },
@@ -169,7 +170,28 @@ test('pending approval uses the existing admitted turn; unknown pending input ne
       /failed to reach bounded idle/)
     assert.equal(answers, pendingKind === 'approval' ? 1 : 0)
     assert.equal(methods.filter(method => method === 'session/prompt').length, 1)
+    if (pendingKind === 'running') assert.equal(methods.filter(method => method === 'session/wait').length, 2)
     assert.equal(methods.at(-1), 'session/cancel')
     assert.ok(!methods.includes('commands/execute'))
   }
+})
+
+test('Standard receipt persists typed results independently of test stdout', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-standard-receipt-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'typed-receipt.ndjson')
+  const key = 'AGY2DSH_STANDARD_PRIVATE_RECEIPT'
+  const saved = process.env[key]
+  process.env[key] = path
+  try {
+    recordStandardReceipt('wait', { phase: 'first', reason: 'timeout', running: true })
+    recordStandardReceipt('result', { phase: 'first', calls: 1, check: false })
+  } finally {
+    if (saved === undefined) delete process.env[key]
+    else process.env[key] = saved
+  }
+  assert.deepEqual(readFileSync(path, 'utf8').trimEnd().split('\n').map(JSON.parse), [
+    { event:'wait', phase:'first', reason:'timeout', running:true },
+    { event:'result', phase:'first', calls:1, check:false },
+  ])
 })

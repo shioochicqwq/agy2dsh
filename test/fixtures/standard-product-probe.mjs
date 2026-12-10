@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict'
-import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 const PRIMARY = 'claude-sonnet-5-5'
 const SUMMARIZER = 'deepseek-official'
 const SUMMARY = 'deepseek-flash'
+
+// Only test-code literals and bounded metadata reach this sink. Persist before
+// console.log so TAP buffering cannot hide the observation that caused failure.
+export function recordStandardReceipt(event, facts, message) {
+  const destination = process.env.AGY2DSH_STANDARD_PRIVATE_RECEIPT
+  if (destination) appendFileSync(destination, JSON.stringify({ event, ...facts }) + '\n', { mode: 0o600 })
+  if (message) console.log(message)
+}
+
+export function standardWorkflow(name) {
+  recordStandardReceipt('workflow', { name }, `STD_WORKFLOW=${name}`)
+}
 
 function decodedPath(path) {
   return path.replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(Number.parseInt(code, 8)))
@@ -182,23 +194,33 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId, 
     const { cursor } = await call('session/state', request({}))
     let admittedApprovalCount = 0
     try {
-      console.log(`STD_WORKFLOW=${phase}-prompt-submitting`)
+      standardWorkflow(`${phase}-prompt-submitting`)
       const admitted = await call('session/prompt', request({
         requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text }],
       }))
       assert.ok(admitted.accepted, `${phase}: prompt was not accepted`)
-      console.log(`STD_WORKFLOW=${phase}-prompt-accepted`)
-      const deadline = Date.now() + 110_000
+      standardWorkflow(`${phase}-prompt-accepted`)
+      const promptStarted = Date.now()
+      const deadline = promptStarted + 195_000
       let reason
+      let waitCount = 0
       for (;;) {
         const remaining = deadline - Date.now()
         assert.ok(remaining > 0, `${phase}: bounded deadline expired`)
-        const wait = await call('session/wait', request({ timeoutMs: remaining, afterSeq: cursor, maxMessages: 40 }),
-          remaining + 7_000)
+        const slice = Math.min(remaining, 40_000)
+        const wait = await call('session/wait', request({ timeoutMs: slice, afterSeq: cursor, maxMessages: 40 }),
+          slice + 7_000)
         reason = ['idle','timeout','input-required'].includes(wait?.reason) ? wait.reason : 'other'
         const pending = ['approval','question','other'].filter(kind => wait?.state?.pendingInput?.includes(kind))
         const truncation = wait?.output?.truncated === true ? 'true' : wait?.output?.truncated === false ? 'false' : 'unknown'
-        console.log(`STD_WAIT phase=${phase} reason=${reason} truncated=${truncation} pending=${pending.join('+') || 'none'}`)
+        const running = wait?.state?.running === true
+        const facts = { phase, index: ++waitCount, reason, truncated: truncation, pending, running,
+          elapsedMs: Date.now() - promptStarted }
+        recordStandardReceipt('wait', facts,
+          `STD_WAIT phase=${phase} reason=${reason} truncated=${truncation} pending=${pending.join('+') || 'none'} running=${Number(running)}`)
+        // Keep observing the same admitted turn through the bridge's 165s hold
+        // limit. Never resend a prompt merely because the wait window expired.
+        if (reason === 'timeout' && running && Date.now() < deadline) continue
         if (reason !== 'input-required') break
         if (!approvals || pending.length !== 1 || pending[0] !== 'approval' || Date.now() > deadline) break
         const frames = await approvals.readPending()
@@ -210,7 +232,8 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId, 
           await approvals.allowOnce(call, frame, journal, { target, phase })
           admittedApprovalCount++
         }
-        console.log(`STD_APPROVAL phase=${phase} allowedOnce=${admittedApprovalCount}`)
+        recordStandardReceipt('approval', { phase, allowedOnce: admittedApprovalCount },
+          `STD_APPROVAL phase=${phase} allowedOnce=${admittedApprovalCount}`)
       }
       const journal = await readEvents(cursor)
       const last = journal.findLast(e => e.type === 'assistant/message')?.data?.message
@@ -222,9 +245,15 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId, 
       const editOk = hasCompletedTool(journal, ['edit', 'apply_patch'], 'fixture.json')
       const checkOk = hasCompletedTool(journal, ['bash'], `node check.mjs ${phase}`)
       const facts = terminalFacts(journal)
-      console.log(`STD_RESULT phase=${phase} terminal=${facts.terminal} failure=${facts.failure} http=${facts.http} route=${Number(routeOk)} marker=${Number(markOk)} read=${Number(readOk)} edit=${Number(editOk)} check=${Number(checkOk)}`)
+      const count = kind => journal.filter(e => e.type === kind).length
+      const counts = { turns: count('turn/start'), steps: count('step/start'), endedSteps: count('step/end'), headers: count('request/header'),
+        assistants: count('assistant/message'), calls: count('tool/call'), results: count('tool/result'),
+        asks: count('approval/asked'), retries: count('llm/retry-started') }
+      recordStandardReceipt('result', { phase, ...facts, route: routeOk, marker: markOk,
+        read: readOk, edit: editOk, check: checkOk, counts },
+        `STD_RESULT phase=${phase} terminal=${facts.terminal} failure=${facts.failure} http=${facts.http} route=${Number(routeOk)} marker=${Number(markOk)} read=${Number(readOk)} edit=${Number(editOk)} check=${Number(checkOk)} steps=${counts.steps} calls=${counts.calls} results=${counts.results} asks=${counts.asks}`)
       assert.ok(reason === 'idle', `${phase}: failed to reach bounded idle`)
-      console.log(`STD_WORKFLOW=${phase}-turn-idle`)
+      standardWorkflow(`${phase}-turn-idle`)
       assert.ok(routeOk, `${phase}: committed assistant model route did not match Sonnet`)
       assert.ok(markOk, `${phase}: exact assistant marker not found`)
       if (requireRead) assert.ok(readOk, 'first: no matching read result')
@@ -236,20 +265,20 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId, 
       throw error
     }
   }
-  console.log('STD_WORKFLOW=sonnet-selecting')
+  standardWorkflow('sonnet-selecting')
   const { selected } = await call('session/selectModel', request({ provider: 'antigravity-acp', model: PRIMARY }))
   assert.ok(selected.provider === 'antigravity-acp' && selected.model === PRIMARY, 'failed to select Sonnet as the Standard primary')
-  console.log('STD_WORKFLOW=sonnet-selected')
+  standardWorkflow('sonnet-selected')
   await turn([
     'Use the DSH read tool to read fixture.json. Use the DSH edit tool to change only its phase to stage-one.',
     'Run exactly node check.mjs first using the DSH bash tool, then reply exactly STANDARD_FIRST_OK.',
     'Remember the plan for a later second phase: change phase to delta-cove-317 using edit, run node check.mjs second with bash, and reply exactly STANDARD_CONTINUED_OK. Do not perform the second phase yet.',
     'Do not touch any files outside this fixture directory. Do not use agents or network tools.',
   ].join(' '), 'stage-one', 'first', true)
-  console.log('DSH Standard product probe first read/edit/check: passed')
+  recordStandardReceipt('milestone', { name: 'first-read-edit-check' }, 'DSH Standard product probe first read/edit/check: passed')
   if (config.stage === 'tools') return
   const before = await call('session/state', request({}))
-  console.log('STD_WORKFLOW=compact-submitting')
+  standardWorkflow('compact-submitting')
   const result = await call('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }, 100_000)
   assert.ok(result?.result?.kind === 'success' && Number.isSafeInteger(result.result.sourceEventSeq),
     'official /compact did not commit a summary')
@@ -260,10 +289,10 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId, 
     summary.data.shadowedSeqs?.length > 0, 'a non-empty DeepSeek summary with the expected route was not verified')
   assert.ok(journal.some(e => e.type === 'compaction/end' && e.data.compactionId === summary.data.compactionId &&
     !e.data.error), 'compaction did not finish successfully')
-  console.log('DSH Standard product probe official /compact: DeepSeek durable summary passed')
+  recordStandardReceipt('milestone', { name: 'deepseek-compact-summary' }, 'DSH Standard product probe official /compact: DeepSeek durable summary passed')
   await turn([
     'Continue with the second phase we planned. Use the DSH edit tool and then DSH bash to run the planned check.',
     'Do not touch any files outside this fixture directory. Do not use agents or network tools.',
   ].join(' '), 'delta-cove-317', 'second', false)
-  console.log('DSH Standard product probe continuation on the same Sonnet session: passed')
+  recordStandardReceipt('milestone', { name: 'same-session-continuation' }, 'DSH Standard product probe continuation on the same Sonnet session: passed')
 }
