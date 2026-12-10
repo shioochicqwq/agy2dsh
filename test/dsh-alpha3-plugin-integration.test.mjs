@@ -17,7 +17,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,9 +25,13 @@ import http from 'node:http'
 import {verifyWebSettings} from './fixtures/verify-web-settings.mjs'
 import {captureWebSettings} from './fixtures/capture-web-settings.mjs'
 import { requestedProductProbe, runProductModelProbe } from './fixtures/alpha3-product-model-probe.mjs'
+import {
+  createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe,
+} from './fixtures/standard-product-probe.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const productProbe = requestedProductProbe()
+const standardProductProbe = requestedStandardProductProbe(process.env, productProbe)
 const ALPHA3_BIN = [
   process.env.AGY2DSH_DSH_ALPHA3_DIR,
   join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
@@ -37,9 +41,9 @@ const ALPHA3_BIN = [
   .map((dir) => join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
   .find((p) => existsSync(p)) ?? join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app/node_modules/@deepseek-ai/dsh/lib/bin.js')
 
-function httpRequest(url, { method = 'GET', headers = {}, body } = {}) {
+function httpRequest(url, { method = 'GET', headers = {}, body, timeout = 40_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request(url, { method, headers, timeout: 40_000 }, (res) => {
+    const req = http.request(url, { method, headers, timeout }, (res) => {
       const chunks = []
       res.on('data', (c) => chunks.push(c))
       res.on('end', () => {
@@ -101,7 +105,7 @@ async function waitForWebLaunch(child) {
   }
 }
 
-test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: productProbe ? 300_000 : 120_000 }, async (t) => {
+test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: standardProductProbe ? 360_000 : (productProbe ? 300_000 : 120_000) }, async (t) => {
   if (!existsSync(ALPHA3_BIN)) {
     if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.2.3-alpha.3 runtime')
     t.skip(`DSH 0.2.3-alpha.3 runtime not staged at ${ALPHA3_BIN}`)
@@ -186,10 +190,17 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     assert.doesNotMatch(siteOverride, /agy2dsh\/profile-fs|id: tool-fs/)
 
     // 4. Start real DSH 0.2.3-alpha.3 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
+    const codingFixture = standardProductProbe && join(workDir, 'coding-fixture')
+    let fixtureTarget
+    if (codingFixture) {
+      mkdirSync(codingFixture)
+      fixtureTarget = createStandardFixture(codingFixture)
+    }
     const port = 34000 + Math.floor(Math.random() * 4000)
     const liveOverlay = join(workDir, 'product-probe.patch.yml')
     if (productProbe) {
-      writeFileSync(liveOverlay, '- id: session-title-llm\n  disabled: true\n')
+      const extra = standardProductProbe ? makeStandardProductOverlay(dump, standardProductProbe) : ''
+      writeFileSync(liveOverlay, '- id: session-title-llm\n  disabled: true\n' + extra)
       const probeConfig = runDsh(['--profile', 'web', '--patch', liveOverlay, '--dump-config'])
       const titleGenerator = probeConfig.split('\n- id: session-title-llm\n')[1]?.split('\n- ')[0]
       assert.ok(!titleGenerator || /\bdisabled:\s*true\b/.test(titleGenerator),
@@ -214,22 +225,8 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       assert.ok(authCookie, 'expected dsh-auth-* cookie')
 
       const base = `http://127.0.0.1:${port}`
-      const hostPath = `${base}/api/agy2dsh.host-actions`
-      const statusHeaders = { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', Origin: base }
-      const noCookie = await httpRequest(hostPath, { method: 'POST', headers: statusHeaders, body: '{"action":"status"}' })
-      assert.notEqual(noCookie.status, 200, 'host diagnostics are inside the DSH connection authentication fence')
-      const hostStatus = await httpRequest(hostPath, { method: 'POST',
-        headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"status"}' })
-      assert.equal(hostStatus.status, 200, 'enabled bundle exposes the authenticated diagnostics endpoint')
-      const safeStatus = JSON.parse(hostStatus.body)
-      assert.deepEqual(Object.keys(safeStatus).sort(), ['actions', 'auth', 'binary', 'mcp', 'ok'])
-      assert.deepEqual(Object.keys(safeStatus.binary).sort(), ['found', 'source', 'version'])
-      assert.deepEqual(safeStatus.actions, { install: false, update: false, login: false })
-      const refusedInstall = await httpRequest(hostPath, { method: 'POST',
-        headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"install"}' })
-      assert.equal(refusedInstall.status, 403, 'no mutation is allowed without an explicit host opt-in')
       let rpcSeq = 0
-      const rpc = async (endpoint, args = {}) => {
+      const rpc = async (endpoint, args = {}, timeout) => {
         const rpcId = `dshgo-test-${++rpcSeq}`
         const res = await httpRequest(`${base}/api/${endpoint}`, {
           method: 'POST',
@@ -244,11 +241,37 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
             method: endpoint,
             payload: { args },
           }),
+          timeout,
         })
         const envelope = JSON.parse(res.body)
         return { status: res.status, rpcId, envelope, result: envelope?.result }
       }
 
+      if (standardProductProbe) {
+        // Do not run generic host/auth diagnostics on an explicitly reused AGY root.
+        const created = await rpc('session/create', { request: { cwd: codingFixture, agentPreset: 'standard' } })
+        const selected = created.result
+        assert.ok(created.status === 200 && selected?.ok === true &&
+          selected.value?.agentPreset === 'standard', 'Standard product probe could not create its test session')
+        await runStandardProductProbe(rpc, {
+          config: standardProductProbe, target: fixtureTarget, sessionId: selected.value.sessionId,
+        })
+        return
+      }
+      const hostPath = `${base}/api/agy2dsh.host-actions`
+      const statusHeaders = { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', Origin: base }
+      const noCookie = await httpRequest(hostPath, { method: 'POST', headers: statusHeaders, body: '{"action":"status"}' })
+      assert.notEqual(noCookie.status, 200, 'host diagnostics are inside the DSH connection authentication fence')
+      const hostStatus = await httpRequest(hostPath, { method: 'POST',
+        headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"status"}' })
+      assert.equal(hostStatus.status, 200, 'enabled bundle exposes the authenticated diagnostics endpoint')
+      const safeStatus = JSON.parse(hostStatus.body)
+      assert.deepEqual(Object.keys(safeStatus).sort(), ['actions', 'auth', 'binary', 'mcp', 'ok'])
+      assert.deepEqual(Object.keys(safeStatus.binary).sort(), ['found', 'source', 'version'])
+      assert.deepEqual(safeStatus.actions, { install: false, update: false, login: false })
+      const refusedInstall = await httpRequest(hostPath, { method: 'POST',
+        headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"install"}' })
+      assert.equal(refusedInstall.status, 403, 'no mutation is allowed without an explicit host opt-in')
       await verifyWebSettings({rpc,httpRequest,base,authCookie})
       await captureWebSettings({base,authCookie})
 

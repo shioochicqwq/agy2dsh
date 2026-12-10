@@ -32,6 +32,20 @@ When the account owner explicitly authorizes a Sonnet turn using their existing 
 
 The provider is explicitly `antigravity-acp`, so this does not use the existing DSH API key and must not forward it. No installed AGY custom-agent overlay is needed for Native. Preview and the DSH-to-ACP bridge write AGY agent files and are not allowed through this exception; they need a separately isolated writable AGY state path before live testing.
 
+### Standard: bounded real read/edit/check, manual compaction, and continuation
+
+After the owner authorizes this separate workflow, use the pinned host toolchain from a clean checkout. Pass the existing AGY executable and login HOME plus the existing native DSH credentials file **by path**, not by value:
+
+```sh
+AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN=1 \
+  bash test/fixtures/run-standard-existing-login-host.sh \
+  /pinned/alpha3-app /pinned/agy /existing/agy-home /existing/dsh/.credentials.yaml
+```
+
+The command uses a temporary DSH HOME/workspace and a private mount namespace. It redirects only the AGY bridge agent directory to disposable storage, keeps normal AGY native application state on its existing path, and makes the DSH credential file read-only. The pinned native DSH resolver alone opens that file, with watching disabled and no export of the key. A missing existing mount target or a credentials format needing migration is a stop condition; do not create production directories or migrate/copy the file for this smoke.
+
+The Standard probe retains the installed tool roster, disables the Web-only `harness-dev-context` (known incompatible on the AGY upstream route) and background title generation in the test profile, and configures Standard's stock compactor for `deepseek-official/deepseek-flash`. It submits at most two small Sonnet user turns, runs the real Web `/compact` once between them, and requires successful durable tool results, byte-verifiable fixture change, and a correlated DeepSeek compaction summary before resuming the same session. Tool rounds can entail more than two provider invocations; the count is an admission limit, not a token cap. On any failed assertion the next phase is not sent. Set `AGY2DSH_STANDARD_PRODUCT_PROBE=tools` only when intentionally validating the first turn without summary/continuation (the last argument is ignored in that mode).
+
 ## Evidence and remaining gates
 
 - The RCM sandbox has Node 24 but cannot read the exact DSH alpha.3 runtime or AGY 1.5.26. An available alpha.2 runtime is not a substitute. After the host bridge became available, a clean archive at `b07af5234d6b3f7c450a8565b11f4ffd2f800333` ran the **pinned official DSH 0.2.3-alpha.3 Web test** against its existing installation (Node 24.22.3, npm 11.19, pnpm 12.26): **1 passed, 0 failed, 0 skipped**. This covers local pack/install, authenticated Web API/settings and diagnostics checks, canonical/legacy and third-party preset session creation, and removal. The run used a disposable HOME/DSH_HOME, disabled live model discovery, selected only the Web test, and submitted no model prompts. No runtime download was needed. That run did not use AGY login or submit Sonnet.

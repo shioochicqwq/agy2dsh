@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict'
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+const PRIMARY = 'claude-sonnet-5-5'
+const SUMMARIZER = 'deepseek-official'
+const SUMMARY = 'deepseek-flash'
+
+function decodedPath(path) {
+  return path.replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(Number.parseInt(code, 8)))
+}
+
+function mounts() {
+  return readFileSync('/proc/self/mountinfo', 'utf8').trim().split('\n').map(line => {
+    const fields = line.split(' ')
+    return { target: decodedPath(fields[4]), readOnly: fields[5].split(',').includes('ro') }
+  })
+}
+
+function existingPath(value, kind) {
+  if (typeof value !== 'string' || !isAbsolute(value)) throw new Error('Standard probe requires explicit absolute paths')
+  try { return realpathSync(value) } catch { throw new Error(`missing ${kind} for Standard probe`) }
+}
+
+export function requestedStandardProductProbe(env, modelProbe) {
+  const stage = env.AGY2DSH_STANDARD_PRODUCT_PROBE
+  if (!stage) return null
+  if (!['tools', 'full'].includes(stage) || modelProbe?.kind !== 'sonnet' ||
+      modelProbe.existingLoginNativeOnly || modelProbe.modes.length !== 1 || modelProbe.modes[0] !== 'standard') {
+    throw new Error('Standard product probe must select only Sonnet / Standard; stage is tools or full')
+  }
+  const geminiDir = existingPath(env.AGY2DSH_STANDARD_AGY_ROOT, 'AGY state root')
+  const mountSource = existingPath(env.AGY2DSH_STANDARD_AGENTS_MOUNT, 'empty agent mount source')
+  const path = join(geminiDir, 'config', 'agents')
+  const table = mounts()
+  const actual = statSync(path)
+  const expected = statSync(mountSource)
+  if (!actual.isDirectory() || realpathSync(path) !== path || mountSource === path ||
+      !table.some(row => row.target === path && !row.readOnly) ||
+      actual.dev !== expected.dev || actual.ino !== expected.ino ||
+      mountSource.startsWith(geminiDir + '/')) {
+    throw new Error('refusing to write an AGY bridge definition without a verified writable scratch agents bind')
+  }
+  const nativeCredentials = env.AGY2DSH_STANDARD_DSH_CREDENTIALS
+  let credentials
+  if (stage === 'full' && nativeCredentials) {
+    credentials = existingPath(nativeCredentials, 'native DSH credential source')
+    // Require the operator to make the actual source path read-only in this namespace.
+    // The test does not open it; only DSH's native credential plugin resolves its entry.
+    const covering = table.filter(row => credentials === row.target ||
+      credentials.startsWith(row.target === '/' ? '/' : row.target + '/'))
+      .sort((a, b) => b.target.length - a.target.length)[0]
+    if (!covering?.readOnly || !statSync(credentials).isFile()) {
+      throw new Error('native DSH credential source must be on a read-only mount')
+    }
+  }
+  if (stage === 'full' && !credentials && !env.DEEPSEEK_API_KEY) {
+    throw new Error('full Standard probe requires the authorized existing DeepSeek credential path or environment')
+  }
+  return { stage, geminiDir, credentials }
+}
+
+export function makeStandardProductOverlay(dump, config) {
+  const root = /^- id: agy2dsh\n[\s\S]+?(?=^- id: \S+|$(?![\s\S]))/m.exec(dump)?.[0]
+  if (!root || !/^  config:\s*$/m.test(root) || /^    acp:/m.test(root)) {
+    throw new Error('unexpected agy2dsh root entry in pinned test config')
+  }
+  let overlay = root.trimEnd().replace(/^  config:\s*$/m, `  config:\n    acp:\n      geminiDir: ${JSON.stringify(config.geminiDir)}`)
+  overlay += '\n- id: harness-dev-context\n  disabled: true\n'
+  if (config.stage !== 'full') return overlay
+  const standard = /^- id: preset-standard\n[\s\S]+?(?=^- id: \S+|$(?![\s\S]))/m.exec(dump)?.[0]
+  if (!standard) throw new Error('missing pinned Standard entry')
+  // Read the mounted Standard row from the actual host; add only the route
+  // to its scoped stock BasicCompactionEngine, leaving the tool roster intact.
+  const row = /( +)- id: compaction-basic\n\1  name: ['"]?@deepseek-ai\/dsh-compaction-basic['"]?[ \t]*(?=\n\1- id: command-compact\n)/g
+  const matches = [...standard.matchAll(row)]
+  if (matches.length !== 1) throw new Error('unexpected pinned Standard compactor entry')
+  const replacement = standard.replace(row, (all, indent) =>
+    `${all}\n${indent}  config:\n${indent}    summarizationProvider: ${SUMMARIZER}\n${indent}    summarizationModel: ${SUMMARY}`)
+  overlay += replacement.trimEnd() + '\n'
+  if (config.credentials) {
+    overlay += `- id: credentials\n  config:\n    path: ${JSON.stringify(config.credentials)}\n    watch: false\n`
+  }
+  return overlay
+}
+
+function rpcCaller(rpc) {
+  return async (endpoint, args, deadline) => {
+    const response = await rpc(endpoint, args, deadline)
+    if (response.status !== 200 || response.result?.ok !== true) {
+      const code = response.result?.error?.code
+      const tag = typeof code === 'string' && /^[a-z/-]{1,64}$/.test(code) ? code : 'unknown'
+      throw new Error(`Standard probe RPC ${endpoint}: HTTP ${response.status} (${tag})`)
+    }
+    return response.result.value
+  }
+}
+
+export function createStandardFixture(cwd) {
+  const target = join(cwd, 'fixture.json')
+  writeFileSync(target, '{"phase":"initial"}\n')
+  writeFileSync(join(cwd, 'check.mjs'), `
+import { readFileSync } from 'node:fs'
+const expected = { first: 'stage-one', second: 'delta-cove-317' }[process.argv[2]]
+const fixture = JSON.parse(readFileSync(new URL('./fixture.json', import.meta.url), 'utf8'))
+if (!expected || fixture.phase !== expected) process.exit(1)
+console.log('FIXTURE_CHECK_OK')
+`.trimStart())
+  return target
+}
+
+function records(value) {
+  return value?.records?.filter(row => row?.type === 'event').map(row => row.event) ?? []
+}
+
+function hasCompletedTool(events, names, required) {
+  return events.some(e => e.type === 'tool/call' && names.includes(e.data?.name) &&
+    typeof e.data.arguments === 'string' && e.data.arguments.includes(required) &&
+    events.some(result => result.type === 'tool/result' && result.data?.message?.toolCallId === e.data.callId &&
+      result.data.message.isError !== true &&
+      (!names.includes('bash') || result.data.message.content?.some(block => block.type === 'text' && block.text.includes('FIXTURE_CHECK_OK')))))
+}
+
+export async function runStandardProductProbe(rpc, { config, target, sessionId }) {
+  const call = rpcCaller(rpc)
+  const request = args => ({ request: { sessionId, ...args } })
+  const readEvents = async afterSeq => {
+    const output = await call('session/events', { request: { address: { kind: 'session', sessionId }, maxMessages: 40 } })
+    return records(output).filter(e => e.seq > afterSeq)
+  }
+  const turn = async (text, expect, phase, requireRead) => {
+    const { cursor } = await call('session/state', request({}))
+    try {
+      const admitted = await call('session/prompt', request({
+        requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text }],
+      }))
+      assert.ok(admitted.accepted, `${phase}: prompt was not accepted`)
+      const wait = await call('session/wait', request({ timeoutMs: 110_000, afterSeq: cursor, maxMessages: 40 }), 120_000)
+      assert.ok(wait.reason === 'idle' && wait.output?.truncated === false, `${phase}: failed to reach bounded idle`)
+      const last = records(wait.output).find(e => e.type === 'assistant/message')?.data?.message
+      const marker = phase === 'first' ? 'STANDARD_FIRST_OK' : 'STANDARD_CONTINUED_OK'
+      assert.ok(last?.source?.provider === 'antigravity-acp' && last?.source?.model === PRIMARY,
+        `${phase}: committed assistant model route did not match Sonnet`)
+      const content = last?.content?.filter(block => block.type === 'text').map(block => block.text).join('').trim()
+      assert.ok(content === marker, `${phase}: exact assistant marker not found`)
+      const journal = await readEvents(cursor)
+      if (requireRead) assert.ok(hasCompletedTool(journal, ['read', 'read_file'], 'fixture.json'), 'first: no matching read result')
+      assert.ok(hasCompletedTool(journal, ['edit', 'apply_patch'], 'fixture.json'), `${phase}: no matching edit result`)
+      assert.ok(hasCompletedTool(journal, ['bash'], `node check.mjs ${phase}`), `${phase}: no successful DSH bash check`)
+      assert.ok(JSON.parse(readFileSync(target, 'utf8')).phase === expect, `${phase}: fixture does not have the expected content`)
+    } catch (error) {
+      await call('session/cancel', request({})).catch(() => {})
+      throw error
+    }
+  }
+  const { selected } = await call('session/selectModel', request({ provider: 'antigravity-acp', model: PRIMARY }))
+  assert.ok(selected.provider === 'antigravity-acp' && selected.model === PRIMARY, 'failed to select Sonnet as the Standard primary')
+  await turn([
+    'Use the DSH read tool to read fixture.json. Use the DSH edit tool to change only its phase to stage-one.',
+    'Run exactly node check.mjs first using the DSH bash tool, then reply exactly STANDARD_FIRST_OK.',
+    'Remember the plan for a later second phase: change phase to delta-cove-317 using edit, run node check.mjs second with bash, and reply exactly STANDARD_CONTINUED_OK. Do not perform the second phase yet.',
+    'Do not touch any files outside this fixture directory. Do not use agents or network tools.',
+  ].join(' '), 'stage-one', 'first', true)
+  console.log('DSH Standard product probe first read/edit/check: passed')
+  if (config.stage === 'tools') return
+  const before = await call('session/state', request({}))
+  const result = await call('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }, 100_000)
+  assert.ok(result?.result?.kind === 'success' && Number.isSafeInteger(result.result.sourceEventSeq),
+    'official /compact did not commit a summary')
+  const journal = await readEvents(before.cursor)
+  const summary = journal.find(e => e.type === 'compaction/summary' && e.seq === result.result.sourceEventSeq &&
+    e.data?.sourceCommandId === result.commandId)
+  assert.ok(summary?.data?.provider === SUMMARIZER && summary?.data?.model === SUMMARY &&
+    summary.data.shadowedSeqs?.length > 0, 'a non-empty DeepSeek summary with the expected route was not verified')
+  assert.ok(journal.some(e => e.type === 'compaction/end' && e.data.compactionId === summary.data.compactionId &&
+    !e.data.error), 'compaction did not finish successfully')
+  console.log('DSH Standard product probe official /compact: DeepSeek durable summary passed')
+  await turn([
+    'Continue with the second phase we planned. Use the DSH edit tool and then DSH bash to run the planned check.',
+    'Do not touch any files outside this fixture directory. Do not use agents or network tools.',
+  ].join(' '), 'delta-cove-317', 'second', false)
+  console.log('DSH Standard product probe continuation on the same Sonnet session: passed')
+}
