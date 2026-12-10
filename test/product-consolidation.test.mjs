@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { withAgyIdentity, ANTIGRAVITY_IDENTITY } from '../src/dsh-native/agy-identity.mjs'
+import { withAgyIdentity, ANTIGRAVITY_IDENTITY, antigravityIdentityFor } from '../src/dsh-native/agy-identity.mjs'
 import { splitSystemAndConversation } from '../src/acp/reconcile.mjs'
 import { readNativeArtifacts } from '../src/acp/native-artifacts.mjs'
 import { presentNativeArtifact } from '../src/dsh-plugin/artifact-present.mjs'
@@ -18,7 +18,7 @@ const opener = 'You are an AI agent powered by DeepSeek Harness.'
 const nativeId = 'a4d26831-02b1-411a-be11-234005b12072'
 const appDataDir = 'antigravity-cli'
 
-test('Gemini identity is exact, route-local and idempotent; does not rewrite user payloads', () => {
+test('Antigravity identity is exact, provider-local and idempotent; does not rewrite user payloads', () => {
   const system = `${opener}\n\n${stock}\n\nKeep project instructions.`
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'Implement the feature.' }] }]
   const split = splitSystemAndConversation({ system, messages })
@@ -28,7 +28,14 @@ test('Gemini identity is exact, route-local and idempotent; does not rewrite use
   assert.doesNotMatch(converted, /<artifacts>|request_feedback|<\/PLAN>/i)
   assert.equal(withAgyIdentity(converted, route), converted)
   assert.equal(withAgyIdentity(system, { ...route, provider: 'deepseek' }), system)
-  assert.equal(withAgyIdentity(system, { ...route, model: 'claude-4' }), system)
+  for (const model of ['claude-sonnet-5-5', 'claude-sonnet-5-5-medium', 'claude-opus-5-5', 'future-model']) {
+    const selected = { ...route, model }
+    const original = `${opener}\n\nYou are a coding agent powered by the ${model} model.\n\nKeep project instructions.`
+    assert.equal(antigravityIdentityFor(selected), ANTIGRAVITY_IDENTITY)
+    assert.equal(withAgyIdentity(original, selected), ANTIGRAVITY_IDENTITY + '\n\nKeep project instructions.')
+    assert.equal(withAgyIdentity(original, { ...selected, provider: 'cpa' }), original)
+    assert.equal(withAgyIdentity('Summarize the conversation.', selected), 'Summarize the conversation.')
+  }
   assert.equal(withAgyIdentity(system, { ...route, enabled: false }), system)
   assert.equal(withAgyIdentity(`${opener}\n\nYou are my custom persona.`, route),
     `${opener}\n\nYou are my custom persona.`)

@@ -9,7 +9,7 @@
  *   (`presets/standard.patch.yml`, `ptc.patch.yml`, `minimal.patch.yml`, `cordis.patch.yml`),
  *   preserving their real names, tool rosters, and architectural differences while applying
  *   ONLY the thin AGY compatibility layer and the 3 verified non-aggressive optimizations:
- *     1. Resolve a Gemini identity at the AGY provider boundary, not in the preset.
+ *     1. Resolve the Antigravity identity at the AGY provider boundary, not in the preset.
  *     2. Port Pi edits[] tool on modes that mount filesystem edit (standard, ptc, cordis; NOT minimal).
  *     3. Keep fs-observation-policy disabled (no read-before-edit observation tax).
  *     4. Progressive tool disclosure ONLY on `standard` mode.

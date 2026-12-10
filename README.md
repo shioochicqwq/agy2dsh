@@ -18,7 +18,7 @@
 
 **升级与第三方插件。** 新会话用原生四个 ID（继续使用 DSH 自带本地化与模型默认值）。旧 `agy-dsh-*` 会话通过带有 Legacy 标识的兼容项续用，不迁移、不改写会话或现场桥接白名单。部署时，如独立桥接白名单需创建原生模式会话，再由管理员加入对应原生 ID。本分支未改任何现场配置。Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。同作用域已有同名 `edit` 时，在设置选择 **第三方 edit**，重载配置后由该插件独立注册；也可选 Pi 或 DSH 原生。三种模式均保留 stock `apply_patch`，Minimal 与独立第三方预设不变。alpha.3 的公开工具接口不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
 
-**模型身份。** 仅在 DSH 经 `antigravity-acp` 调用 Gemini 主会话时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider/模型、辅助调用或 AGY Native；可在统一插件配置的 `prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
+**模型身份。** DSH 经 `antigravity-acp` 调用任何模型（包括 Gemini、Claude）时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider；没有默认 persona 的辅助调用保持原样，AGY Native 保留原生身份；可在统一插件配置的 `prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
 
 **AGY Native artifacts。** 只读取当前 ACP 会话 UUID 目录下 `userFacing: true` 的 `.md` + `.md.metadata.json`。轮次内检查变化，把有界 Markdown 快照送进 DSH 原生附件与交付卡，不上传其他会话文件、直接发布可变原始路径或改写 AGY 文件。计划评审复用 DSH 的 `plan-review`；仅在当前会话收到可辨认的原生 `exit_plan_mode` 权限请求时，把明确批准翻译成 AGY 的一次性选项。缺少 UI、计划变更或请求无法关联时不批准。纯预览不是批准，HTML、自定义评论线协议和原生 ACP 模式切换均不模拟。真实版本是否发出匹配的评审请求，仍须实机、不耗推理的握手探测，以及恢复额度后的计划实测验证。
 

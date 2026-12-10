@@ -11,8 +11,8 @@ export const ANTIGRAVITY_IDENTITY = [
 const DSH_OPENER = 'You are an AI agent powered by DeepSeek Harness.'
 const CREATOR_ADDENDUM = 'You help the user customize DeepSeek Harness itself.'
 
-export function antigravityIdentityFor({ provider, model, enabled = true } = {}) {
-  return enabled && provider === 'antigravity-acp' && /^gemini(?:[-_.]|$)/i.test(model ?? '')
+export function antigravityIdentityFor({ provider, enabled = true } = {}) {
+  return enabled && provider === 'antigravity-acp'
     ? ANTIGRAVITY_IDENTITY : undefined
 }
 

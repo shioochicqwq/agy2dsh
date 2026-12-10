@@ -438,7 +438,7 @@ export function createAgyLlmAdapter(
       const projected = projectToolsForSession(options)
       const effectiveOptions = {
         ...projected,
-        agyIdentity: config.prompt.identity.enabled && !options.purpose && Boolean(options.sessionId),
+        agyIdentity: config.prompt.identity.enabled,
       }
       const cwd = resolveSessionCwd(effectiveOptions.sessionId)
       const resolveImage = makeImageResolver(effectiveOptions.provider, effectiveOptions.model, effectiveOptions.signal)

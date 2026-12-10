@@ -18,6 +18,8 @@ export const OPTIMIZED_POLICY = [
   'Preserve unrelated work and repository conventions. Do not deploy, publish, or make irreversible changes unless the user authorized them. Finish with the verified result, tests run, and any remaining blocker.',
 ].join('\n')
 
+// Keep the historical -gemini agent name for identity-enabled overlays so
+// existing native Preview sessions retain their agent binding across updates.
 export function renderOptimizedAgentMarkdown(identity = '') {
   return [
     '---',
