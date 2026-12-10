@@ -319,7 +319,8 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       cwd: workDir,
       env: { ...env,
         ...(standardProductProbe?.credentialsInMemory ?
-          { AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT: standardProductProbe.credentials } : {}),
+          { AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT: standardProductProbe.credentials,
+            AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY: standardProductProbe.stage === 'preflight' ? '1' : '0' } : {}),
         ...(productProbe?.kind === 'sonnet' && standardProductProbe?.stage !== 'preflight' ?
           { AGY2DSH_DISABLE_LIVE_PROBE: '0' } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -328,7 +329,10 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     const launchUrl = await waitForWebLaunch(child, standardProductProbe ?
       { diagnosticPort: port, timeoutMs: 55_000 } : undefined)
     if (standardProductProbe) console.log('DSH Standard startup: authenticated launch entry published')
-    if (standardProductProbe?.credentialsInMemory) console.log('STD_AUTH=official-deepseek-native-in-memory')
+    if (standardProductProbe?.credentialsInMemory) {
+      console.log(standardProductProbe.stage === 'preflight' ?
+        'STD_AUTH=deepseek-native-reference-validated-no-injection' : 'STD_AUTH=official-deepseek-native-in-memory')
+    }
 
     try {
       // Exact ccch1mneyyy/dsh-Go DshHttpCarrier launch-token login -> signed cookie

@@ -59,6 +59,9 @@ export function requestedStandardProductProbe(env, modelProbe) {
     throw new Error('full Standard probe requires the authorized existing DeepSeek credential path or environment')
   }
   const credentialsInMemory = Boolean(credentials) && env.AGY2DSH_STANDARD_NATIVE_VAULT_HANDOFF === '1'
+  if (stage === 'full' && credentialsInMemory && env.AGY2DSH_STANDARD_OFFICIAL_DEEPSEEK_ORIGIN_CONFIRMED !== '1') {
+    throw new Error('STD_GATE=deepseek-official-origin-unverified')
+  }
   return { stage, geminiDir, credentials, credentialsInMemory }
 }
 
@@ -109,7 +112,8 @@ export function createStandardFixture(cwd) {
   writeFileSync(join(cwd, 'check.mjs'), `
 import { readFileSync } from 'node:fs'
 if (Object.hasOwn(process.env, 'DEEPSEEK_API_KEY') ||
-    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT')) process.exit(3)
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT') ||
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY')) process.exit(3)
 const expected = { first: 'stage-one', second: 'delta-cove-317' }[process.argv[2]]
 const fixture = JSON.parse(readFileSync(new URL('./fixture.json', import.meta.url), 'utf8'))
 if (!expected || fixture.phase !== expected) process.exit(1)

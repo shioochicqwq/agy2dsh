@@ -63,6 +63,17 @@ test('private DSH child receives only the native env key and no secret is report
   assert.equal(result.status, 0)
   assert.equal(result.stdout, 'PRIVATE_ENV_OK\n')
   assert.equal(result.stderr, '')
+  writeFileSync(child, `if (Object.hasOwn(process.env, 'DEEPSEEK_API_KEY') ||
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT') ||
+    Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY')) process.exit(2);
+    console.log('VALIDATED_WITHOUT_INJECTION');`)
+  const validateOnly = spawnSync(process.execPath, ['--import',
+    new URL('./fixtures/standard-native-deepseek-key.mjs', import.meta.url).href, child], {
+      env: { ...env, AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY: '1' }, encoding: 'utf8',
+    })
+  assert.equal(validateOnly.status, 0)
+  assert.equal(validateOnly.stdout, 'VALIDATED_WITHOUT_INJECTION\n')
+  assert.equal(validateOnly.stderr, '')
   assert.equal(readFileSync(vault, 'utf8'), legacy)
   assert.ok(!Object.hasOwn(process.env, 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT'))
   assert.deepEqual(readdirSync(dir).sort(), ['dsh-web-fixture.mjs', 'node_modules', 'vault'])

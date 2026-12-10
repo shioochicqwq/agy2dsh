@@ -15,6 +15,9 @@ if [[ $# != 4 || ! ${AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN:-} == 1 ]]; then
 fi
 stage=${AGY2DSH_STANDARD_PRODUCT_PROBE:-full}
 [[ $stage == preflight || $stage == full || $stage == tools ]] || { echo 'Expected preflight, tools or full' >&2; exit 2; }
+if [[ $stage == full && ${AGY2DSH_STANDARD_OFFICIAL_DEEPSEEK_ORIGIN_CONFIRMED:-} != 1 ]]; then
+  gate deepseek-official-origin-unverified
+fi
 for cmd in node npm bwrap python3; do
   command -v "$cmd" >/dev/null || gate "toolchain-$cmd-missing"
 done
@@ -99,7 +102,8 @@ if [[ -n $vault ]]; then isolation+=(--ro-bind "$vault" "$vault"); fi
 
 mark namespace-requested
 bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
-  -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
+  -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT -u AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY \
+  -u AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY \
   -u AGY2DSH_TEST_CHROME -u AGY2DSH_TEST_SCREENSHOTS -u NODE_TEST_CONTEXT -u NODE_OPTIONS -u NODE_PATH \
   PATH="$scratch/bin:$PATH" AGY2DSH_EXPECTED_PNPM_SHIM="$scratch/bin/pnpm" \
   HOME="$scratch/home" TMPDIR="$scratch/tmp" TMP="$scratch/tmp" TEMP="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache" \

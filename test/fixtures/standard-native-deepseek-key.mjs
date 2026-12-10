@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 
 const KEY_REF = 'DEEPSEEK_API_KEY'
 const INPUT_ENV = 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VAULT'
+const VALIDATE_ONLY_ENV = 'AGY2DSH_STANDARD_PRIVATE_NATIVE_VALIDATE_ONLY'
 const MAX_VAULT_BYTES = 1024 * 1024
 const BASIS = '@deepseek-ai/dsh-credentials-local'
 
@@ -56,11 +57,14 @@ export async function readNativeDeepSeekReference(path, { renderFlatLayoutMigrat
 
 if (process.env[INPUT_ENV] !== undefined) {
   const path = process.env[INPUT_ENV]
+  const validateOnly = process.env[VALIDATE_ONLY_ENV] === '1'
   delete process.env[INPUT_ENV]
+  delete process.env[VALIDATE_ONLY_ENV]
   try {
     if (process.env[KEY_REF] !== undefined) throw new Error('ambiguous native credential source')
     const parser = await loadPinnedParser(process.argv[1])
-    process.env[KEY_REF] = await readNativeDeepSeekReference(path, parser)
+    const key = await readNativeDeepSeekReference(path, parser)
+    if (!validateOnly) process.env[KEY_REF] = key
     // Test config uses the public, official deployment only.
     delete process.env.DEEPSEEK_BASE_URL
   } catch {
