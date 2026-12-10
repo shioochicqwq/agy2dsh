@@ -11,6 +11,7 @@
     ".": "./src/index.mjs",
     "./agent-factory": "./src/dsh-plugin/agent-factory.mjs",
     "./compaction": "./src/dsh-plugin/compaction.mjs",
+    "./compact-command": "./src/dsh-plugin/compact-command.mjs",
     "./llm-provider": "./src/dsh-plugin/llm-provider.mjs",
     "./bridge-host": "./src/acp/agy-bridge-host.mjs",
     "./binary": "./src/acp/agy-binary.mjs",

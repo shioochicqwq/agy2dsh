@@ -42,7 +42,7 @@ for (const outcome of ['commit', 'save-failed', 'unsupported']) {
         assert.equal(agent.session, session)
         assert.equal(trigger, 'pressure')
         assert.equal(signal.aborted, false)
-        assert.equal(events.at(-1).type, 'step/end')
+        assert.ok(['step/end', 'turn/start'].includes(events.at(-1).type))
         assert.equal(session.requestHeader().config.model, 'gemini-4-neon')
         if (engineCalls++ === 0) {
           messages = [summary, retained]
@@ -82,15 +82,20 @@ for (const outcome of ['commit', 'save-failed', 'unsupported']) {
     agent.send('Actual next request')
     await agent.whenIdle()
 
-    assert.equal(engineCalls, outcome === 'unsupported' ? 0 : 2)
+    assert.equal(engineCalls, outcome === 'unsupported' ? 0 : outcome === 'save-failed' ? 1 : 3)
     const starts = requests.filter(({ method }) => method === 'session/new')
     const prompts = requests.filter(({ method }) => method === 'session/prompt')
     const closes = requests.filter(({ method }) => method === 'session/close').map(({ params }) => params.sessionId)
-    assert.equal(prompts.length, 2, 'no bootstrap model prompt')
-    assert.equal(prompts[1].params.prompt[0].text, 'Actual next request')
+    assert.equal(prompts.length, outcome === 'save-failed' ? 1 : 2, 'never send to stale history')
+    if (outcome !== 'save-failed') assert.equal(prompts[1].params.prompt[0].text, 'Actual next request')
+    else {
+      const reason = events.findLast(e => e.type === 'turn/end').data.reason
+      assert.equal(reason.kind, 'error')
+      assert.match(reason.error.message, /Please retry/)
+    }
     const expected = outcome === 'commit' ? 'candidate' : 'original'
     assert.equal(store.get(session.id).nativeId, expected)
-    assert.equal(prompts[1].params.sessionId, expected)
+    if (outcome !== 'save-failed') assert.equal(prompts[1].params.sessionId, expected)
     assert.equal(agent.generation, outcome === 'commit' ? 2 : 1)
     assert.deepEqual(closes, outcome === 'unsupported' ? [] : [outcome === 'commit' ? 'original' : 'candidate'])
     if (outcome === 'unsupported') assert.equal(starts.length, 1)
@@ -104,3 +109,28 @@ for (const outcome of ['commit', 'save-failed', 'unsupported']) {
     }
   })
 }
+
+test('full ACP tool text and arguments enter the mirror without UI clipping', async () => {
+  const { createToolTracker } = await import('../src/acp/agy-protocol-adapter.mjs')
+  const tracker = createToolTracker()
+  const content = 'a'.repeat(20000) + 'END'
+  const { emitCall } = tracker.accept({ toolCallId: 'long', name: 'write_file', status: 'in_progress', rawInput: { path: 'a.txt', content } })
+  assert.equal(JSON.parse(emitCall.arguments).content, content)
+  const { emitResult } = tracker.accept({ toolCallId: 'long', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: content } }] })
+  assert.equal(emitResult.text, content)
+})
+
+test('manual compact error displays the actual provider status and summary model', async () => {
+  const { executeCompact } = await import('../src/dsh-plugin/compact-command.mjs')
+  for (const status of [402, 429]) {
+    const error = new Error('summary failed', { cause: Object.assign(new Error('provider failure'), {
+      failure: { message: 'provider failure', code: status === 402 ? 'QUOTA' : 'RATE_LIMIT', status }
+    }) })
+    const agent = { session: { requestHeader: () => ({ config: { provider: 'antigravity-acp', model: 'claude-sonnet-5-5' } }) } }
+    const result = await executeCompact({ compaction: { config: { summarizationProvider: 'cpa', summarizationModel: 'gpt-6.2-sol' }, compactNow: async () => { throw error } } }, { rawInput: '', signal: new AbortController().signal, agent })
+    assert.equal(result.kind, 'error')
+    assert.match(result.text, new RegExp('HTTP ' + status))
+    assert.match(result.text, /provider failure/)
+    assert.match(result.text, /Please retry.*cpa\/gpt-6\.2-sol$/)
+  }
+})

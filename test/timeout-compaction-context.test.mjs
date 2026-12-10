@@ -119,7 +119,8 @@ test('AGY Native gets the best-effort internal compaction hint; E2 stays frozen'
     agent.send('Hello')
     await agent.whenIdle()
     assert.deepEqual(extraEnv, expected)
-    assert.equal(events.findLast((e) => e.type === 'request/context')?.data.usedTokens, 12000)
+    assert.equal(agent.nativeStatus.usedTokens, 12000)
+    assert.equal(events.findLast((e) => e.type === 'request/context')?.data.contextWindow, 1048576)
     await agent.dispose()
   }
 })

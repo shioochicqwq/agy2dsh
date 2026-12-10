@@ -20,6 +20,7 @@ import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
 import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
 import { latestNativeCheckpoint, nativeBindingKey, nativeCheckpointAppend } from './native-checkpoint.mjs'
+import { compactionFailure, nativeFailure } from './compaction-errors.mjs'
 import {
   buildElicitationResponse,
   createQuotaErrorFilter,
@@ -58,14 +59,23 @@ function extractTextFromUserMessage(message) {
     .trim()
 }
 
-function toAcpPromptBlocks(message) {
+async function toAcpPromptBlocks(message, attachments, signal) {
   const parts = Array.isArray(message?.content) ? message.content : []
   const blocks = []
   for (const part of parts) {
     if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       blocks.push({ type: 'text', text: part.text })
-    } else if (part?.type === 'image' && typeof part.data === 'string') {
-      blocks.push({ type: 'image', mimeType: part.mediaType || 'image/png', data: part.data })
+    } else if (part?.type === 'image') {
+      if (part.offloaded === true) {
+        blocks.push({ type: 'text', text: '[Image offloaded from retained context]' })
+      } else if (typeof part.data === 'string') {
+        blocks.push({ type: 'image', mimeType: part.mediaType || part.mimeType || 'image/png', data: part.data })
+      } else if (part.attachment && attachments?.readImage) {
+        const stored = await attachments.readImage(part.attachment, signal)
+        blocks.push({ type: 'image', mimeType: stored.ref?.mediaType ?? part.attachment.mediaType, data: Buffer.from(stored.data).toString('base64') })
+      } else {
+        throw new Error('AGY could not resolve a retained DSH image attachment. Please retry.')
+      }
     }
   }
   if (blocks.length === 0) {
@@ -145,6 +155,8 @@ export class AgyAcpAgent {
     this.pendingPermissions = new Map()
     this.pendingQuestions = new Map()
     this._lastContextWindow = undefined
+    this.nativeStatus = {}
+    this.historyIncomplete = saved?.historyIncomplete === true
     this._cancelTimer = null
 
     const lastSelection = this.session.snapshotEvents?.().findLast((e) => e.type === 'model/selection')?.data
@@ -240,6 +252,7 @@ export class AgyAcpAgent {
       appliedCompactionId: this.appliedCompactionId,
       generation: this.generation,
       previousNativeIds: this.previousNativeIds,
+      historyIncomplete: this.historyIncomplete,
       cwd: this.cwd,
     })
   }
@@ -265,13 +278,29 @@ export class AgyAcpAgent {
     await new Promise((resolve) => this._idleWaiters.push(resolve))
   }
 
+  async retryPendingCompaction(signal) {
+    const checkpoint = latestNativeCheckpoint(this.session)
+    if (!this.policy.compactor.enabled || !checkpoint || checkpoint.id === this.appliedCompactionId) return false
+    await this.runMaintenance(async (maintenanceSignal) => {
+      await this._rebindCompactedSession(await this._ensureConnected(), AbortSignal.any([signal, maintenanceSignal]))
+    })
+    return true
+  }
+
   runMaintenance(task) {
     if (this.status === 'running' || this.activeTurnPromise || this.maintenancePromise || this.disposed) {
       throw new Error('agy2dsh: agent is busy')
     }
     const abort = new AbortController()
     this.activeAbort = abort
-    const promise = Promise.resolve().then(() => task(abort.signal)).finally(() => {
+    const promise = Promise.resolve().then(async () => {
+      if (this.historyIncomplete) throw new Error('AGY history is incomplete; repair the mirror before compacting. Please retry.')
+      const result = await task(abort.signal)
+      if (result?.compactionId && this.policy.compactor.enabled) {
+        await this._rebindCompactedSession(await this._ensureConnected(), abort.signal)
+      }
+      return result
+    }).finally(() => {
       this.maintenancePromise = null
       if (this.activeAbort === abort) this.activeAbort = null
       if (this.wakeAfterMaintenance) {
@@ -685,12 +714,12 @@ export class AgyAcpAgent {
 
   async _deliverSteer(message) {
     if (!this.conn || !this.nativeId || !this._activeTurn) return
-    const blocks = toAcpPromptBlocks(message)
-    if (blocks.length === 0) return
     this.promptSeq += 1
     const seq = this.promptSeq
     this.session.append('user/message', message, { surfaceOp: 'append' })
     try {
+      const blocks = await toAcpPromptBlocks(message, this._service('attachments'), this.activeAbort?.signal)
+      if (blocks.length === 0) return
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
       await this.conn.request('session/prompt', {
         sessionId: this.nativeId,
@@ -710,8 +739,8 @@ export class AgyAcpAgent {
     this.activeAbort = abort
 
     this.session.append('turn/start', { turn })
-    let step = 1
-    this.session.append('step/start', { turn, step })
+    const step = 1
+    let stepOpen = false
 
     const quotaFilter = createQuotaErrorFilter()
     const toolTracker = createToolTracker()
@@ -733,6 +762,8 @@ export class AgyAcpAgent {
       quotaFilter,
       settled: false,
       error: null,
+      updateTail: Promise.resolve(),
+      acceptingUpdates: false,
     }
     this._activeTurn = turnState
 
@@ -742,14 +773,21 @@ export class AgyAcpAgent {
     try {
       const conn = await this._ensureConnected()
       await this._rebindCompactedSession(conn, abort.signal)
+      if (this.session.requestHeader?.()) {
+        await this._considerDshCompaction(abort.signal, { beforeTurn: true })
+        await this._rebindCompactedSession(conn, abort.signal)
+      }
       await this._syncModelToLiveAcp()
       abort.signal.throwIfAborted()
+      this.session.append('step/start', { turn, step })
+      stepOpen = true
       this._recordRequestHeader()
       this.session.append('user/message', userMessage, { surfaceOp: 'append' })
       admitted = true
+      const blocks = await toAcpPromptBlocks(userMessage, this._service('attachments'), abort.signal)
       turnState.nativePromptStartedAt = Date.now()
+      turnState.acceptingUpdates = true
       stopTrackingArtifacts = this._trackNativeArtifacts(turnState, conn)
-      const blocks = toAcpPromptBlocks(userMessage)
       const mySeq = ++this.promptSeq
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
       const res = await conn.request('session/prompt', {
@@ -757,6 +795,8 @@ export class AgyAcpAgent {
         prompt: blocks,
       }, promptTimeout, { resetOnActivity: promptTimeout !== null })
 
+      await turnState.updateTail
+      if (turnState.error) throw turnState.error
       // Flush any trailing filtered text
       const tailText = quotaFilter.flush()
       if (tailText) {
@@ -776,23 +816,31 @@ export class AgyAcpAgent {
       stopReason = abort.signal.aborted ? 'cancelled' : 'error'
       turnState.error = err
     } finally {
+      turnState.acceptingUpdates = false
+      await turnState.updateTail
       await stopTrackingArtifacts?.()
       clearTimeout(this._cancelTimer)
       this._cancelTimer = null
-      this._finalizeStep(turnState, { interrupted: stopReason === 'cancelled' })
-      // Close any unsettled tools on cancel/error so UI never hangs in running state.
-      const unsettled = toolTracker.settleOpen(stopReason === 'cancelled' ? 'interrupted' : 'error')
-      for (const item of unsettled) {
-        this._appendToolResult(turnState, item)
+      if (stepOpen) {
+        this._finalizeStep(turnState, { interrupted: stopReason === 'cancelled' })
+        for (const item of toolTracker.settleOpen(stopReason === 'cancelled' ? 'interrupted' : 'error')) {
+          await this._appendToolResult(turnState, item)
+        }
+        this.session.append('step/end', { turn, step })
       }
-      this.session.append('step/end', { turn, step: turnState.step })
-      if (stopReason === 'end_turn') await this._considerDshCompaction(abort.signal)
-      const dshEndReason = stopReason === 'cancelled'
-        ? 'cancelled'
+      if (turnState.error && stopReason !== 'cancelled') stopReason = 'error'
+      if (stopReason === 'end_turn') {
+        try { await this._considerDshCompaction(abort.signal) }
+        catch (error) { turnState.error = error; stopReason = 'error' }
+      }
+      const reason = stopReason === 'cancelled' || abort.signal.aborted
+        ? { kind: 'aborted', reason: abort.signal.reason?.kind ? abort.signal.reason : { kind: 'user' } }
         : stopReason === 'error'
-          ? 'error'
-          : 'completed'
-      this.session.append('turn/end', { turn, reason: dshEndReason })
+          ? { kind: 'error', error: nativeFailure(turnState.error) }
+          : stopReason === 'max_tokens'
+            ? { kind: 'max-tokens' }
+            : stopReason === 'end_turn' ? { kind: 'completed' } : { kind: 'blocked' }
+      this.session.append('turn/end', { turn, reason })
       this._activeTurn = null
       if (this.activeAbort === abort) this.activeAbort = null
     }
@@ -860,7 +908,10 @@ export class AgyAcpAgent {
     const content = []
     if (ts.reasoning) content.push({ type: 'reasoning', text: ts.reasoning })
     if (ts.text) content.push({ type: 'text', text: ts.text })
-    if (content.length === 0 && !ts.streamStarted) return
+    if (content.length === 0 && ts.usage) {
+      ts.streamRecords.push({ time: Date.now(), chunk: { type: 'usage', usage: ts.usage } })
+    }
+    if (content.length === 0 && !ts.streamStarted && !ts.usage) return
 
     if (content.length > 0) {
       const event = this.session.append('assistant/message', {
@@ -891,13 +942,13 @@ export class AgyAcpAgent {
           },
         })
       }
-    } else if (ts.streamStarted) {
+    } else if (ts.streamStarted || ts.usage) {
       const event = this.session.append('assistant/attempt', {
         turn: ts.turn,
         step: ts.step,
         stream: ts.streamRecords,
       })
-      this._emitAssistantStream?.({
+      if (ts.streamStarted) this._emitAssistantStream?.({
         agent: this,
         frame: {
           type: 'end',
@@ -910,9 +961,30 @@ export class AgyAcpAgent {
     }
   }
 
-  _appendToolResult(ts, toolEvent) {
-    const isError = toolEvent.isError === true
-    const text = toolEvent.text || (isError ? `Tool ${toolEvent.name} ${toolEvent.errorCode || 'failed'}` : 'OK')
+  async _appendToolResult(ts, toolEvent) {
+    let isError = toolEvent.isError === true
+    let text = toolEvent.text || (isError ? 'Tool ' + toolEvent.name + ' ' + (toolEvent.errorCode || 'failed') : 'OK')
+    const content = []
+    const unresolved = []
+    for (const part of toolEvent.parts ?? [{ type: 'text', text }]) {
+      if (part.type !== 'image') { content.push(part); continue }
+      try {
+        const store = this._service('attachments')
+        if (!store?.saveImage) throw new Error('DSH attachment service unavailable')
+        const attachment = await store.saveImage({ data: Buffer.from(part.data, 'base64'), mediaType: part.mediaType })
+        content.push({ type: 'image', attachment })
+      } catch (error) {
+        // Retain the supplied bytes and prevent an incomplete mirror being compacted.
+        unresolved.push(part)
+        this.historyIncomplete = true
+        ts.error = new Error('AGY image history could not be stored. Please retry after repairing the attachment store.', { cause: error })
+        isError = true
+        text = ts.error.message
+        content.push({ type: 'text', text })
+      }
+    }
+    if (!content.length) content.push({ type: 'text', text })
+    if (unresolved.length) this._persistState()
     this.session.append('tool/result', {
       turn: ts.turn,
       step: ts.step,
@@ -921,11 +993,11 @@ export class AgyAcpAgent {
         role: 'tool',
         toolCallId: toolEvent.callId,
         toolName: toolEvent.name,
-        content: [{ type: 'text', text }],
+        content,
         isError,
       },
       ...(isError ? { error: { name: 'ToolError', code: toolEvent.errorCode || 'TOOL_FAILED', reason: text } } : {}),
-      ...(toolEvent.meta ? { meta: toolEvent.meta } : {}),
+      ...(toolEvent.meta || unresolved.length ? { meta: { ...toolEvent.meta, ...(unresolved.length ? { unresolvedAcpImages: unresolved } : {}) } } : {}),
     }, { surfaceOp: 'append' })
   }
 
@@ -949,21 +1021,38 @@ export class AgyAcpAgent {
       }
       const effectiveWindow = Number.isInteger(size) && size > 0 ? size : this._lastContextWindow
       if (Number.isFinite(used) && used >= 0 && Number.isInteger(effectiveWindow) && effectiveWindow > 0) {
-        try {
-          const selected = ts?.selectedModel ?? this._selectedModel
-          this.session.append('request/context', {
-            provider: selected.provider,
-            model: selected.model,
-            contextWindow: effectiveWindow,
-            usedTokens: Math.round(used),
-          })
-        } catch { /* ignore if schema differs */ }
+        const selected = ts?.selectedModel ?? this._selectedModel
+        this.nativeStatus = { ...this.nativeStatus, provider: selected.provider, model: selected.model,
+          usedTokens: Math.round(used), contextWindow: effectiveWindow, updatedAt: Date.now() }
+        const route = { provider: selected.provider, model: selected.model, contextWindow: effectiveWindow }
+        const key = JSON.stringify(route)
+        if (this._contextRouteKey !== key) {
+          this.session.append('request/context', route)
+          this._contextRouteKey = key
+        }
       }
       return
     }
 
-    if (!ts) return
+    if (update.sessionUpdate === 'config_option_update') {
+      this.configOptions = normalizeConfigOptions(update.configOptions)
+      return
+    }
+    if (['plan', 'session_info_update', 'available_commands_update', 'compaction_update', 'compaction_summary_chunk'].includes(update.sessionUpdate)) {
+      this.nativeStatus = { ...this.nativeStatus, [update.sessionUpdate]: update, updatedAt: Date.now() }
+      return
+    }
 
+    // session/load may replay history. Only newly admitted prompt updates enter DSH.
+    if (!ts?.acceptingUpdates) return
+    ts.updateTail = ts.updateTail.then(() => this._applyAcpUpdate(ts, update)).catch((error) => {
+      ts.error ??= error
+      this.historyIncomplete = true
+      this._persistState()
+    })
+  }
+
+  async _applyAcpUpdate(ts, update) {
     if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
       const filtered = ts.quotaFilter.push(update.content.text)
       if (filtered) this._emitTextDelta(ts, filtered)
@@ -977,9 +1066,9 @@ export class AgyAcpAgent {
 
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
       if (update.sessionUpdate === 'tool_call' && (ts.text || ts.reasoning)) {
-        // Flush current step text before starting a tool call so timeline order matches DSH/dsh-Go.
+        // ACP does not expose a reliable inner inference-step boundary.
+        // Commit text in order without inventing unmatched DSH step boundaries.
         this._finalizeStep(ts)
-        ts.step += 1
         ts.attemptId = makeAttemptId()
         ts.revision = ++this.streamRevision
         ts.chunkIndex = 0
@@ -1014,7 +1103,7 @@ export class AgyAcpAgent {
         })
       }
       if (emitResult) {
-        this._appendToolResult(ts, emitResult)
+        await this._appendToolResult(ts, emitResult)
       }
       return
     }
@@ -1154,9 +1243,11 @@ export class AgyAcpAgent {
   async _rebindCompactedSession(conn, signal) {
     if (!this.policy.compactor.enabled) return
     const checkpoint = latestNativeCheckpoint(this.session)
-    if (!checkpoint || checkpoint.id === this.appliedCompactionId || this._nativeHasRunningTasks()) return
+    if (!checkpoint || checkpoint.id === this.appliedCompactionId) return
+    const engine = this._compactionEngine()
+    if (this._nativeHasRunningTasks()) throw await compactionFailure(new Error('AGY still has running background tasks'), engine, this)
     const caps = this.acpCaps?._meta?.antigravity?.systemPrompt
-    if (caps?.append !== true) return
+    if (caps?.append !== true) throw await compactionFailure(new Error('AGY cannot restore the compacted context'), engine, this)
 
     const oldId = this.nativeId
     const oldGeneration = this.generation
@@ -1192,7 +1283,7 @@ export class AgyAcpAgent {
       this._persistState()
       // Closing the old ACP handle does not delete its persisted conversation.
       try { await conn.request('session/close', { sessionId: oldId }, 3_000) } catch { /* inert historic session */ }
-    } catch {
+    } catch (error) {
       this.nativeId = oldId
       this.generation = oldGeneration
       this.appliedCompactionId = oldCompactionId
@@ -1201,6 +1292,7 @@ export class AgyAcpAgent {
       if (candidateId) {
         try { await conn.request('session/close', { sessionId: candidateId }, 3_000) } catch { /* disconnect */ }
       }
+      throw await compactionFailure(error, engine, this, 'Compacted history could not be restored')
     }
   }
 
@@ -1208,16 +1300,30 @@ export class AgyAcpAgent {
     return inspectNativeBackgroundTasks(this.nativeId, this.config.acp.geminiDir).some((task) => task.status === 'running')
   }
 
-  async _considerDshCompaction(signal) {
-    if (!this.policy.compactor.enabled || signal.aborted ||
+  _compactionEngine() {
+    return this._service('agentPresets')?.serviceFor?.(this, 'compaction') ?? this._service('compaction')
+  }
+
+  async _considerDshCompaction(signal, { beforeTurn = false } = {}) {
+    if (!this.policy.compactor.enabled || signal.aborted || this.historyIncomplete ||
         this.pendingPermissions.size !== 0 || this.pendingQuestions.size !== 0) return
-    const engine = this._service('agentPresets')?.serviceFor?.(this, 'compaction') ?? this._service('compaction')
-    if (!engine || this._nativeHasRunningTasks() ||
+    const engine = this._compactionEngine()
+    if (!engine || engine.config?.auto === false || this._nativeHasRunningTasks() ||
         this.acpCaps?._meta?.antigravity?.systemPrompt?.append !== true) return
     try {
-      await engine.compactIfNeeded(this, 'pressure', signal)
+      const header = this.session.requestHeader?.()
+      const selected = this._activeTurn?.selectedModel ?? this._selectedModel
+      if (beforeTurn && header && typeof engine.compactPressure === 'function' &&
+          (header.config.provider !== selected.provider || header.config.model !== selected.model)) {
+        const config = { provider: selected.provider, model: selected.model,
+          ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}) }
+        await engine.compactPressure(this, { ...header, config }, signal, true)
+      } else {
+        await engine.compactIfNeeded(this, 'pressure', signal)
+      }
     } catch (error) {
-      if (!signal.aborted) this.rootCtx?.get?.('logger')?.warn?.('agy2dsh: DSH compaction did not complete: %s', error?.message ?? 'unknown error')
+      signal.throwIfAborted()
+      throw await compactionFailure(error, engine, this)
     }
   }
 

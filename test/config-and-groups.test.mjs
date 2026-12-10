@@ -116,5 +116,5 @@ test('package.json and cordis.patch.yml pin DSH 0.2.3-alpha.3 and declare compat
   assert.match(yml, /^- id: preset-standard$/m)
   assert.match(yml, /^- id: preset-ptc$/m)
   assert.match(yml, /^- id: preset-cordis$/m)
-  assert.doesNotMatch(yml, /^- id: preset-minimal$/m)
+  assert.match(yml, /^- id: preset-minimal$/m)
 })

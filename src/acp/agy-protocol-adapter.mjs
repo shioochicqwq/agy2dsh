@@ -317,7 +317,7 @@ export function extractDiffsFromContent(content) {
 		if (item?.type !== 'diff') continue;
 		if (typeof item.path !== 'string' || typeof item.newText !== 'string') continue;
 		diffs.push({
-			path: clip(item.path, 500),
+			path: item.path,
 			oldText: typeof item.oldText === 'string' ? item.oldText : null,
 			newText: item.newText,
 		});
@@ -353,7 +353,7 @@ export function extractTextFromContent(content, rawOutput) {
 function normalizeToolName(u) {
 	const rawName = typeof u?.name === 'string' ? u.name.trim() : '';
 	if (rawName && Object.hasOwn(AGY_TOOL_MAP, rawName)) return AGY_TOOL_MAP[rawName];
-	if (rawName) return clip(rawName, 120);
+	if (rawName) return rawName;
 	const kind = typeof u?.kind === 'string' ? u.kind.trim() : '';
 	if (kind && Object.hasOwn(KIND_TOOL_MAP, kind)) return KIND_TOOL_MAP[kind];
 	return clip(u?.title, 300) || clip(kind, 100) || 'AGY tool';
@@ -432,11 +432,25 @@ function matchKeyOf(kind, args, locations) {
 	return { kind: kind || '', target: path || cmd || '' };
 }
 
-function clampMiddle(text, max) {
-	if (typeof text !== 'string' || text.length <= max) return text;
-	const head = Math.floor(max * 0.65);
-	const tail = Math.max(0, max - head - 48);
-	return `${text.slice(0, head)}\n…(${text.length - head - tail} chars omitted)…\n${text.slice(-tail)}`;
+/** ACP tool result content is canonical data, not a display preview. */
+export function nativeToolResultParts(content, rawOutput) {
+	const blocks = [];
+	for (const item of Array.isArray(content) ? content : []) {
+		const part = item?.type === 'content' ? item.content : item;
+		if (!part) continue;
+		if (part.type === 'text' && typeof part.text === 'string') {
+			blocks.push({ type: 'text', text: part.text });
+		} else if (part.type === 'image' && typeof part.data === 'string' && typeof part.mimeType === 'string') {
+			blocks.push({ type: 'image', data: part.data, mediaType: part.mimeType });
+		} else {
+			blocks.push({ type: 'text', text: JSON.stringify(part) });
+		}
+	}
+	if (blocks.length === 0) {
+		const text = extractTextFromContent(undefined, rawOutput);
+		if (text) blocks.push({ type: 'text', text });
+	}
+	return blocks;
 }
 
 export function createToolTracker() {
@@ -455,7 +469,7 @@ export function createToolTracker() {
 		get: (callId) => calls.get(callId),
 		recordPermission(toolCall) {
 			if (!toolCall || typeof toolCall !== 'object') return;
-			const callId = clip(toolCall.toolCallId, 256);
+			const callId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '';
 			const diffs = extractDiffsFromContent(toolCall.content);
 			const name = normalizeToolName(toolCall);
 			const args = normalizeToolArguments(name, toolCall);
@@ -487,7 +501,7 @@ export function createToolTracker() {
 			if (hint) hint.rejected = true;
 		},
 		accept(u, now = Date.now()) {
-			const callId = clip(u?.toolCallId, 256);
+			const callId = typeof u?.toolCallId === 'string' ? u.toolCallId : '';
 			if (!callId) return {};
 			let record = calls.get(callId);
 			let emitCall;
@@ -503,10 +517,11 @@ export function createToolTracker() {
 					callId,
 					name,
 					rawName: typeof u.name === 'string' ? u.name : undefined,
-					title: clip(u.title, 300) || undefined,
+					title: typeof u.title === 'string' ? u.title : undefined,
 					kind: typeof u.kind === 'string' ? u.kind : undefined,
 					args: mergedArgs,
 					argsRaw,
+					emittedArgsRaw: argsRaw,
 					diffs: incomingDiffs.length > 0 ? incomingDiffs : (hint?.diffs ?? []),
 					state: u.status ?? 'in_progress',
 					startedAt: now,
@@ -517,12 +532,12 @@ export function createToolTracker() {
 				emitCall = {
 					callId,
 					name: record.name,
-					...(argsRaw ? { arguments: clampMiddle(argsRaw, 12_000), fullArguments: argsRaw } : {}),
+					...(argsRaw ? { arguments: argsRaw, fullArguments: argsRaw } : {}),
 					...(record.title ? { title: record.title } : {}),
 				};
 			} else {
 				if (incomingDiffs.length > 0) record.diffs = incomingDiffs;
-				if (!record.args) {
+				if (u.rawInput !== undefined || !record.args) {
 					const args = normalizeToolArguments(record.name, u);
 					if (args) {
 						record.args = args;
@@ -531,23 +546,36 @@ export function createToolTracker() {
 				}
 				if (typeof u.status === 'string') record.state = u.status;
 			}
+			if (Array.isArray(u.content)) record.content = u.content;
+			if (u.rawOutput !== undefined) record.rawOutput = u.rawOutput;
 			const terminal = ['completed', 'failed', 'cancelled'].includes(u.status);
 			if (terminal && !record.settled) {
 				record.settled = true;
 				record.finishedAt = now;
-				const fullText = extractTextFromContent(u.content, u.rawOutput) ||
-					(u.status === 'failed' && record.rejected ? 'Permission rejected by user' : '');
-				const clippedText = clampMiddle(fullText, 12_000);
+				const parts = nativeToolResultParts(record.content, record.rawOutput);
+				if (record.argsRaw && record.argsRaw !== record.emittedArgsRaw) {
+					parts.unshift({ type: 'text', text: 'Final ACP tool arguments: ' + record.argsRaw });
+				}
+				if (!parts.length && u.status === 'failed' && record.rejected) {
+					parts.push({ type: 'text', text: 'Permission rejected by user' });
+				}
+				const fullText = parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
 				const diffs = record.diffs;
 				const primaryPath = record.args?.file_path ?? record.args?.path ?? diffs[0]?.path;
-				const meta = diffs.length > 0
-					? { diffs, ...(primaryPath ? { path: primaryPath } : {}) }
-					: undefined;
+				const meta = {
+					...(diffs.length ? { diffs } : {}),
+					...(primaryPath ? { path: primaryPath } : {}),
+					agy: {
+						...(record.rawName ? { name: record.rawName } : {}),
+						...(record.argsRaw ? { arguments: record.argsRaw } : {}),
+						...(record.rawOutput !== undefined ? { rawOutput: record.rawOutput } : {}),
+					},
+				};
 				emitResult = {
 					callId,
 					name: record.name,
-					text: clippedText,
-					...(fullText.length > clippedText.length ? { textLength: fullText.length, fullText } : {}),
+					text: fullText,
+					parts,
 					isError: u.status === 'failed' || u.status === 'cancelled',
 					...(u.status === 'cancelled' ? { errorCode: 'interrupted' } : {}),
 					...(u.status === 'failed' && record.rejected ? { errorCode: 'rejected' } : {}),

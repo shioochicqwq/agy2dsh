@@ -16,11 +16,11 @@ export function latestNativeCheckpoint(session) {
 export function nativeCheckpointAppend({ messages }) {
   const history = messages.map((message) => ({
     role: message.role,
-    ...(message.role === 'tool' ? { toolCallId: message.toolCallId, toolName: message.toolName } : {}),
+    ...(message.role === 'tool' ? { toolCallId: message.toolCallId, toolName: message.toolName, isError: Boolean(message.isError) } : {}),
     content: (message.content ?? []).flatMap((block) => {
       if (block.type === 'text') return [{ type: block.type, text: block.text }]
       if (block.type === 'tool-call') return [{ type: block.type, id: block.id, name: block.name, arguments: block.arguments }]
-      if (block.type === 'reasoning') return []
+      if (block.type === 'reasoning') return [{ type: block.type, text: block.text }]
       throw new Error('Native ACP checkpoint contains retained content that cannot be represented losslessly as text')
     }),
   }))

@@ -31,6 +31,9 @@ export function renderNativePresetPatch(webRoot) {
     if (!roster.includes('          - id: persona') || roster.split('\n').some((line) => line && !line.startsWith('          '))) {
       throw new Error(`Unexpected upstream roster layout: ${mode}`)
     }
+    const command = "name: '@deepseek-ai/dsh-command-compact'"
+    if (roster.split(command).length !== 2) throw new Error('Unexpected compact command roster: ' + mode)
+    roster = roster.replace(command, "name: 'agy2dsh/compact-command'")
     if (mode !== 'minimal') {
       const fsTool = "          - id: tool-fs\n            name: '@deepseek-ai/dsh-tool-fs'"
       if (!roster.includes(fsTool + '\n          - id:') || roster.split(fsTool).length !== 2) {
@@ -41,7 +44,8 @@ export function renderNativePresetPatch(webRoot) {
       // stock true value so Pi/external mode does not remove apply_patch.
       roster = roster.replace(fsTool,
         "          - id: tool-fs\n            name: 'agy2dsh/profile-fs'")
-      builtinOverrides.push([
+    }
+    builtinOverrides.push([
         `- id: preset-${mode}`,
         "  name: '@deepseek-ai/dsh-agent-preset'",
         '  config:',
@@ -49,10 +53,9 @@ export function renderNativePresetPatch(webRoot) {
         `    order: ${index + 1}`,
         '    plugins:',
         roster.replace(/^ {4}/gm, ''),
-      ].join('\n'))
-    }
+    ].join('\n'))
     // Keep old session IDs resumable until the DSH registry gains an alias API.
-    // Minimal's canonical row stays entirely upstream; only this alias is generated.
+    // Minimal keeps the upstream tools and engine; only compact command presentation is replaced.
     compatibilityRows.push([
       `    - id: preset-agy-dsh-${mode}`,
       "      name: '@deepseek-ai/dsh-agent-preset'",
@@ -81,7 +84,7 @@ export function renderStockEditOverlay(webRoot) {
   return ['standard', 'ptc', 'cordis'].map((mode) => {
     const path = resolve(webRoot, `presets/${mode}.patch.yml`)
     return readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
-      .split('- insert:\n')[1].replace(/^ {4}/gm, '').trimEnd()
+      .split('- insert:\n')[1].replace(/^ {4}/gm, '').replace("name: '@deepseek-ai/dsh-command-compact'", "name: 'agy2dsh/compact-command'").trimEnd()
   }).join('\n') + '\n'
 }
 

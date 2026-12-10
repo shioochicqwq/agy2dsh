@@ -17,7 +17,7 @@ test('Standard probe config reuses the pinned roster and stock compactor', () =>
   assert.match(overlay, /geminiDir: "\/operator\/agy-root"/)
   assert.match(overlay, /harness-dev-context\n  disabled: true/)
   assert.match(overlay, /summarizationProvider: deepseek-official\n +summarizationModel: deepseek-flash/)
-  assert.match(overlay, /name: '@deepseek-ai\/dsh-command-compact'/)
+  assert.match(overlay, /name: 'agy2dsh\/compact-command'/)
   assert.match(overlay, /name: 'agy2dsh\/profile-fs'/)
   assert.doesNotMatch(overlay, /id: preset-ptc/)
   assert.match(overlay, /path: "\/operator\/native-vault"\n    watch: false/)

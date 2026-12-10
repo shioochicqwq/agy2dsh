@@ -291,7 +291,7 @@ test('cancel aborts in-flight turn, notifies ACP session/cancel, and closes unse
 
     assert.ok(launches[0].notifications.some((n) => n.method === 'session/cancel'))
     const turnEnd = session.events.find((e) => e.type === 'turn/end')
-    assert.equal(turnEnd.data.reason, 'cancelled')
+    assert.deepEqual(turnEnd.data.reason, { kind: 'aborted', reason: { kind: 'user' } })
     const toolRes = session.events.find((e) => e.type === 'tool/result')
     assert.equal(toolRes.data.message.isError, true)
 
@@ -451,7 +451,7 @@ test('an unavailable or incorrectly acknowledged native model never sends an ACP
     const methods = launches[0].requests.map((request) => request.method)
     assert.equal(methods.includes('session/set_config_option'), advertised)
     assert.equal(methods.includes('session/prompt'), false)
-    assert.equal(session.events.findLast((event) => event.type === 'turn/end').data.reason, 'error')
+    assert.equal(session.events.findLast((event) => event.type === 'turn/end').data.reason.kind, 'error')
     await agent.dispose()
   }
 })
