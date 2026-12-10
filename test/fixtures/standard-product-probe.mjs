@@ -144,12 +144,15 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId }
   const turn = async (text, expect, phase, requireRead) => {
     const { cursor } = await call('session/state', request({}))
     try {
+      console.log(`STD_WORKFLOW=${phase}-prompt-submitting`)
       const admitted = await call('session/prompt', request({
         requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text }],
       }))
       assert.ok(admitted.accepted, `${phase}: prompt was not accepted`)
+      console.log(`STD_WORKFLOW=${phase}-prompt-accepted`)
       const wait = await call('session/wait', request({ timeoutMs: 110_000, afterSeq: cursor, maxMessages: 40 }), 120_000)
       assert.ok(wait.reason === 'idle' && wait.output?.truncated === false, `${phase}: failed to reach bounded idle`)
+      console.log(`STD_WORKFLOW=${phase}-turn-idle`)
       const last = records(wait.output).find(e => e.type === 'assistant/message')?.data?.message
       const marker = phase === 'first' ? 'STANDARD_FIRST_OK' : 'STANDARD_CONTINUED_OK'
       assert.ok(last?.source?.provider === 'antigravity-acp' && last?.source?.model === PRIMARY,
@@ -166,8 +169,10 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId }
       throw error
     }
   }
+  console.log('STD_WORKFLOW=sonnet-selecting')
   const { selected } = await call('session/selectModel', request({ provider: 'antigravity-acp', model: PRIMARY }))
   assert.ok(selected.provider === 'antigravity-acp' && selected.model === PRIMARY, 'failed to select Sonnet as the Standard primary')
+  console.log('STD_WORKFLOW=sonnet-selected')
   await turn([
     'Use the DSH read tool to read fixture.json. Use the DSH edit tool to change only its phase to stage-one.',
     'Run exactly node check.mjs first using the DSH bash tool, then reply exactly STANDARD_FIRST_OK.',
@@ -177,6 +182,7 @@ export async function runStandardProductProbe(rpc, { config, target, sessionId }
   console.log('DSH Standard product probe first read/edit/check: passed')
   if (config.stage === 'tools') return
   const before = await call('session/state', request({}))
+  console.log('STD_WORKFLOW=compact-submitting')
   const result = await call('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }, 100_000)
   assert.ok(result?.result?.kind === 'success' && Number.isSafeInteger(result.result.sourceEventSeq),
     'official /compact did not commit a summary')

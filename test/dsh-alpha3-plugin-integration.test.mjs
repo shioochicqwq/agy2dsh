@@ -371,6 +371,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         const selected = created.result
         assert.ok(created.status === 200 && selected?.ok === true &&
           selected.value?.agentPreset === 'standard', 'Standard product probe could not create its test session')
+        console.log('STD_WORKFLOW=standard-session-created')
         if (standardProductProbe.stage === 'preflight') {
           console.log('DSH Standard startup: official profile and Standard session ready; no model probe')
           return
