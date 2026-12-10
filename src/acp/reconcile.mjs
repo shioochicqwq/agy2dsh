@@ -211,6 +211,9 @@ export function planTurn(messages, ledger) {
 
   for (let i = messages.length - 1; i >= 0; i--) {
     const payload = extractAgyReplayPayload(messages[i])
+    // A native AGY compaction invalidates the execution context, not the DSH
+    // transcript. Do not rewind into a prefix of that changed native context.
+    if (payload?.nativeCompacted === true) return { kind: 'fresh', replay: [...messages] }
     if (!payload?.conversationId || !payload?.checkpoint || !payload?.digest) continue
     if (transcriptDigest(messages.slice(0, i + 1)) !== payload.digest) continue
     return {
@@ -263,8 +266,10 @@ export async function toAcpContentBlocks(content, resolveImage) {
         if (resolved?.data) {
           out.push({ type: 'image', data: resolved.data, mimeType: resolved.mimeType || 'image/png' })
         } else {
-          out.push({ type: 'text', text: `[Image attachment ${block.attachment.attachmentId ?? ''} unavailable]` })
+          throw new Error('Cannot resolve retained image attachment ' + (block.attachment.attachmentId ?? '') + '; please retry.')
         }
+      } else {
+        throw new Error('Cannot resolve retained image attachment; please retry.')
       }
     } else if (block.type === 'tool-addition') {
       out.push({ type: 'text', text: `[Tool added: ${block.toolName}]` })
@@ -288,9 +293,10 @@ export async function inputBlocks(message, resolveImage) {
  * by trailing user/developer inputs. Enforces REPLAY_TEXT_LIMIT so AGY never silently
  * truncates the prompt tail.
  */
-export async function replayPrompt(replay, { allMessages = replay, resolveImage } = {}) {
-  let split = replay.length
-  while (split > 0 && isInputMessage(replay[split - 1])) split--
+export async function replayPrompt(replay, { allMessages = replay, resolveImage, historyLength } = {}) {
+  let split = historyLength ?? replay.length
+  if (historyLength === undefined) while (split > 0 && isInputMessage(replay[split - 1])) split--
+  if (!Number.isInteger(split) || split < 0 || split > replay.length) throw new Error('Invalid ACP replay boundary')
   const blocks = []
 
   if (split > 0) {
@@ -329,8 +335,12 @@ export async function replayPrompt(replay, { allMessages = replay, resolveImage 
               blocks.push(...resolved)
               break
             }
-            default:
+            case 'tool-addition':
+            case 'tool-removal':
+              blocks.push({ type: 'text', text: JSON.stringify(part) })
               break
+            default:
+              throw new Error('Unsupported retained ACP content block: ' + part?.type + '; please retry.')
           }
         }
       }

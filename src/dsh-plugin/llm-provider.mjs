@@ -216,6 +216,7 @@ export function createAgyLlmAdapter(
   function recordObservedContextWindow(modelId, size) {
     if (!modelId || !Number.isInteger(size) || size <= 0) return
     observedContextWindows.set(modelId, size)
+    ctx?.get?.('agy2dsh')?.observeContextWindow?.(modelId, size)
     if (Array.isArray(cachedModels)) {
       const hit = cachedModels.find((m) => m.id === modelId)
       if (hit) hit.context = { contextWindow: size }
@@ -412,7 +413,7 @@ export function createAgyLlmAdapter(
     async resolveModel(provider, model) {
       const models = await resolveCatalog()
       const found = models.find((m) => m.id === model)
-      const observed = observedContextWindows.get(model)
+      const observed = ctx?.get?.('agy2dsh')?.contextWindowForModel?.(model) ?? observedContextWindows.get(model)
       if (found) {
         const cloned = { ...cloneModel(found), provider }
         if (observed) cloned.context = { contextWindow: observed }

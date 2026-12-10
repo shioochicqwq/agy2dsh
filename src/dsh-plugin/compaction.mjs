@@ -9,6 +9,9 @@ export const inject = ['agy2dsh']
  * backed by an ACP agent loop. DSH's own presets retain their own engines.
  */
 export async function apply(ctx) {
+  // A user-supplied engine in this composition owns the public service.
+  // The default is mounted only when the selected scope lacks one.
+  if (ctx.get('compaction')) return
   let mod
   const spec = '@deepseek-ai/dsh-compaction-basic'
   try {

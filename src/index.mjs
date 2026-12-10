@@ -38,6 +38,7 @@ export function apply(ctx, rawConfig = {}) {
   }
   const current = () => normalizeConfig(readSettings(rawConfig))
   const stateStore = new AgyStateStore(current().stateFile)
+  const observedContextWindows = new Map()
 
   const api = {
     version: '0.2.0',
@@ -45,6 +46,10 @@ export function apply(ctx, rawConfig = {}) {
     providerId: AGY_PROVIDER_ID,
     get config() { return current() },
     stateStore,
+    observeContextWindow(model, size) {
+      if (typeof model === 'string' && model && Number.isSafeInteger(size) && size > 0) observedContextWindows.set(model, size)
+    },
+    contextWindowForModel(model) { return observedContextWindows.get(model) },
     groups: HARNESS_GROUPS,
     dshNativeModes: DSH_NATIVE_MODES,
     presets: ALL_PRESETS,

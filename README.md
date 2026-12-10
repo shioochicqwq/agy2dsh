@@ -91,7 +91,7 @@ dsh web --host 127.0.0.1 --port 3080
 
 - **第三方工具**：只要插件通过标准 `ctx.tools.register(...)` 注册并启用，`agy2dsh` 会从 DSH `GenerateOptions.tools` 及 `ctx.tools` 动态发现并桥接（AGY `>= 1.5.26` 默认通过单通道 `dsh-tools` + per-tool `_meta["antigravity/alwaysLoad"]` 分流急切与延迟工具，零 `--ide-mcp-port` 与零 `nc` 依赖；AGY `< 1.5.26` 自动回退双通道 `--ide-mcp-port` + `dsh-deferred`）；工具执行、审批、权限、超时、多模态结果完全由 DSH 自身负责，运行时动态注册、schema 变更与卸载通过 MCP `notifications/tools/list_changed` 在**同一 ACP 进程 PID** 内热刷新。
 - **第三方预设**：用户在 DSH 预设选择器选中该第三方预设，再将模型选为 `Antigravity (ACP)` 下任意模型即可；完整继承该预设解析后的系统提示词、工具和隔离组件。
-- **压缩**：DSH Native 保留各自作用域的 `ctx.compaction`。AGY Native 和 Preview 把 DSH 会话记录交给同一上游压缩接口；压缩后由适配层衔接 ACP 会话，主模型选择不由摘要模型替换。`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 只是阈值提示，不能作为关闭开关；ACP 下是否仍独立压缩需要真实 AGY 验收。
+- **压缩**：DSH Native 保留各自作用域的 `ctx.compaction`。AGY Native 和 Preview 使用当前预设生效的 `CompactionEngine` 服务；第三方引擎可按 DSH 原生预设合成机制替换 `compaction-basic` 行，不需要 agy2dsh 专用适配器。默认包装器在作用域已有压缩服务时不再挂载 Basic。压缩后以 DSH 可见历史与附件引用重建 ACP 会话，主模型选择不由摘要模型替换。`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 只是阈值提示，不能作为关闭开关；ACP 下是否仍独立压缩需要真实 AGY 验收。
 
 ### 工具渐进披露与回退策略（AGY 1.5.26 原生单通道 + 1.5.25 回退）
 - **默认模式（`acp.progressiveDisclosure: 'native'`, `acp.mcpChannelMode: 'auto'`）**：
@@ -124,7 +124,8 @@ dsh plugin --profile web remove agy2dsh
 ## 已知限制与不适用边界（诚实标注）
 
 1. **版本锁定**：目标及离线测试为 `@deepseek-ai/dsh@0.2.3-alpha.3`；不承诺兼容 `0.2.3-alpha.2` 或未来版本。
-2. **AGY 内部压缩仍不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Preview 由 DSH 计量可见历史并决定压缩，只有 ACP 显式支持附加上下文且候选会话准备成功才换绑。条件不满足会保留原 ID，不伪造上下文占用。
+2. **AGY 内部压缩仍不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Preview 由 DSH 计量可见历史并决定压缩，候选会话准备成功后持久化待重放状态，在下一次真实用户请求中重放保留历史与图片，不额外发起 bootstrap 推理，不把旧工具结果提升成系统指令。收到 ACP 原生压缩通知时标记执行上下文失同步，而不是覆盖 DSH 历史。1.5.28 尚未实测收到真实压缩通知；旧 Native 会话及其私有状态在确认完整迁移前保留。
+   - 传输限制：1.5.28 的隔离回环实测中，240,080 字节分为三个 ACP 文本块仍发生主模型出站截断（第三块仅剩 31,929 个填充字符，末尾标记丢失），PNG 完整转发；因此保留 150,000 字节保守传输拒绝保护，不截断 DSH 持久化历史，也不保证该保护阈值对所有版本/模型都充分。
 3. **低版本回退才需 `nc`（netcat）**：AGY `>= 1.5.26` 走单通道 `dsh-tools` stdio 桥，**不再需要 `nc` 或 `--ide-mcp-port`**；仅 AGY `< 1.5.26` 或显式 `acp.mcpChannelMode: 'dual'` 时才依赖 `PATH` 中的 `nc`。
 4. **不能通用兼容的插件类型（DSH alpha.3 / ACP 边界）**：
    - 直接假设底层 provider 是原生 HTTP SDK（如拦截 `fetch`、强依赖 OpenAI/Anthropic 专属 wire 字段或 vendor-specific `providerOptions` / `toolUpdate: 'addition-only'` wire 协议）的插件；

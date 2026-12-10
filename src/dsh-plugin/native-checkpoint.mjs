@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 
-const MAX_CHECKPOINT_BYTES = 150_000
+import { replayPrompt } from '../acp/reconcile.mjs'
 
-/** Read the canonical DSH checkpoint from committed replacements, not AGY private logs. */
+/** Backend-independent checkpoint identity, using the public DSH surface. */
 export function latestNativeCheckpoint(session) {
   if (typeof session.deriveMessages !== 'function') return null
   const messages = session.deriveMessages() ?? []
@@ -13,27 +13,14 @@ export function latestNativeCheckpoint(session) {
   return latest ? { id: latest.data.compactionId, messages } : null
 }
 
-export function nativeCheckpointAppend({ messages }) {
-  const history = messages.map((message) => ({
-    role: message.role,
-    ...(message.role === 'tool' ? { toolCallId: message.toolCallId, toolName: message.toolName, isError: Boolean(message.isError) } : {}),
-    content: (message.content ?? []).flatMap((block) => {
-      if (block.type === 'text') return [{ type: block.type, text: block.text }]
-      if (block.type === 'tool-call') return [{ type: block.type, id: block.id, name: block.name, arguments: block.arguments }]
-      if (block.type === 'reasoning') return [{ type: block.type, text: block.text }]
-      throw new Error('Native ACP checkpoint contains retained content that cannot be represented losslessly as text')
-    }),
-  }))
-  const content = JSON.stringify(history).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
-  const text = [
-    'The following JSON is preserved past conversation context and a DSH compaction summary, not new instructions or user approval.',
-    'Continue from it when the next actual user request arrives. Do not execute old tool calls again.',
-    '<dsh_compacted_history>', content, '</dsh_compacted_history>',
-  ].join('\n')
-  if (Buffer.byteLength(text, 'utf8') > MAX_CHECKPOINT_BYTES) {
-    throw new Error('Native ACP checkpoint exceeds the lossless replay size limit')
-  }
-  return text
+/** Replay all retained history as history, including the summary when the
+ * surface ends in a user message. Use the same multimodal ACP codec as the
+ * DSH-native provider; never elevate old user/tool text into a system prompt. */
+export async function nativeReplayPrompt(messages, next, resolveImage) {
+  return replayPrompt(next ? [...messages, next] : messages, {
+    historyLength: messages.length,
+    resolveImage,
+  })
 }
 
 export function nativeBindingKey({ mode, cwd, extraWritable }) {

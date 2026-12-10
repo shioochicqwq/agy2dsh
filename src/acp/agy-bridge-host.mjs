@@ -1324,7 +1324,7 @@ export class AgyBridgeHost {
     await this.#setup(
       agy.connection.initialize({
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { compaction: {} } },
         clientInfo: { name: 'agy2dsh', version: '0.2.0' },
       }),
     )
@@ -1635,6 +1635,13 @@ export class AgyBridgeHost {
         )
         return
       }
+      case 'compaction_update':
+      case 'compaction_summary_chunk': {
+        // Observe but never adopt AGY's summary into DSH's authoritative
+        // surface. Finish the current safe tool/prompt boundary before replay.
+        this.#conversation.nativeCompacted = true
+        return
+      }
       case 'usage_update': {
         if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used >= 0) {
           this.#contextTokens = update.used
@@ -1729,7 +1736,8 @@ export class AgyBridgeHost {
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
     let checkpoint
-    if (response?.stopReason === 'end_turn') {
+    const nativeCompacted = this.#conversation?.nativeCompacted === true
+    if (response?.stopReason === 'end_turn' && !nativeCompacted) {
       try {
         checkpoint = this.#options.readCheckpoint(this.#geminiDir, turn.conversationId, digest, this.#appDataDir)
       } catch {
@@ -1740,10 +1748,11 @@ export class AgyBridgeHost {
       type: 'antigravityCli',
       conversationId: turn.conversationId,
       digest,
+      ...(nativeCompacted ? { nativeCompacted: true } : {}),
       ...(checkpoint ? { checkpoint } : {}),
     }
     emitter.finish(response?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop', payload)
-    this.#ledger = { entries: ledgerEntries(transcript) }
+    this.#ledger = nativeCompacted ? undefined : { entries: ledgerEntries(transcript) }
     step.done.resolve()
   }
 

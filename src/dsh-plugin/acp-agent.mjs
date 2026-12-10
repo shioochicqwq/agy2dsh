@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
+import { deleteConversation } from '../acp/conversation-store.mjs'
 import { presentNativeArtifact } from './artifact-present.mjs'
 import { isNativePlanPermission, reviewNativePlan } from './plan-review.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
@@ -19,7 +20,7 @@ import { formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
 import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
-import { latestNativeCheckpoint, nativeBindingKey, nativeCheckpointAppend } from './native-checkpoint.mjs'
+import { latestNativeCheckpoint, nativeBindingKey, nativeReplayPrompt } from './native-checkpoint.mjs'
 import { compactionFailure, nativeFailure } from './compaction-errors.mjs'
 import {
   buildElicitationResponse,
@@ -42,7 +43,7 @@ import { AGY_PROVIDER_ID, resolveEffectiveSessionPolicy } from '../config.mjs'
 
 const INIT_PARAMS = {
   protocolVersion: 1,
-  clientCapabilities: { elicitation: { form: {} } },
+  clientCapabilities: { elicitation: { form: {} }, session: { compaction: {} } },
   clientInfo: { name: 'agy2dsh', version: '0.1.0' },
 }
 const CANCEL_OUTCOME = { outcome: { outcome: 'cancelled' } }
@@ -136,6 +137,8 @@ export class AgyAcpAgent {
 
     this.nativeId = saved?.nativeId || null
     this.appliedCompactionId = saved?.appliedCompactionId ?? null
+    this.nativeReplayPending = saved?.nativeReplayPending === true
+    this.nativeContextDirty = saved?.nativeContextDirty === true
     this.launchPolicy = undefined
     this.generation = saved?.generation || 1
     this.previousNativeIds = Array.isArray(saved?.previousNativeIds) ? [...saved.previousNativeIds] : []
@@ -155,7 +158,7 @@ export class AgyAcpAgent {
     this.pendingPermissions = new Map()
     this.pendingQuestions = new Map()
     this._lastContextWindow = undefined
-    this.nativeStatus = {}
+    this.nativeStatus = saved?.nativeStatus ?? {}
     this.historyIncomplete = saved?.historyIncomplete === true
     this._cancelTimer = null
 
@@ -250,6 +253,9 @@ export class AgyAcpAgent {
       experimental: this.policy.experimental,
       permissionPreset: this.policy.permissionPreset,
       appliedCompactionId: this.appliedCompactionId,
+      nativeReplayPending: this.nativeReplayPending,
+      nativeContextDirty: this.nativeContextDirty,
+      nativeStatus: this.nativeStatus,
       generation: this.generation,
       previousNativeIds: this.previousNativeIds,
       historyIncomplete: this.historyIncomplete,
@@ -296,7 +302,7 @@ export class AgyAcpAgent {
     const promise = Promise.resolve().then(async () => {
       if (this.historyIncomplete) throw new Error('AGY history is incomplete; repair the mirror before compacting. Please retry.')
       const result = await task(abort.signal)
-      if (result?.compactionId && this.policy.compactor.enabled) {
+      if (this.policy.compactor.enabled && (result?.compactionId || (latestNativeCheckpoint(this.session)?.id ?? null) !== this.appliedCompactionId)) {
         await this._rebindCompactedSession(await this._ensureConnected(), abort.signal)
       }
       return result
@@ -772,19 +778,27 @@ export class AgyAcpAgent {
     let admitted = false
     try {
       const conn = await this._ensureConnected()
-      await this._rebindCompactedSession(conn, abort.signal)
       if (this.session.requestHeader?.()) {
         await this._considerDshCompaction(abort.signal, { beforeTurn: true })
-        await this._rebindCompactedSession(conn, abort.signal)
       }
+      await this._rebindCompactedSession(conn, abort.signal)
       await this._syncModelToLiveAcp()
       abort.signal.throwIfAborted()
       this.session.append('step/start', { turn, step })
       stepOpen = true
       this._recordRequestHeader()
+      const replaying = this.nativeReplayPending
+      const blocks = replaying
+        ? await nativeReplayPrompt(this.session.deriveMessages(), userMessage, this._imageResolver(abort.signal))
+        : await toAcpPromptBlocks(userMessage, this._service('attachments'), abort.signal)
       this.session.append('user/message', userMessage, { surfaceOp: 'append' })
       admitted = true
-      const blocks = await toAcpPromptBlocks(userMessage, this._service('attachments'), abort.signal)
+      if (this.policy.compactor.enabled) {
+        // A crash or failed transport after dispatch must not cause replay into
+        // a potentially partially populated conversation.
+        this.nativeContextDirty = true
+        this._persistState()
+      }
       turnState.nativePromptStartedAt = Date.now()
       turnState.acceptingUpdates = true
       stopTrackingArtifacts = this._trackNativeArtifacts(turnState, conn)
@@ -829,9 +843,19 @@ export class AgyAcpAgent {
         this.session.append('step/end', { turn, step })
       }
       if (turnState.error && stopReason !== 'cancelled') stopReason = 'error'
+      if (stopReason === 'end_turn' && this.policy.compactor.enabled) {
+        this.nativeReplayPending = false
+        this.nativeContextDirty = turnState.nativeCompacted === true
+        this._persistState()
+      }
       if (stopReason === 'end_turn') {
         try { await this._considerDshCompaction(abort.signal) }
         catch (error) { turnState.error = error; stopReason = 'error' }
+      }
+      if (stopReason === 'error' && stepOpen && !abort.signal.aborted &&
+          ['CONTEXT_OVERFLOW', 'CONTEXT_LENGTH_EXCEEDED'].includes(nativeFailure(turnState.error).code)) {
+        try { await this._considerDshCompaction(abort.signal, { trigger: 'context-overflow' }) }
+        catch (error) { turnState.error = error }
       }
       const reason = stopReason === 'cancelled' || abort.signal.aborted
         ? { kind: 'aborted', reason: abort.signal.reason?.kind ? abort.signal.reason : { kind: 'user' } }
@@ -1022,6 +1046,7 @@ export class AgyAcpAgent {
       const effectiveWindow = Number.isInteger(size) && size > 0 ? size : this._lastContextWindow
       if (Number.isFinite(used) && used >= 0 && Number.isInteger(effectiveWindow) && effectiveWindow > 0) {
         const selected = ts?.selectedModel ?? this._selectedModel
+        this._service('agy2dsh')?.observeContextWindow?.(selected.model, effectiveWindow)
         this.nativeStatus = { ...this.nativeStatus, provider: selected.provider, model: selected.model,
           usedTokens: Math.round(used), contextWindow: effectiveWindow, updatedAt: Date.now() }
         const route = { provider: selected.provider, model: selected.model, contextWindow: effectiveWindow }
@@ -1038,7 +1063,16 @@ export class AgyAcpAgent {
       this.configOptions = normalizeConfigOptions(update.configOptions)
       return
     }
-    if (['plan', 'session_info_update', 'available_commands_update', 'compaction_update', 'compaction_summary_chunk'].includes(update.sessionUpdate)) {
+    if (update.sessionUpdate === 'compaction_update' || update.sessionUpdate === 'compaction_summary_chunk') {
+      if (!this.policy.compactor.enabled || !ts?.acceptingUpdates) return
+      ts.nativeCompacted = true
+      this.nativeContextDirty = true
+      this.nativeStatus = { ...this.nativeStatus, nativeCompactionObservedAt: Date.now() }
+      // AGY summaries are never admitted as replacement DSH messages.
+      this._persistState()
+      return
+    }
+    if (['plan', 'session_info_update', 'available_commands_update'].includes(update.sessionUpdate)) {
       this.nativeStatus = { ...this.nativeStatus, [update.sessionUpdate]: update, updatedAt: Date.now() }
       return
     }
@@ -1240,30 +1274,41 @@ export class AgyAcpAgent {
     })
   }
 
+  _imageResolver(signal) {
+    return async (ref) => {
+      const store = this._service('attachments')
+      if (!store?.readImage) throw new Error('DSH attachment store unavailable')
+      const stored = await store.readImage(ref, signal)
+      return { data: Buffer.from(stored.data).toString('base64'), mimeType: stored.ref?.mediaType ?? ref.mediaType }
+    }
+  }
+
   async _rebindCompactedSession(conn, signal) {
     if (!this.policy.compactor.enabled) return
     const checkpoint = latestNativeCheckpoint(this.session)
-    if (!checkpoint || checkpoint.id === this.appliedCompactionId) return
+    if (!this.nativeContextDirty && (!checkpoint || checkpoint.id === this.appliedCompactionId)) return
     const engine = this._compactionEngine()
+    if (this.historyIncomplete) throw await compactionFailure(new Error('AGY history mirror is incomplete'), engine, this)
     if (this._nativeHasRunningTasks()) throw await compactionFailure(new Error('AGY still has running background tasks'), engine, this)
-    const caps = this.acpCaps?._meta?.antigravity?.systemPrompt
-    if (caps?.append !== true) throw await compactionFailure(new Error('AGY cannot restore the compacted context'), engine, this)
+    if (typeof this.session.deriveMessages !== 'function') throw await compactionFailure(new Error('DSH history unavailable'), engine, this)
 
     const oldId = this.nativeId
     const oldGeneration = this.generation
     const oldCompactionId = this.appliedCompactionId
     const oldPrevious = this.previousNativeIds
     const oldOptions = this.configOptions
+    const oldPending = this.nativeReplayPending
+    const oldDirty = this.nativeContextDirty
     let candidateId
     try {
       signal.throwIfAborted()
-      const append = nativeCheckpointAppend(checkpoint)
+      // Validate the full retained surface and attachments before committing a binding.
+      await nativeReplayPrompt(this.session.deriveMessages(), null, this._imageResolver(signal))
       const cwd = this.launchPolicy.cwd
       const overlay = this._buildOverlay(cwd)
       const candidate = await conn.request('session/new', {
         cwd,
         mcpServers: overlay?.acpMcpServers ?? [],
-        _meta: { antigravity: { systemPrompt: { append } } },
       }, 30_000)
       if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) {
         throw new Error('AGY did not return a distinct rebind candidate')
@@ -1277,8 +1322,10 @@ export class AgyAcpAgent {
 
       this.nativeId = candidateId
       this.generation = oldGeneration + 1
-      this.appliedCompactionId = checkpoint.id
-      this.previousNativeIds = [...oldPrevious, { nativeId: oldId, generation: oldGeneration, compactionId: checkpoint.id }]
+      this.appliedCompactionId = checkpoint?.id ?? null
+      this.nativeReplayPending = true
+      this.nativeContextDirty = false
+      this.previousNativeIds = [...oldPrevious, { nativeId: oldId, generation: oldGeneration, compactionId: checkpoint?.id ?? null }]
       this.configOptions = options
       this._persistState()
       // Closing the old ACP handle does not delete its persisted conversation.
@@ -1289,27 +1336,33 @@ export class AgyAcpAgent {
       this.appliedCompactionId = oldCompactionId
       this.previousNativeIds = oldPrevious
       this.configOptions = oldOptions
+      this.nativeReplayPending = oldPending
+      this.nativeContextDirty = oldDirty
       if (candidateId) {
-        try { await conn.request('session/close', { sessionId: candidateId }, 3_000) } catch { /* disconnect */ }
+        try {
+          await conn.request('session/close', { sessionId: candidateId }, 3_000)
+          // This candidate was never prompted or committed. No authoritative
+          // history is stored in it. The storage helper validates the UUID.
+          await deleteConversation(this.config.acp.geminiDir || defaultGeminiDir(), candidateId, this.config.acp.appDataDir)
+        } catch { /* keep an unconfirmed candidate rather than deleting it */ }
       }
       throw await compactionFailure(error, engine, this, 'Compacted history could not be restored')
     }
   }
 
   _nativeHasRunningTasks() {
-    return inspectNativeBackgroundTasks(this.nativeId, this.config.acp.geminiDir).some((task) => task.status === 'running')
+    return inspectNativeBackgroundTasks(this.nativeId, { geminiDir: this.config.acp.geminiDir }).some((task) => ['running', 'stopping'].includes(task.status))
   }
 
   _compactionEngine() {
     return this._service('agentPresets')?.serviceFor?.(this, 'compaction') ?? this._service('compaction')
   }
 
-  async _considerDshCompaction(signal, { beforeTurn = false } = {}) {
+  async _considerDshCompaction(signal, { beforeTurn = false, trigger = 'pressure' } = {}) {
     if (!this.policy.compactor.enabled || signal.aborted || this.historyIncomplete ||
         this.pendingPermissions.size !== 0 || this.pendingQuestions.size !== 0) return
     const engine = this._compactionEngine()
-    if (!engine || engine.config?.auto === false || this._nativeHasRunningTasks() ||
-        this.acpCaps?._meta?.antigravity?.systemPrompt?.append !== true) return
+    if (!engine || typeof engine.compactIfNeeded !== 'function' || engine.config?.auto === false || this._nativeHasRunningTasks()) return
     try {
       const header = this.session.requestHeader?.()
       const selected = this._activeTurn?.selectedModel ?? this._selectedModel
@@ -1319,7 +1372,7 @@ export class AgyAcpAgent {
           ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}) }
         await engine.compactPressure(this, { ...header, config }, signal, true)
       } else {
-        await engine.compactIfNeeded(this, 'pressure', signal)
+        await engine.compactIfNeeded(this, trigger, signal)
       }
     } catch (error) {
       signal.throwIfAborted()
