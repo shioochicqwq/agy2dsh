@@ -9,9 +9,10 @@ export const PRODUCT_MODES = Object.freeze([
 ])
 
 /**
- * Opt-in only. The wrapper must provide the isolated auth/fixture context; the
- * test never finds, reads, copies or links a host OAuth file. A configured live
- * run and a local binary + mock run are deliberately separate.
+ * Opt-in only. The DSH HOME and workspace stay isolated. The wrapper normally
+ * also uses an independent AGY profile; the explicit Native-only exception
+ * permits standard AGY session/auth state writes with an authorized login.
+ * The test never reads, copies or links a host OAuth file.
  */
 export function requestedProductProbe(env = process.env) {
   const kind = env.AGY2DSH_PRODUCT_PROBE
@@ -34,8 +35,12 @@ export function requestedProductProbe(env = process.env) {
       modes.some((name) => !PRODUCT_MODES.includes(name))) {
     throw new Error('invalid product probe mode list')
   }
+  const existingLoginNativeOnly = env.AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY === '1'
+  if (existingLoginNativeOnly && (kind !== 'sonnet' || modes.length !== 1 || modes[0] !== 'agy-native')) {
+    throw new Error('existing AGY login is allowed only for a single Sonnet / AGY Native probe')
+  }
   return {
-    kind, wrapper, home, modes,
+    kind, wrapper, home, modes, existingLoginNativeOnly,
     model: kind === 'sonnet' ? 'claude-sonnet-5-5' : 'gemini-4-neon',
     marker: kind === 'sonnet' ? 'ACP_PRODUCT_OK' : 'MOCK_AGY_BYOK_OK',
   }
@@ -80,7 +85,10 @@ export async function runProductModelProbe(rpc, { config, sessions }) {
         .filter((x) => x.type === 'text').map((x) => x.text).join('').trim()
       markerMatched = wait.output?.truncated === false && content === config.marker
     } catch { /* Do not print wire responses, prompts, auth errors or output text. */ }
-    const entry = { mode, kind: config.kind, model: config.model, reason, markerMatched }
+    const entry = {
+      mode, kind: config.kind, model: config.model, reason, markerMatched,
+      ...(config.existingLoginNativeOnly ? { authScope: 'existing-login-native-only' } : {}),
+    }
     summaries.push(entry)
     console.log('DSH product model probe ' + JSON.stringify(entry))
     if (reason !== 'idle' || !markerMatched) {

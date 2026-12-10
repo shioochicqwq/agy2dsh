@@ -273,7 +273,9 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       // Verify creating sessions across all 3 Harness Groups over unmodified dsh-Go Typert Remote!
       const createdIds = []
       const sessionsForProbe = new Map()
-      for (const presetId of ['agy-native', 'standard', 'ptc', 'minimal', 'cordis', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2', 'agy-optimized-preview']) {
+      const presetsToCreate = productProbe?.existingLoginNativeOnly ? ['agy-native'] :
+        ['agy-native', 'standard', 'ptc', 'minimal', 'cordis', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2', 'agy-optimized-preview']
+      for (const presetId of presetsToCreate) {
         const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: presetId } })
         assert.equal(created.status, 200, `session/create ${presetId}: ${JSON.stringify(created.envelope)}`)
         assert.equal(created.envelope.type, 'server-response')

@@ -30,6 +30,14 @@ test('product probe requires explicit marked independent test profile and bounde
     }).modes, PRODUCT_MODES)
     assert.throws(() => requestedProductProbe({ ...env, AGY2DSH_PRODUCT_MODES: 'standard,standard' }), /invalid/)
     assert.throws(() => requestedProductProbe({ ...env, AGY2DSH_PRODUCT_MODES: 'agy-optimized-e2' }), /invalid/)
+    const reusedLogin = { ...env, AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY: '1' }
+    assert.equal(requestedProductProbe(reusedLogin).existingLoginNativeOnly, true)
+    for (const testEnv of [
+      { AGY2DSH_PRODUCT_PROBE: 'mock' }, { AGY2DSH_PRODUCT_MODES: 'standard' },
+      { AGY2DSH_PRODUCT_MODES: 'agy-optimized-preview' }, { AGY2DSH_PRODUCT_MODES: 'agy-native,ptc' },
+    ]) {
+      assert.throws(() => requestedProductProbe({ ...reusedLogin, ...testEnv }), /existing AGY login is allowed only/)
+    }
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
