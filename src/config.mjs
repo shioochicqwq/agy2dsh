@@ -98,6 +98,9 @@ export function normalizeConfig(raw = {}) {
     logDir: typeof rawAcp.logDir === 'string' && rawAcp.logDir.trim()
       ? rawAcp.logDir.trim()
       : undefined,
+    // Host-only opt-in for a dedicated, keyless, owner-operated Gemini gateway.
+    nativeStepEndpoint: typeof rawAcp.nativeStepEndpoint === 'string' && rawAcp.nativeStepEndpoint.trim()
+      ? rawAcp.nativeStepEndpoint.trim() : undefined,
     turnTimeoutMs: rawAcp.turnTimeoutMs === 0 || rawAcp.turnTimeoutMs === null
       ? 0
       : clampInt(rawAcp.turnTimeoutMs, DEFAULT_CONFIG.acp.turnTimeoutMs, 10_000, 86_400_000),

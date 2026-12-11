@@ -10,26 +10,33 @@ import { AgyAcpAgent } from '../../src/dsh-plugin/acp-agent.mjs'
 import { AgyStateStore } from '../../src/acp/state-store.mjs'
 import { createAgyLlmAdapter } from '../../src/dsh-plugin/llm-provider.mjs'
 import { normalizeConfig } from '../../src/config.mjs'
-import { openStepLoopback } from '../../src/acp/step-loopback.mjs'
+import { nativeReplayPrompt } from '../../src/dsh-plugin/native-checkpoint.mjs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 
-const [bin, serverScript = fileURLToPath(new URL('./agy-loopback-gemini.py', import.meta.url))] = process.argv.slice(2).filter(arg=>!['--tool-gate','--tool-handoff','--tool-cancel'].includes(arg)).map(p=>resolve(p))
-const handoff = process.argv.includes('--tool-handoff')
+const [bin, serverScript = fileURLToPath(new URL('./agy-loopback-gemini.py', import.meta.url))] = process.argv.slice(2).filter(arg=>!arg.startsWith('--')).map(p=>resolve(p))
+const overlap = process.argv.includes('--tool-overlap')
+const failCandidate = process.argv.includes('--handoff-failure')
+const cancelHandoff = process.argv.includes('--handoff-cancel')
+const multi = process.argv.includes('--handoff-multi')
+const handoff = failCandidate || cancelHandoff || multi || process.argv.includes('--tool-handoff')
 const toolCancel = process.argv.includes('--tool-cancel')
-const toolGate = handoff || toolCancel || process.argv.includes('--tool-gate')
+const toolGate = handoff || toolCancel || overlap || process.argv.includes('--tool-gate')
 if (!bin || !serverScript || !existsSync(bin) || !existsSync(serverScript) || process.platform !== 'linux') process.exit(2)
 const scratch = mkdtempSync(join(tmpdir(), 'agy2dsh-product-loopback-'))
 const marker = join(scratch, 'native-tool-finished')
 const started = join(scratch, 'native-tool-started')
-const approvedCommand = toolCancel
+const approvedCommand = overlap || handoff
+  ? `printf s >> ${started}; for i in $(seq 1 300); do if test -f ${join(scratch,'finish-task')}; then printf FIXTURE_NATIVE_OUTPUT; printf x >> ${marker}; exit 0; fi; sleep .05; done; exit 1`
+  : toolCancel
   ? `printf s >> ${started}; sleep 6; printf FIXTURE_NATIVE_OUTPUT; printf x >> ${marker}`
   : `sleep 3; printf FIXTURE_NATIVE_OUTPUT; printf x >> ${marker}`
 const toolSummary = 'Write the isolated native tool fixture marker after a short delay'
+const commands = multi ? [approvedCommand, approvedCommand.replace('FIXTURE_NATIVE_OUTPUT','FIXTURE_NATIVE_OUTPUT_2')] : [approvedCommand]
+const specs = commands.map(CommandLine => ({ CommandLine, toolSummary, WaitMsBeforeAsync: 5 }))
 const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', '12', ...(toolGate ? [
-  ...(handoff ? ['--handoff-dir', scratch] : ['--hold-dir', scratch]), '--fixture-tool', 'run_command', '--fixture-args', JSON.stringify({
-    CommandLine: approvedCommand, toolSummary, WaitMsBeforeAsync: 5,
-  }),
+  ...(handoff || overlap ? ['--handoff-dir', scratch] : []), ...(handoff ? [] : ['--hold-dir', scratch]),
+  ...(failCandidate ? ['--fail-candidate'] : []), '--fixture-tool', 'run_command', '--fixture-args', JSON.stringify(multi ? specs : specs[0]),
 ] : [])], {
   env: {PATH:'/usr/bin:/bin',HOME:scratch}, stdio: ['ignore','pipe','pipe'],
 })
@@ -55,14 +62,15 @@ try {
     writeFileSync(join(cfg,'settings.json'),JSON.stringify({modelProvider:'gemini'}))
     const wrapper=join(root,'fixture-agy')
     const blackhole='http://127.0.0.1:9'
-    const relay = handoff ? await openStepLoopback({ upstream: endpoint, fixture: true }) : undefined
     const env={HOME:home,PATH:'/usr/bin:/bin',ANTIGRAVITY_GEMINI_DIR:join(root,'state'),
-      GEMINI_API_KEY:'mock-only-not-a-real-account',GOOGLE_GEMINI_BASE_URL:relay?.origin ?? endpoint,
+      ...(!handoff ? { GEMINI_API_KEY:'mock-only-not-a-real-account',GOOGLE_GEMINI_BASE_URL:endpoint } : {}),
       HTTP_PROXY:blackhole,HTTPS_PROXY:blackhole,ALL_PROXY:blackhole,NO_PROXY:'127.0.0.1,localhost',
       http_proxy:blackhole,https_proxy:blackhole,all_proxy:blackhole,no_proxy:'127.0.0.1,localhost'}
-    writeFileSync(wrapper,'#!/bin/sh\nexec env -i '+Object.entries(env).map(([k,v])=>k+'='+quote(v)).join(' ')+' '+quote(bin)+' "$@"\n',{mode:0o700})
+    writeFileSync(wrapper,'#!/bin/sh\nexec env -i '+Object.entries(env).map(([k,v])=>k+'='+quote(v)).join(' ')+
+      (handoff ? ' GEMINI_API_KEY="$GEMINI_API_KEY" GOOGLE_GEMINI_BASE_URL="$GOOGLE_GEMINI_BASE_URL"' : '')+' '+quote(bin)+' "$@"\n',{mode:0o700})
     const raw={acp:{executable:wrapper,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'},
       compactor:{nativeAutoCompactOverride:''}}
+    if (handoff) raw.acp.nativeStepEndpoint = endpoint
     const text='Say MOCK_AGY_BYOK_OK only. Do not use tools.'
     let output=''
     try {
@@ -98,7 +106,7 @@ try {
             async *stream(options) {
               assert.equal(options.purpose, 'compaction')
               assert.equal(existsSync(join(scratch,'release')), false)
-              assert.equal(existsSync(marker), true)
+              assert.equal(existsSync(marker), false)
               sourceCalls++
               yield { type:'block-start', index:0, blockType:'text' }
               yield { type:'text-delta', index:0, text:'The user needs the already running fixture command result, without repeating it.' }
@@ -118,23 +126,23 @@ try {
         // one-shot approval. The normal agent policy/callback is not replaced.
         let approved = false
         const approval={request:async ({reason})=>{
-          if (typeof reason !== 'string' || !reason.includes(approvedCommand)) return 'rejected'
+          if (typeof reason !== 'string' || !commands.some(command => reason === command || reason.includes(command))) return 'rejected'
           approved = true
           return 'allowed-once'
         }}
-        let barrierMarker
         const agent=new AgyAcpAgent({ctx:{get:(key)=>toolGate&&key==='approval'?approval:ctx?.get(key)},session,config:normalizeConfig(raw),
-          stepBarrier: handoff ? () => {
-            // AGY first emits one title/preflight generation, then the prompted
-            // turn, then the generation that follows the native tool receipt.
-            // Hold that third one; the first two are forwarded untouched.
-            const gate = relay.holdNextGeneration({ after: 2 })
-            return { ...gate, reached: gate.reached.then(value => { if (value) barrierMarker = existsSync(marker); return value }), close: relay.close }
-          } : undefined,
           stateStore:new AgyStateStore(join(root,'state.json')),presetId:mode})
         try {
           agent.send(handoff ? 'Retained fixture input. '.repeat(550)+'Run the fixture command once and report the result.' :
             toolGate ? 'Run the fixture command once, then answer MOCK_AGY_BYOK_OK.' : text)
+          if (handoff) {
+            for (let i=0;i<200&&!existsSync(join(scratch,'candidate-pending'));i++) await delay(25)
+            assert.ok(existsSync(join(scratch,'candidate-pending')),'product candidate must infer while old task is pending')
+            assert.ok(existsSync(started))
+            assert.equal(existsSync(marker),false)
+            if (cancelHandoff) agent.cancel({kind:'user'})
+            else writeFileSync(join(scratch,'finish-task'),'')
+          }
           if (toolCancel) {
             for (let i=0;i<200&&!events.some(e=>e.type==='tool/call');i++) await delay(25)
             assert.ok(events.some(e=>e.type==='tool/call'),'the native command was not admitted')
@@ -155,6 +163,34 @@ try {
             assert.equal(existsSync(marker),false,'session/cancel must not be assumed to preserve a running native task')
             console.log('Native task cannot survive session/cancel (early handoff unsupported): PASS')
           }
+          if (overlap) {
+            for (let i=0;i<200&&(!existsSync(join(scratch,'reached'))||!existsSync(started));i++) await delay(25)
+            assert.ok(approved && existsSync(started) && existsSync(join(scratch,'reached')), 'old command and generation must be live')
+            const conn = agent.conn, old = agent.nativeId
+            const candidate = await conn.request('session/new',{cwd,mcpServers:[]},3000)
+            assert.notEqual(candidate.sessionId,old)
+            const early = await conn.request('session/prompt',{sessionId:candidate.sessionId,prompt:[{type:'text',text:'agy-acp/run_command: task is pending. Acknowledge the pending state.'}]},3000)
+            assert.equal(early.stopReason,'end_turn')
+            assert.equal(existsSync(marker),false,'candidate must complete while native command is still running')
+            assert.equal(events.some(e=>e.type==='turn/end'),false)
+            writeFileSync(join(scratch,'finish-task'),'')
+            for (let i=0;i<200&&!events.some(e=>e.type==='tool/result'&&e.data.meta?.agy?.rawOutput?.exit_code===0);i++) await delay(25)
+            const receipt = events.find(e=>e.type==='tool/result'&&e.data.meta?.agy?.rawOutput?.exit_code===0)
+            assert.match(receipt?.data.meta.agy.rawOutput.output ?? '',/FIXTURE_NATIVE_OUTPUT/)
+            assert.equal(readFileSync(join(scratch,'wire-call-id'),'utf8'),receipt.data.message.toolCallId)
+            const replay = await nativeReplayPrompt([receipt.data.message], {role:'user', content:[{type:'text',text:'agy-acp/run_command: historical result; do not rerun.'}]})
+            const done = await conn.request('session/prompt',{sessionId:candidate.sessionId,prompt:replay},3000)
+            assert.equal(done.stopReason,'end_turn')
+            assert.ok(existsSync(join(scratch,'candidate-result')))
+            assert.equal(readFileSync(started,'utf8'),'s')
+            assert.equal(readFileSync(marker,'utf8'),'x')
+            conn.notify('session/cancel',{sessionId:old})
+            await agent.whenIdle()
+            assert.equal(events.findLast(e=>e.type==='turn/end')?.data.reason.kind,'aborted')
+            assert.equal(existsSync(join(scratch,'release')),false)
+            console.log('Two sessions on one real ACP worker: candidate inferred before task release and received terminal output afterward: PASS')
+            continue
+          }
           if (toolGate && !handoff && !toolCancel) {
             for (let i=0;i<100&&!existsSync(join(scratch,'reached'));i++) await delay(50)
             assert.ok(existsSync(join(scratch,'reached')), 'generation did not reach the fixture gate')
@@ -168,11 +204,24 @@ try {
           }
           await agent.whenIdle()
           const recorded = session.snapshotEvents()
-          if (handoff) {
-            const reason = recorded.findLast(e=>e.type==='turn/end')?.data.reason
-            const message = reason?.error?.message ?? ''
-            if (reason?.kind !== 'completed') console.log(`Handoff error tag: ${message.replace(/[^A-Za-z0-9_.$ ():-]/g,'?').slice(0,120)}`)
-            if (reason?.kind !== 'completed') console.log(`Handoff diagnostic: summary=${sourceCalls}; candidate=${agent.generation}; events=${recorded.map(e=>e.type).join(',')}; code=${reason?.error?.code}; stage=${/surface|source|message/i.test(message)?'session':/retire|acknowledge/i.test(message)?'retire':/timeout/i.test(message)?'timeout':/token|meter|context/i.test(message)?'pricing':'other'}`)
+          if (failCandidate || cancelHandoff) {
+            const outcome = recorded.findLast(e=>e.type==='turn/end')?.data.reason.kind
+            if (failCandidate) console.log(`Candidate failure observation: rejected=${existsSync(join(scratch,'candidate-rejected'))}; outcome=${outcome}; generation=${agent.generation}`)
+            assert.equal(outcome,cancelHandoff?'aborted':'error')
+            assert.equal(sourceCalls,1)
+            assert.equal(agent.generation,1)
+            assert.equal(existsSync(marker),!cancelHandoff)
+            assert.equal(existsSync(join(scratch,'old-inference-forwarded')),false)
+            if (failCandidate) {
+              agent.send('FIXTURE_NEXT_TURN: recover from the saved checkpoint without running tools.')
+              await agent.whenIdle()
+              assert.equal(session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
+              assert.equal(agent.generation,2)
+              assert.equal(sourceCalls,1,'recovery must not summarize the committed checkpoint again')
+              assert.equal(readFileSync(marker,'utf8'),'x','recovery must not rerun the original command')
+            }
+            console.log(`${cancelHandoff?'User cancellation':'Candidate failure'} kept both inference and task ownership consistent: PASS`)
+            continue
           }
           output=recorded.filter(e=>e.type==='assistant/message')
             .flatMap(e=>e.data.message.content).filter(block=>block.type==='text').map(b=>b.text).join('')
@@ -184,9 +233,9 @@ try {
             assert.equal(recorded.filter(e=>e.type==='step/start').length,2,
               `summary=${sourceCalls}; successful=${recorded.filter(e=>e.type==='compaction/end'&&!e.data.error).length}; result=${recorded.filter(e=>e.type==='tool/result').map(e=>[e.data.name,e.data.meta?.agy?.name,typeof e.data.meta?.agy?.rawOutput?.exit_code,typeof e.data.meta?.agy?.rawOutput?.output].join('/')).join(',')}; oldForwarded=${existsSync(join(scratch,'old-inference-forwarded'))}`)
             assert.equal(recorded.filter(e=>e.type==='compaction/end'&&!e.data.error).length,1)
-            assert.equal(barrierMarker,false,'the native command must still be running when its next generation is held')
             const receipts=recorded.filter(e=>e.type==='tool/result'&&e.data.meta?.agy?.rawOutput?.exit_code!==undefined)
-            assert.equal(receipts.length,1,'exactly one real terminal native receipt')
+            assert.equal(receipts.length,commands.length,'one real terminal receipt per admitted native call')
+            assert.equal(new Set(receipts.map(e=>e.data.message.toolCallId)).size,commands.length)
             assert.equal(receipts[0].data.meta.agy.rawOutput.exit_code,0)
             assert.match(receipts[0].data.meta.agy.rawOutput.output,/FIXTURE_NATIVE_OUTPUT/)
             const notice=recorded.find(e=>e.type==='developer/message'&&e.data.message.source?.kind==='agy-native-handoff')
@@ -197,13 +246,22 @@ try {
             assert.notEqual(agent.nativeId,agent.previousNativeIds[0].nativeId)
             assert.ok(existsSync(join(scratch,'candidate-result')))
             assert.equal(existsSync(join(scratch,'old-inference-forwarded')),false)
-            assert.equal(readFileSync(marker,'utf8'),'x')
+            assert.equal(readFileSync(marker,'utf8'),'x'.repeat(commands.length))
+            assert.equal(readFileSync(started,'utf8'),'s'.repeat(commands.length))
             // The replay to the new ACP session is labelled history text, not a
             // fabricated functionResponse from the retired native call.
             assert.equal(existsSync(join(scratch,'candidate-function-response')),false)
+            const continuedId = agent.nativeId
+            agent.send('FIXTURE_NEXT_TURN: acknowledge without running tools.')
+            await agent.whenIdle()
+            assert.equal(session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
+            assert.equal(agent.nativeId,continuedId)
+            assert.equal(agent.generation,2)
+            assert.equal(sourceCalls,1)
+            assert.equal(readFileSync(marker,'utf8'),'x'.repeat(commands.length))
           }
           if (toolGate && !toolCancel) {
-            assert.equal(recorded.filter(e=>e.type==='tool/call').length,1)
+            assert.equal(recorded.filter(e=>e.type==='tool/call').length,commands.length)
             // Native jobs may include a completion notice as well as model
             // text. For this mode only the fixed marker is relevant.
             assert.match(output,/MOCK_AGY_BYOK_OK/)
@@ -215,12 +273,10 @@ try {
       console.log(mode+': PASS')
     } catch (error) {
       if (handoff && error instanceof assert.AssertionError) console.log(`Fixture assertion at line ${error.stack?.match(/real-agy-loopback-smoke\.mjs:(\d+):/)?.[1] ?? '?'} ${error.message.startsWith('summary=') ? error.message.split('\n')[0] : ''}`)
-      if (toolCancel) console.log(`Cancel fixture: ${error.message}; started=${existsSync(started)}; finished=${existsSync(marker)}`)
+      if (overlap) console.log(`Overlap fixture failed: ${error.code ?? error.name}; line=${error.stack?.match(/real-agy-loopback-smoke\.mjs:(\d+):/)?.[1] ?? '?'}`)
       if (toolGate) console.log(`Tool fixture: reached=${existsSync(join(scratch,'reached'))}; finished=${existsSync(marker)}`)
       console.log(mode+': NOT VERIFIED (marker or driver status)')
       process.exitCode=1
-    } finally {
-      await relay?.close()
     }
   }
   console.log('Mock matching HTTP requests: '+stderr.join('').split('\n').filter(l=>l.startsWith('{"method":"POST"')).length)

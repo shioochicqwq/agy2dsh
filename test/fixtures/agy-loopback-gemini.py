@@ -81,6 +81,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error_response(400, "FIXTURE_REQUEST_LIMIT")
         sse = parse_qs(uri.query).get("alt") == ["sse"]
         roundtripped = any("functionResponse" in part or "function_response" in part for part in parts)
+        if roundtripped and self.server.handoff_dir:
+            terminal = [part.get("functionResponse", part.get("function_response")) for part in contents[-1].get("parts", [])]
+            ids = [entry.get("id") for entry in terminal if isinstance(entry, dict) and entry.get("name") == "run_command"]
+            if ids and isinstance(ids[0], str):
+                (self.server.handoff_dir / "wire-call-id").write_text(ids[0])
         logged = {"method": "POST", "path": uri.path, "sse": sse, "bodyKeys": sorted(body),
                   "roles": [t.get("role") if t.get("role") in ("user", "model", "function") else "other" for t in contents],
                   "toolCount": len(declared), "functionResponse": roundtripped}
@@ -99,14 +104,21 @@ class Handler(BaseHTTPRequestHandler):
         handoff_dir = self.server.handoff_dir
         if handoff_dir and roundtripped:
             (handoff_dir / "old-inference-forwarded").touch()
-        handoff = handoff_dir and any("agy-acp/run_command" in part.get("text", "") for part in parts)
+        handoff = handoff_dir and any("agy-acp/run_command" in part.get("text", "") or "FIXTURE_NEXT_TURN" in part.get("text", "") for part in parts)
         if handoff:
+            pending = any('"status":"pending"' in part.get("text", "") for part in parts) and not any('"status":"completed"' in part.get("text", "") for part in parts)
+            if pending and not (handoff_dir / "finish-task").exists():
+                (handoff_dir / "candidate-pending").touch()
+            if pending and self.server.fail_candidate:
+                (handoff_dir / "candidate-rejected").touch()
+                return self.error_response(400, "FIXTURE_CANDIDATE_FAILURE")
             if roundtripped:
                 (handoff_dir / "candidate-function-response").touch()
             if not roundtripped and any("FIXTURE_NATIVE_OUTPUT" in part.get("text", "") for part in parts):
                 (handoff_dir / "candidate-result").touch()
         if fn and fn in declared and not roundtripped and not handoff:
-            chunks = [response({"functionCall": {"name": fn, "args": self.server.fixture_args}}, True)]
+            args = self.server.fixture_args if isinstance(self.server.fixture_args, list) else [self.server.fixture_args]
+            chunks = [response({"functionCall": {"name": fn, "args": arg}}, i == len(args) - 1) for i, arg in enumerate(args)]
         elif action == "streamGenerateContent":
             chunks = [response({"text": "MOCK_AGY_"}, False), response({"text": "BYOK_OK"}, True)]
         else:
@@ -130,10 +142,11 @@ def main():
     parser.add_argument("--max-requests", type=int, default=12)
     parser.add_argument("--hold-dir", type=Path, help="Private fixture directory for a tool-result generation gate")
     parser.add_argument("--handoff-dir", type=Path, help="Private fixture receipt directory")
+    parser.add_argument("--fail-candidate", action="store_true", help="Reject the candidate acknowledgement without retry")
     args = parser.parse_args()
     fixture_args = json.loads(args.fixture_args)
-    if not isinstance(fixture_args, dict):
-        parser.error("--fixture-args must be an object")
+    if not isinstance(fixture_args, dict) and not (isinstance(fixture_args, list) and fixture_args and all(isinstance(arg, dict) for arg in fixture_args)):
+        parser.error("--fixture-args must be an object or a non-empty array of objects")
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.max_requests = args.max_requests
         server.requests = 0
@@ -142,6 +155,7 @@ def main():
         server.fixture_args = fixture_args
         server.hold_dir = args.hold_dir
         server.handoff_dir = args.handoff_dir
+        server.fail_candidate = args.fail_candidate
         print("http://127.0.0.1:" + str(server.server_port), flush=True)
         server.serve_forever()
 

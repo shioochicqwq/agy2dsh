@@ -9,13 +9,58 @@ import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { normalizeConfig } from '../src/config.mjs'
 import { verifyNativeCheckpointBinary } from '../src/acp/agy-binary.mjs'
-import { openStepLoopback } from '../src/acp/step-loopback.mjs'
+import { LOCAL_GEMINI_MARKER, nativeGenerationCalls, openStepLoopback } from '../src/acp/step-loopback.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
 import { nativeCommandReceipt, nativeContinuationMessage } from '../src/dsh-plugin/native-checkpoint.mjs'
 
 const summary = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' },
   content: [{ type: 'text', text: 'DSH summary' }] }
 const retained = { role: 'assistant', content: [{ type: 'text', text: 'Retained tail' }] }
+
+test('generation ownership is a current tail call batch, never stale history or an ordinal', async () => {
+  const response = id => ({ functionResponse: { name: 'run_command', id, response: {} } })
+  const body = parts => JSON.stringify({ contents: [{ role: 'user', parts }] })
+  assert.deepEqual(nativeGenerationCalls({ contents: [{ parts: [response('old')] }, { parts: [{ text: 'title' }] }] }), [])
+  assert.deepEqual(nativeGenerationCalls(JSON.parse(body([response('one'), response('two')]))), ['one', 'two'])
+  assert.deepEqual(nativeGenerationCalls(JSON.parse(body([response('one'), response('one')]))), [])
+
+  const upstream = createServer(async (req, res) => {
+    assert.equal(req.headers['x-goog-api-key'], undefined)
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    res.end(Buffer.concat(chunks))
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const relay = await openStepLoopback({ upstream: `http://127.0.0.1:${upstream.address().port}`, ownerLocal: true })
+  const endpoint = `${relay.origin}/v1beta/models/fixture:generateContent`
+  const send = (payload, signal, marker = LOCAL_GEMINI_MARKER) => fetch(endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': marker }, body: payload, signal,
+  })
+  try {
+    const gate = relay.holdNextGeneration({ match: ids => ids.join(',') === 'one,two' })
+    const unrelated = body([response('foreign')])
+    assert.equal(await (await send(unrelated)).text(), unrelated)
+    assert.equal((await send(unrelated, undefined, 'not-the-sentinel')).status, 400)
+    const abort = new AbortController()
+    const old = send(body([response('one'), response('two')]), abort.signal)
+    const rejected = assert.rejects(old, { name: 'AbortError' })
+    assert.deepEqual(await gate.reached, ['one', 'two'])
+    assert.equal(gate.retire(), false)
+    gate.routeCandidate('fixture-private-candidate')
+    const candidate = body([{ text: 'fixture-private-candidate' }])
+    assert.equal(await (await send(candidate)).text(), candidate)
+    abort.abort()
+    await rejected
+    for (let i = 0; i < 40; i++) {
+      if (gate.retire()) return
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail('the old request should disconnect without being forwarded')
+  } finally {
+    await relay.close()
+    await new Promise(resolve => upstream.close(resolve))
+  }
+})
 
 test('explicit checkpoint copy is digest-pinned, does not replace the original, and leaves E2 alone', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-checkpoint-bin-'))
@@ -183,7 +228,7 @@ test('generation barrier skips preamble generations and retires only after the h
   }
 })
 
-test('native handoff accepts only one real terminal run_command receipt and labels it as history', () => {
+test('native handoff selects each uniquely identified terminal run_command receipt and labels it as history', () => {
   const call = { type: 'tool/call', data: { callId: 'call-1', name: 'bash' } }
   const result = (toolCallId, meta) => ({ type: 'tool/result', data: { message: { toolCallId, role: 'tool' }, ...(meta ? { meta } : {}) } })
   const terminal = { agy: { name: 'run_command', rawOutput: { exit_code: 0, output: 'FIXTURE_NATIVE_OUTPUT' } } }
@@ -195,7 +240,10 @@ test('native handoff accepts only one real terminal run_command receipt and labe
   assert.equal(nativeCommandReceipt([{ type: 'tool/call', data: { callId: 'call-1', name: 'read' } }, result('call-1', terminal)], 0, 'call-1'), undefined,
     'only the verified bash path is accepted')
   assert.equal(nativeCommandReceipt([call, call, result('call-1', terminal)], 0, 'call-1'), undefined,
-    'multiple admitted calls are not this shape')
+    'the same call ID must not be admitted twice')
+  const otherCall = { type: 'tool/call', data: { callId: 'call-2', name: 'bash' } }
+  const batch = [call, otherCall, result('call-2', terminal), result('call-1', terminal)]
+  assert.deepEqual(batch.slice(0, 2).map(event => nativeCommandReceipt(batch, 0, event.data.callId)?.id), ['call-1', 'call-2'])
   assert.equal(nativeCommandReceipt([call, result('call-1', { agy: { name: 'run_command', rawOutput: { exit_code: 0, output: 'x'.repeat(32_769) } } })], 0, 'call-1'),
     undefined, 'oversized output is not projected into the continuation note')
   const note = nativeContinuationMessage({ id: 'call-1', exitCode: 0, output: 'FIXTURE_NATIVE_OUTPUT' }, 'msg-1')

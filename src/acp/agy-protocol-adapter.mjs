@@ -889,7 +889,7 @@ export function formatSessionStatsResponse(s) {
 // ── Read-only Native Background Task Inspector (graceful empty fallback) ──
 const NATIVE_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
 
-export function inspectNativeBackgroundTasks(nativeId, { geminiDir, strict = false } = {}) {
+export function inspectNativeBackgroundTasks(nativeId, { geminiDir, appDataDir = 'antigravity-cli', strict = false } = {}) {
 	const incomplete = () => {
 		if (strict) throw new Error('AGY background task state is unreadable; cannot safely move this session');
 		return [];
@@ -897,7 +897,9 @@ export function inspectNativeBackgroundTasks(nativeId, { geminiDir, strict = fal
 	if (typeof nativeId !== 'string' || !NATIVE_ID_PATTERN.test(nativeId)) return incomplete();
 	const root = geminiDir || join(homedir(), '.gemini');
 	if (!isAbsolute(root)) return incomplete();
-	const tasksDir = join(root, 'antigravity-cli', 'brain', nativeId, '.system_generated', 'tasks');
+  const tasksDir = isAbsolute(appDataDir)
+    ? join(appDataDir, 'brain', nativeId, '.system_generated', 'tasks')
+    : join(root, appDataDir, 'brain', nativeId, '.system_generated', 'tasks');
 	const jobs = [];
 	let entries;
 	try {
