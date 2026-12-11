@@ -111,13 +111,18 @@ compactor:
 ### 轮内压缩：交接执行器，不改写模型请求
 
 - **DSH Native（包括 Standard）**：由 alpha.3 的 `BasicCompactionEngine` 监听 `agent/pre-step`，在 DSH 已提交工具结果、准备下一步时压缩。[同轮回归](test/dsh-ecosystem-compat.test.mjs)用真实 DSH 引擎和 token meter、隔离的摘要 fixture 路由及 ACP/MCP 测试 worker，验证主 ACP prompt 仍停在工具挂起点时只调用一次摘要；主桥接根据改写后的 DSH 历史旋转 ACP 会话，保留工具结果并继续**同一个 DSH turn**。它没有改写 AGY 的 HTTP 请求，也不证明同 profile 的第二个 AGY 进程能绕开 presence lock。
-- **AGY Native / Preview**：[`openStepLoopback`](src/acp/step-loopback.mjs) 仅实现生成请求的屏障：请求到达时不读或改写 `contents`，也不向上游发送；回滚会释放原请求一次。关闭屏障不会伪造响应；正常交接必须先确认旧 prompt 已退出，再关闭 listener。模型发现及 `countTokens` 不受屏障影响，SSE 和上游错误原样转发，不重试。该 listener **未接入主 worker**，只接受明确指定的本机 Gemini 兼容端点，不代理 OAuth 或携带凭证的请求。
+- **AGY Native / Preview（可选注入的轮内交接）**：[`openStepLoopback`](src/acp/step-loopback.mjs) 只实现生成请求的屏障：请求到达时不读或改写 `contents`，也不向上游发送；回滚会释放原请求一次。它只接受明确指定的本机 Gemini 兼容端点，不代理 OAuth 或携带凭证的请求；模型发现及 `countTokens` 不受影响，SSE 和上游错误原样转发，不重试。[`_continueAtGeneration`](src/dsh-plugin/acp-agent.mjs) 通过构造参数 `stepBarrier` 显式注入，**默认 worker 不注入**，也没有持续请求体改写。若 owner 在隔离回环上注入屏障，流程是：暂停旧会话的后续生成 → 等本轮**一个**已批准的 `run_command` 产生真实终态 ACP 结果（稳定 `toolCallId`，后台任务已排空）→ 用候选 ACP 会话准备交接 → 调用当前 preset **已有的** `compactIfNeeded('pressure')` 一次（摘要必须走已验证独立的非 AGY 路由）→ 用现有 replay 编码把压缩后的 DSH 历史与一条 `agy-native-handoff` 开发者消息送入候选会话 → 取消并确认旧 prompt 退出、退役屏障、关闭旧会话 → 在**同一个 DSH turn** 里由候选会话继续推理。工具结果在 replay 中是带 `id`/`name` 的 `<tool_result>` 历史文本，不是新会话的 `functionResponse`；工具不会重放，调用 ID 保持 DSH 记录的稳定值。
 
-**原生工具的最小安全替代：**AGY 1.5.28 的 ACP `session/prompt` 跨整个 turn，`session/update` 只是通知，`session/cancel` 取消整个 turn，不是「停止推理、保留工具」。[`agy-acp.mjs`](src/acp/agy-acp.mjs) 的 stdio 客户端也没有逐步 ACK；后台任务文件是只读快照，不是所有权/完成协议。故生产路径不在旧请求上启动压缩，不伪造错误来触发重试或靠取消旧工具推进。等正常 turn 结束才走现有 rebind；有运行中或状态不可读的已知任务时保留旧会话，候选准备后再检查一次，无法确认则报告失败，不发送新 prompt。已提交摘要优先用于交接，不重复生成。不会把旧 AGY 会话的 `functionResponse` 当作新会话能接管的原生调用。
+**原生工具的最小安全替代：**AGY 1.5.28 的 ACP `session/prompt` 跨整个 turn，`session/update` 只是通知，[`agy-acp.mjs`](src/acp/agy-acp.mjs) 的 stdio 客户端也没有逐步 ACK；后台任务文件只作只读状态快照，不是所有权/完成协议。因此交接**只在真实终态结果已经到达后**推进，不伪造错误来触发重试，也不靠取消旧工具来“暂停”。已验证 `session/cancel` 会终止仍运行的原生命令（见下）；在终态结果到达前让新会话接管，需要上游提供不取消工具的 prompt 退役/租约，本仓库没有该接口，也不声称已支持。旧会话暂停期间不设额外的固定秒数：由 hold 住的生成请求、用户取消和已配置的 ACP prompt 超时共同限定，因此真实任务可以继续运行到终态。出现多个调用、非 `bash` 工具、启动态/无 `exit_code` 的 receipt、输出超过 32 KiB、或任务状态不可读时，释放原请求并回退到原来的 prompt 与轮次边界 rebind；已提交摘要不重复生成，不把旧 `functionResponse` 当作新会话能接管的原生调用。
 
-**实测范围：**Linux x86-64 原版 AGY 1.5.28 + [现有 Gemini fixture](test/fixtures/real-agy-loopback-smoke.mjs) 的 `--tool-gate`：该本地端点收到携带原生工具结果的后续生成后暂不响应；只获一次批准的后台命令在等待期间写入了 marker，此时 ACP turn 尚未结束。释放后同一 ACP turn 正常结束，仅记录一次工具调用。这个测试证实等待 HTTP 响应不会阻塞该后台任务；它未验证取消后仍能运行、任务归属可迁移、或新会话能接管旧工具。fixture 已收到该 HTTP 请求，和 relay 测试验证的「未发往上游」是两个不同断言。没有调用线上模型。
+**实测范围（全部为本地 fixture，没有调用线上模型）：**Linux x86-64 原版 AGY 1.5.28 + [现有 Gemini fixture](test/fixtures/real-agy-loopback-smoke.mjs)：
+- `--tool-gate`：本地端点收到携带原生工具结果的后续生成后暂不响应；只获一次批准的后台命令在等待期间写入 marker，ACP turn 尚未结束；释放后同一 turn 正常结束，仅一次工具调用。证明等待 HTTP 响应不阻塞该后台任务。
+- `--tool-handoff`：先让旧会话在命令仍运行（marker 尚不存在）时挂起其下一次生成；真实 `run_command` 终态经 ACP `tool_call_update` 到达后，只调用一次摘要（fixture 记录 `sourceCalls=1`），候选 ACP 会话收到压缩历史并可继续，旧推理没有被转发（`old-inference-forwarded` 不存在）、候选请求不含 `functionResponse`、命令只执行一次（marker 内容为单个 `x`），整个交接仍在同一个 DSH turn 内（1 个 `turn/start`、2 个 `step/start`、1 个成功 `compaction/end`）。
+- `--tool-cancel`：在命令已启动后调用 `session/cancel`，命令在 8 秒观察窗内没有写出 marker，ACP 只得到中断结果。该实测失败说明「取消旧 prompt 但让原生任务继续」不受支持，因此交接必须等真实终态，不能提前迁移。
 
-**仍需 AGY 提供的接口：**可撤销的生成前租约，绑定 `(worker, session, prompt, step)`，能原子阻止后续推理并让原生工具继续；再提供稳定任务 ID、可验证的最终结果/排空标记，以及不取消工具的 prompt 退役确认。得到这些契约后才可在屏障内运行同一 preset 的公开 `compactIfNeeded`，使用已验证独立的摘要路由，并用现有 replay/rebind 从已提交 DSH 历史继续。若候选在确认切换前失败，释放原请求；若 DSH 已提交但原生交接失败，保留 checkpoint 并显式报告，不把未经对账的旧历史伪装成成功。DSH Native 不依赖该 ACP 扩展：工具由 DSH 管理，已提交的结果按稳定 ID 作为带标签的历史重放；先验证 replay 再退役挂起的 MCP prompt，不直接重放工具或改写模型请求。
+fixture 已收到这些 HTTP 请求，和 relay 测试验证的「未发往上游」是两个不同断言。上述结果只覆盖本机原版 AGY + fixture；没有对线上模型、真实用户 profile 或生产 worker 做验收。
+
+**仍需 AGY 提供的接口：**绑定 `(worker, session, prompt, step)` 的生成前租约，能原子阻止后续推理而让原生工具继续；稳定任务 ID 与可查询的终态/排空标记；以及**不取消工具**的 prompt 退役确认。得到这些契约前，本实现只在真实终态到达后交接，且不把 loopback 屏障当作原生跨会话 API。若候选在确认切换前失败，释放原请求；若 DSH 已提交但原生交接失败，保留 checkpoint 并显式报告，不把未经对账的旧历史伪装成成功。DSH Native 不依赖该 ACP 扩展：工具由 DSH 管理，已提交的结果按稳定 ID 作为带标签的历史重放；先验证 replay 再退役挂起的 MCP prompt，不直接重放工具或改写模型请求。
 
 ### 工具渐进披露与回退策略（AGY 1.5.26 原生单通道 + 1.5.25 回退）
 - **默认模式（`acp.progressiveDisclosure: 'native'`, `acp.mcpChannelMode: 'auto'`）**：

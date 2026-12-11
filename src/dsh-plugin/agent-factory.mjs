@@ -67,6 +67,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
   nativeReady = Promise.resolve(),
   stateStore,
   connect = openAgyAcp,
+  stepBarrier,
   emitAgentEvent,
 } = {}) {
   const config = resolveSharedConfig(ctx, rawConfig)
@@ -106,6 +107,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
       stateStore: store,
       presetId,
       connect,
+      stepBarrier,
       emitAgentEvent: (ev, payload) => emitEvent(ev, payload),
       emitAssistantStream: (payload) => emitEvent('agent/assistant-stream', payload),
     })

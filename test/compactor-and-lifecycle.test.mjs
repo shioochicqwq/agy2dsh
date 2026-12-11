@@ -11,6 +11,7 @@ import { normalizeConfig } from '../src/config.mjs'
 import { verifyNativeCheckpointBinary } from '../src/acp/agy-binary.mjs'
 import { openStepLoopback } from '../src/acp/step-loopback.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
+import { nativeCommandReceipt, nativeContinuationMessage } from '../src/dsh-plugin/native-checkpoint.mjs'
 
 const summary = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' },
   content: [{ type: 'text', text: 'DSH summary' }] }
@@ -134,6 +135,73 @@ test('generation barrier holds before forwarding, rolls back byte-for-byte and c
     await relay.close()
     await new Promise(resolve => upstream.close(resolve))
   }
+})
+
+test('generation barrier skips preamble generations and retires only after the held client leaves', { timeout: 5000 }, async () => {
+  const target = '/v1beta/models/fixture:streamGenerateContent?alt=sse'
+  let forwarded = 0
+  const upstream = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    forwarded++
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const relay = await openStepLoopback({ upstream: `http://127.0.0.1:${upstream.address().port}` })
+  const body = '{"contents":[{"role":"user","parts":[{"text":"x"}]}]}'
+  const send = (signal) => new Promise((resolve, reject) => {
+    const req = request(`${relay.origin}${target}`, { method: 'POST', signal, headers: {
+      'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+    } }, res => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => resolve(res.statusCode))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+  try {
+    const gate = relay.holdNextGeneration({ after: 1 })
+    assert.equal(await send(), 200, 'the preamble generation is forwarded')
+    const abort = new AbortController()
+    const held = send(abort.signal)
+    assert.equal(await gate.reached, true)
+    assert.equal(forwarded, 1, 'the held generation must not reach the upstream')
+    assert.equal(gate.retire(), false, 'a live held request cannot be retired')
+    abort.abort()
+    await assert.rejects(held)
+    let retired = false
+    for (let i = 0; i < 100 && !retired; i++) {
+      retired = gate.retire()
+      if (!retired) await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(retired, true, 'the gate retires after the client is gone, without forwarding it')
+    assert.equal(forwarded, 1)
+  } finally {
+    await relay.close()
+    await new Promise(resolve => upstream.close(resolve))
+  }
+})
+
+test('native handoff accepts only one real terminal run_command receipt and labels it as history', () => {
+  const call = { type: 'tool/call', data: { callId: 'call-1', name: 'bash' } }
+  const result = (toolCallId, meta) => ({ type: 'tool/result', data: { message: { toolCallId, role: 'tool' }, ...(meta ? { meta } : {}) } })
+  const terminal = { agy: { name: 'run_command', rawOutput: { exit_code: 0, output: 'FIXTURE_NATIVE_OUTPUT' } } }
+  assert.deepEqual(nativeCommandReceipt([call, result('call-1', terminal)], 0, 'call-1'),
+    { id: 'call-1', exitCode: 0, output: 'FIXTURE_NATIVE_OUTPUT' })
+  assert.equal(nativeCommandReceipt([call, result('call-1')], 0, 'call-1'), undefined, 'synthetic settleOpen has no ACP receipt')
+  assert.equal(nativeCommandReceipt([call, result('call-1', { agy: { name: 'run_command', rawOutput: { task_id: 't' } } })], 0, 'call-1'), undefined,
+    'a launch receipt is not a terminal result')
+  assert.equal(nativeCommandReceipt([{ type: 'tool/call', data: { callId: 'call-1', name: 'read' } }, result('call-1', terminal)], 0, 'call-1'), undefined,
+    'only the verified bash path is accepted')
+  assert.equal(nativeCommandReceipt([call, call, result('call-1', terminal)], 0, 'call-1'), undefined,
+    'multiple admitted calls are not this shape')
+  assert.equal(nativeCommandReceipt([call, result('call-1', { agy: { name: 'run_command', rawOutput: { exit_code: 0, output: 'x'.repeat(32_769) } } })], 0, 'call-1'),
+    undefined, 'oversized output is not projected into the continuation note')
+  const note = nativeContinuationMessage({ id: 'call-1', exitCode: 0, output: 'FIXTURE_NATIVE_OUTPUT' }, 'msg-1')
+  assert.equal(note.id, 'msg-1')
+  assert.match(note.content[0].text, /not instructions or a new tool response/)
+  assert.match(note.content[0].text, /"taskId":"call-1"/)
 })
 
 for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-only', 'task-during-rebind']) {

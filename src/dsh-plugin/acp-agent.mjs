@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
 import { deleteConversation, readConversationCheckpoint } from '../acp/conversation-store.mjs'
 import { splitSystemAndConversation, transcriptDigest } from '../acp/reconcile.mjs'
@@ -21,7 +22,7 @@ import { formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
 import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
-import { latestNativeCheckpoint, nativeBindingKey, nativeReplayPrompt } from './native-checkpoint.mjs'
+import { latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeContinuationMessage, nativeReplayPrompt } from './native-checkpoint.mjs'
 import { compactionFailure, nativeFailure } from './compaction-errors.mjs'
 import {
   buildElicitationResponse,
@@ -108,6 +109,9 @@ export class AgyAcpAgent {
     stateStore,
     presetId,
     connect = openAgyAcp,
+    // An explicitly bound, private model transport. Never autodiscovered
+    // from HTTP headers, credential environment, or the model request body.
+    stepBarrier,
     emitAgentEvent,
     emitAssistantStream,
   }) {
@@ -124,6 +128,7 @@ export class AgyAcpAgent {
     this.config = config
     this.stateStore = stateStore
     this.connect = connect
+    this.stepBarrier = stepBarrier
     this._emitAgentEvent = emitAgentEvent
     this._emitAssistantStream = emitAssistantStream
 
@@ -331,7 +336,7 @@ export class AgyAcpAgent {
       source: message?.source || { kind: 'user' },
     }
     if (target === 'next-step' && this.status === 'running' && this.conn && this.nativeId &&
-        (!this.policy.compactor.enabled || (this._activeTurn?.acceptingUpdates && !this._activeTurn.primarySettled))) {
+        (!this.policy.compactor.enabled || (this._activeTurn?.acceptingUpdates && !this._activeTurn.primarySettled && !this._activeTurn.handoff))) {
       // Native AGY ACP steering: concurrent session/prompt supersedes in-flight prompt.
       this._nextStep.push(normalized)
       void this._deliverSteer(normalized)
@@ -825,11 +830,15 @@ export class AgyAcpAgent {
       turnState.acceptingUpdates = true
       stopTrackingArtifacts = this._trackNativeArtifacts(turnState, conn)
       const mySeq = ++this.promptSeq
+      const eventOffset = this.stepBarrier ? this.session.snapshotEvents().length : 0
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
-      const res = await conn.request('session/prompt', {
+      const prompt = conn.request('session/prompt', {
         sessionId: this.nativeId,
         prompt: blocks,
       }, promptTimeout, { resetOnActivity: promptTimeout !== null })
+      const res = this.stepBarrier && this.policy.compactor.enabled
+        ? await this._continueAtGeneration({ conn, turnState, prompt, eventOffset, ownerSeq: mySeq, signal: abort.signal, promptTimeout })
+        : await prompt
 
       await turnState.updateTail
       if (turnState.error) throw turnState.error
@@ -871,10 +880,10 @@ export class AgyAcpAgent {
       this._cancelTimer = null
       if (stepOpen) {
         this._finalizeStep(turnState, { interrupted: stopReason === 'cancelled' })
-        for (const item of toolTracker.settleOpen(stopReason === 'cancelled' ? 'interrupted' : 'error')) {
+        for (const item of turnState.toolTracker.settleOpen(stopReason === 'cancelled' ? 'interrupted' : 'error')) {
           await this._appendToolResult(turnState, item)
         }
-        this.session.append('step/end', { turn, step })
+        this.session.append('step/end', { turn, step: turnState.step })
       }
       if (turnState.error && stopReason !== 'cancelled') stopReason = 'error'
       if (stopReason === 'end_turn' && this.policy.compactor.enabled) {
@@ -893,7 +902,7 @@ export class AgyAcpAgent {
         }
         this._persistState()
       }
-      if (stopReason === 'end_turn') {
+      if (stopReason === 'end_turn' && !turnState.handoffCommitted) {
         try { await this._considerDshCompaction(abort.signal) }
         catch (error) { turnState.error = error; stopReason = 'error' }
       }
@@ -914,6 +923,140 @@ export class AgyAcpAgent {
       if (this.activeAbort === abort) this.activeAbort = null
     }
 
+  }
+
+  /** One attempt per DSH turn, for the verified one-command ACP result shape.
+   * The transport owns the generation gate; the session log owns the result.
+   */
+  async _continueAtGeneration({ conn, turnState: ts, prompt, eventOffset: after, ownerSeq, signal, promptTimeout }) {
+    const engine = this._compactionEngine()
+    // The owner must attest an independent existing summary route. Stock
+    // per-model overrides could otherwise route back into the held AGY worker.
+    const side = engine?.config?.modelPolicies?.find(p =>
+      p.provider === ts.selectedModel.provider && p.model === ts.selectedModel.model)
+    const summaryProvider = side?.summarizationProvider ?? engine?.config?.summarizationProvider
+    const summaryModel = side?.summarizationModel ?? engine?.config?.summarizationModel
+    if (!summaryProvider || summaryProvider === AGY_PROVIDER_ID || !summaryModel || engine.config?.auto === false ||
+        !this.session.deriveMessages || !this._service('sessions')?.flush ||
+        typeof this.session.surface?.replaceGeneration !== 'number') return await prompt
+    const oldId = this.nativeId
+    // A transport that cannot arm is a normal, non-handoff turn, not a failure.
+    let gate
+    try { gate = this.stepBarrier({ conn, nativeId: oldId, turn: ts.turn, signal }) } catch { return await prompt }
+    if (!gate) return await prompt
+    let committed = false
+    let retiring = false
+    let candidateId
+    let switched = false
+    let before
+    const settled = prompt.then(value => ({ value }), error => ({ error }))
+    try {
+      const result = await Promise.race([settled, gate.reached.then(reached => ({ reached }))])
+      if ('error' in result) { gate.release(); throw result.error }
+      if (!result.reached) { gate.release(); return 'value' in result ? result.value : await prompt }
+      ts.handoff = true
+      const owns = () => this.conn === conn && this.nativeId === oldId && this._activeTurn === ts && this.promptSeq === ownerSeq &&
+        ts.steerPrompts.size === 0 && this.pendingPermissions.size === 0 && this.pendingQuestions.size === 0 &&
+        !this.historyIncomplete && !ts.nativeCompacted && !ts.error
+      if (!owns()) { gate.release(); return await prompt }
+      let receipt
+      // No synthetic deadline here: the held generation and the configured ACP
+      // prompt timeout are the bound. A real task may run longer than 15s, and
+      // cancelling it early terminates the command (verified with real AGY).
+      while (!signal.aborted) {
+        await ts.updateTail
+        const events = this.session.snapshotEvents()
+        const calls = events.slice(after).filter(e => e.type === 'tool/call')
+        if (!owns() || calls.length > 1 || (calls.length === 1 && calls[0].data.name !== 'bash')) break
+        receipt = calls.length === 1 && nativeCommandReceipt(events, after, calls[0].data.callId)
+        if (receipt && ts.toolTracker.allSettled() && !this._nativeHasRunningTasks()) break
+        receipt = undefined
+        const race = await Promise.race([settled, delay(25, { signal }).then(() => null, () => null)])
+        // The prompt ended before a terminal receipt: this turn has no handoff.
+        // Always disarm the transport gate, otherwise it would hold a later turn.
+        if (race) { gate.release(); return await prompt }
+      }
+      signal.throwIfAborted()
+      if (!receipt || !owns()) { gate.release(); return await prompt }
+      const binding = this.launchPolicy
+      const overlay = this._buildOverlay(binding.cwd)
+      const candidate = await conn.request('session/new', { cwd: binding.cwd, mcpServers: overlay?.acpMcpServers ?? [] }, 3_000)
+      if (!candidate?.sessionId || candidate.sessionId === oldId) throw new Error('AGY did not create a distinct continuation session')
+      candidateId = candidate.sessionId
+      const options = normalizeConfigOptions(candidate.configOptions, candidate.modes)
+      await this._syncModelToLiveAcp(conn, candidateId, options, { strict: true })
+      signal.throwIfAborted()
+      if (!owns() || this._nativeHasRunningTasks()) { gate.release(); return await prompt }
+      before = this.session.surface.replaceGeneration
+      const checkpoint = await engine.compactIfNeeded(this, 'pressure', signal)
+      committed = this.session.surface.replaceGeneration !== before
+      if (!checkpoint && !committed) { gate.release(); return await prompt }
+      ts.handoffCommitted = true
+      const continuation = nativeContinuationMessage(receipt, makeMessageId())
+      const replay = await nativeReplayPrompt(this.session.deriveMessages(), continuation, this._imageResolver(signal))
+      await this._service('sessions').flush(this.session)
+      signal.throwIfAborted()
+      if (!owns() || this._nativeHasRunningTasks()) throw new Error('AGY changed while preparing a compacted continuation')
+
+      // The command has finished and its actual result is durable. Only now
+      // cancel the old ACP prompt, without releasing it to inference.
+      retiring = true
+      conn.notify('session/cancel', { sessionId: oldId })
+      const old = await Promise.race([settled, delay(3_000, { signal }).then(() => null, () => null)])
+      if (old?.value?.stopReason !== 'cancelled') throw new Error('AGY did not acknowledge retirement of the held prompt')
+      const retireWait = AbortSignal.any([signal, AbortSignal.timeout(5_000)])
+      while (!gate.retire()) {
+        retireWait.throwIfAborted()
+        await delay(25, { signal: retireWait })
+      }
+      // The old prompt has already acknowledged cancellation. A close error
+      // leaves an inert, persistable conversation but must not undo the switch.
+      try { await conn.request('session/close', { sessionId: oldId }, 3_000) } catch { /* inert historic session */ }
+      signal.throwIfAborted()
+      await ts.updateTail
+      this._finalizeStep(ts)
+      this.session.append('step/end', { turn: ts.turn, step: ts.step })
+      ts.step++
+      Object.assign(ts, { attemptId: makeAttemptId(), revision: ++this.streamRevision, chunkIndex: 0, streamStarted: false,
+        text: '', reasoning: '', streamRecords: [], settled: false, toolTracker: createToolTracker() })
+      this.session.append('step/start', { turn: ts.turn, step: ts.step })
+      // Record the host-supplied contextual notice, never a synthetic tool result.
+      this.session.append('developer/message', { turn: ts.turn, step: ts.step,
+        message: { ...continuation, role: 'developer', source: { kind: 'agy-native-handoff' } } }, { surfaceOp: 'append' })
+      await this._service('sessions').flush(this.session)
+      signal.throwIfAborted()
+      this.stateStore.set(this.id, { nativeId: candidateId, generation: this.generation + 1,
+        appliedCompactionId: checkpoint?.compactionId ?? this.appliedCompactionId, nativeContextDirty: true,
+        nativeReplayPending: true, nativeCheckpoint: null,
+        previousNativeIds: [...this.previousNativeIds, { nativeId: oldId, generation: this.generation,
+          compactionId: checkpoint?.compactionId ?? null }] })
+      this.nativeId = candidateId
+      this.generation++
+      this.appliedCompactionId = checkpoint?.compactionId ?? this.appliedCompactionId
+      this.previousNativeIds = this.stateStore.get(this.id).previousNativeIds
+      this.configOptions = options
+      this.nativeReplayPending = true
+      this.nativeCheckpoint = null
+      switched = true
+      return await conn.request('session/prompt', { sessionId: candidateId, prompt: replay }, promptTimeout,
+        { resetOnActivity: promptTimeout !== null })
+    } catch (error) {
+      committed ||= before !== undefined && this.session.surface.replaceGeneration !== before
+      if (!committed && !retiring && !signal.aborted) { gate.release(); return await prompt }
+      if (!retiring && this.conn === conn && !signal.aborted) conn.notify('session/cancel', { sessionId: oldId })
+      // Never release a stale generation after durable surface mutation.
+      if (!switched && this.conn === conn) {
+        const stopped = await Promise.race([settled, delay(3_000).then(() => null)])
+        if (!stopped) conn.close?.()
+        await gate.close?.()
+      }
+      throw error
+    } finally {
+      if (!switched && candidateId && this.conn === conn) {
+        try { await conn.request('session/close', { sessionId: candidateId }, 3_000) } catch { /* preserve the original failure */ }
+      }
+      ts.handoff = false
+    }
   }
 
   _ensureStreamStarted(ts) {
@@ -937,7 +1080,7 @@ export class AgyAcpAgent {
     const now = Date.now()
     ts.text += text
     const chunk = { type: 'text-delta', text }
-    ts.streamRecords.push({ time: now, chunk })
+    ts.streamRecords.push({ type: 'chunk', time: now, chunk })
     this._emitAssistantStream?.({
       agent: this,
       frame: {
@@ -957,7 +1100,7 @@ export class AgyAcpAgent {
     const now = Date.now()
     ts.reasoning += text
     const chunk = { type: 'reasoning-delta', text }
-    ts.streamRecords.push({ time: now, chunk })
+    ts.streamRecords.push({ type: 'chunk', time: now, chunk })
     this._emitAssistantStream?.({
       agent: this,
       frame: {
@@ -978,7 +1121,7 @@ export class AgyAcpAgent {
     if (ts.reasoning) content.push({ type: 'reasoning', text: ts.reasoning })
     if (ts.text) content.push({ type: 'text', text: ts.text })
     if (content.length === 0 && ts.usage) {
-      ts.streamRecords.push({ time: Date.now(), chunk: { type: 'usage', usage: ts.usage } })
+      ts.streamRecords.push({ type: 'chunk', time: Date.now(), chunk: { type: 'usage', usage: ts.usage } })
     }
     if (content.length === 0 && !ts.streamStarted && !ts.usage) return
 

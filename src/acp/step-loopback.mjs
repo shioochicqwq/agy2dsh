@@ -18,7 +18,7 @@ function relayHeaders(headers) {
  * listener on disposal. Arming only holds HTTP; it does not prove that ACP
  * has settled tools or can retire the old prompt without cancelling them.
  */
-export async function openStepLoopback({ upstream }) {
+export async function openStepLoopback({ upstream, fixture = false }) {
   const origin = new URL(upstream)
   if (origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1' || !origin.port ||
       origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password) {
@@ -36,7 +36,9 @@ export async function openStepLoopback({ upstream }) {
     }
     // Do not receive primary credentials. This transport only accepts the
     // explicitly isolated owner/fixture endpoint, with no authentication relay.
-    if (['authorization', 'cookie', 'x-goog-api-key', 'x-api-key', 'proxy-authorization'].some(key => incoming.headers[key] !== undefined)) {
+    const forbidden = ['authorization', 'cookie', 'x-goog-api-key', 'x-api-key', 'proxy-authorization']
+    if (forbidden.some(key => incoming.headers[key] !== undefined &&
+        !(fixture && key === 'x-goog-api-key' && incoming.headers[key] === 'mock-only-not-a-real-account'))) {
       outgoing.writeHead(400).end()
       return
     }
@@ -54,6 +56,7 @@ export async function openStepLoopback({ upstream }) {
         outgoing.once('close', () => { inFlight-- })
       }
       const headers = relayHeaders(incoming.headers)
+      if (fixture) delete headers['x-goog-api-key'] // Fixture sentinel only; never forward it.
       const upstreamRequest = request({ hostname: origin.hostname, port: origin.port, path: target, method, headers, signal: signal.signal }, response => {
         outgoing.writeHead(response.statusCode, relayHeaders(response.headers))
         pipeline(response, outgoing, () => {})
@@ -61,7 +64,7 @@ export async function openStepLoopback({ upstream }) {
       upstreamRequest.on('error', fail)
       pipeline(incoming, upstreamRequest, () => {})
     }
-    if (!generate || !barrier) return forward()
+    if (!generate || !barrier || barrier.after-- > 0) return forward()
     // Leave the body unread; the socket provides backpressure. Only rollback
     // can release it to the original endpoint, at most once. Successful
     // retirement must close this listener AFTER the old prompt has ended.
@@ -79,13 +82,21 @@ export async function openStepLoopback({ upstream }) {
   })
   return {
     origin: `http://127.0.0.1:${server.address().port}`,
-    holdNextGeneration() {
+    holdNextGeneration({ after = 0 } = {}) {
       if (closed || barrier || inFlight) throw new Error('Generation barrier requires an idle relay')
+      if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid generation barrier offset')
       let arrived
       const reached = new Promise(resolve => { arrived = resolve })
-      const held = { arrived, requests: new Set() }
+      const held = { after, arrived, requests: new Set() }
       barrier = held
-      return { reached, release() {
+      return { reached, retire() {
+        // Only after ACP has acknowledged that the old prompt ended AND
+        // the held HTTP client disconnected. Never drop a live request.
+        if (barrier !== held || held.requests.size) return false
+        barrier = undefined
+        arrived(false)
+        return true
+      }, release() {
         if (barrier !== held) return
         barrier = undefined
         arrived(false)

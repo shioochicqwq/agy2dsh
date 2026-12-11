@@ -96,7 +96,16 @@ class Handler(BaseHTTPRequestHandler):
             if not (self.server.hold_dir / "release").exists():
                 return self.error_response(500, "FIXTURE_GATE_TIMEOUT")
         fn = self.server.fixture_tool
-        if fn and fn in declared and not roundtripped:
+        handoff_dir = self.server.handoff_dir
+        if handoff_dir and roundtripped:
+            (handoff_dir / "old-inference-forwarded").touch()
+        handoff = handoff_dir and any("agy-acp/run_command" in part.get("text", "") for part in parts)
+        if handoff:
+            if roundtripped:
+                (handoff_dir / "candidate-function-response").touch()
+            if not roundtripped and any("FIXTURE_NATIVE_OUTPUT" in part.get("text", "") for part in parts):
+                (handoff_dir / "candidate-result").touch()
+        if fn and fn in declared and not roundtripped and not handoff:
             chunks = [response({"functionCall": {"name": fn, "args": self.server.fixture_args}}, True)]
         elif action == "streamGenerateContent":
             chunks = [response({"text": "MOCK_AGY_"}, False), response({"text": "BYOK_OK"}, True)]
@@ -120,6 +129,7 @@ def main():
     parser.add_argument("--fixture-args", default="{}", help="JSON args for the test tool; supply only safe scratch paths")
     parser.add_argument("--max-requests", type=int, default=12)
     parser.add_argument("--hold-dir", type=Path, help="Private fixture directory for a tool-result generation gate")
+    parser.add_argument("--handoff-dir", type=Path, help="Private fixture receipt directory")
     args = parser.parse_args()
     fixture_args = json.loads(args.fixture_args)
     if not isinstance(fixture_args, dict):
@@ -131,6 +141,7 @@ def main():
         server.fixture_tool = args.fixture_tool
         server.fixture_args = fixture_args
         server.hold_dir = args.hold_dir
+        server.handoff_dir = args.handoff_dir
         print("http://127.0.0.1:" + str(server.server_port), flush=True)
         server.serve_forever()
 
