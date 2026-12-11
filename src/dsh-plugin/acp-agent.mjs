@@ -16,7 +16,7 @@ import { splitSystemAndConversation, transcriptDigest } from '../acp/reconcile.m
 import { presentNativeArtifact } from './artifact-present.mjs'
 import { isNativePlanPermission, reviewNativePlan } from './plan-review.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
-import { defaultGeminiDir, resolveAgyBinary } from '../acp/agy-binary.mjs'
+import { defaultGeminiDir, resolveAgyBinary, verifyNativeCheckpointBinary } from '../acp/agy-binary.mjs'
 import { formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
@@ -40,7 +40,7 @@ import {
   materializeAgentBundle,
   resolveHarnessAcpOverlay,
 } from '../dsh-native/agent-bundle.mjs'
-import { AGY_PROVIDER_ID, resolveEffectiveSessionPolicy } from '../config.mjs'
+import { AGY_PROVIDER_ID, nativeCheckpointBinary, resolveEffectiveSessionPolicy } from '../config.mjs'
 
 const INIT_PARAMS = {
   protocolVersion: 1,
@@ -491,12 +491,17 @@ export class AgyAcpAgent {
     const launch = this._resolveLaunchPolicy()
     if (this.conn && this.launchPolicy?.key === launch.key) return this.conn
     if (this.conn) await this._closeAcp()
+    const patched = this.policy.compactor.enabled ? nativeCheckpointBinary(this.config) : undefined
+    const executable = patched
+      ? await verifyNativeCheckpointBinary(patched, { executable: this.config.acp.executable, signal: this.activeAbort?.signal })
+      : await this._resolveExecutable()
     const overlay = this._buildOverlay(launch.cwd)
-    const executable = await this._resolveExecutable()
     // Best-effort hint; AGY may still compact internally on ACP.
-    const extraEnv = this.policy.compactor.enabled && this.policy.compactor.nativeAutoCompactOverride
-      ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: this.policy.compactor.nativeAutoCompactOverride }
-      : undefined
+    const extraEnv = {
+      ...(this.policy.compactor.enabled && this.policy.compactor.nativeAutoCompactOverride
+        ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: this.policy.compactor.nativeAutoCompactOverride } : {}),
+      ...(patched ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}),
+    }
     const conn = this.connect({
       executable,
       cwd: launch.cwd,
@@ -504,7 +509,7 @@ export class AgyAcpAgent {
       agent: overlay?.agentName,
       permissionPreset: launch.mode,
       sandbox: launch.sandbox,
-      ...(extraEnv ? { extraEnv } : {}),
+      ...(Object.keys(extraEnv).length ? { extraEnv } : {}),
       onUpdate: (params) => this._onAcpUpdate(params),
       onRequest: (msg) => this._onAcpRequest(msg),
       onClose: () => {

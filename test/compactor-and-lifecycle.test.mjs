@@ -1,15 +1,118 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { linkSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { normalizeConfig } from '../src/config.mjs'
+import { verifyNativeCheckpointBinary } from '../src/acp/agy-binary.mjs'
+import { projectStepRequest } from '../src/acp/step-request.mjs'
+import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
 
 const summary = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' },
   content: [{ type: 'text', text: 'DSH summary' }] }
 const retained = { role: 'assistant', content: [{ type: 'text', text: 'Retained tail' }] }
+
+test('explicit checkpoint copy is digest-pinned, does not replace the original, and leaves E2 alone', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-checkpoint-bin-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const original = join(dir, 'agy')
+  const patched = join(dir, 'agy-nocompact')
+  const alias = join(dir, 'hard-link-to-agy')
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
+  writeFileSync(original, 'baseline', { mode: 0o700 })
+  writeFileSync(patched, 'verified test fixture', { mode: 0o700 })
+  linkSync(original, alias)
+  await assert.rejects(verifyNativeCheckpointBinary({ path: alias, sha256: digest('baseline') }, { executable: original }), /distinct executable/)
+
+  async function launch(presetId, interceptNativeAutoCheckpoint, sha256 = digest('verified test fixture')) {
+    const agent = new AgyAcpAgent({
+      session: { id: presetId, header: { cwd: dir } },
+      stateStore: new AgyStateStore(join(dir, 'state')),
+      presetId,
+      config: normalizeConfig({ acp: { executable: original, geminiDir: dir }, compactor: {
+        interceptNativeAutoCheckpoint, nativeCheckpointExecutable: patched, nativeCheckpointSha256: sha256,
+      } }),
+      connect: (options) => { throw Object.assign(new Error('mock stopped before spawn'), { options }) },
+    })
+    return await agent._ensureConnected().catch((error) => error)
+  }
+  const optedIn = await launch('agy-native', true)
+  assert.equal(optedIn.options.executable, patched)
+  assert.equal(optedIn.options.extraEnv.AGY_CLI_DISABLE_AUTO_UPDATE, '1')
+  const optedOut = await launch('agy-native', false)
+  assert.equal(optedOut.options.executable, original)
+  assert.equal(optedOut.options.extraEnv.AGY_CLI_DISABLE_AUTO_UPDATE, undefined)
+  const frozen = await launch('agy-optimized-e2', true)
+  assert.equal(frozen.options.executable, original)
+  assert.equal(frozen.options.extraEnv, undefined)
+  const rejected = await launch('agy-native', true, digest('different bytes'))
+  assert.match(rejected.message, /matching the configured SHA-256/)
+  assert.equal(rejected.options, undefined)
+})
+
+test('bridge checkpoint selection is restricted to primary session workers', async () => {
+  const starts = []
+  const path = '/host/verified/agy-nocompact'
+  const sha256 = 'a'.repeat(64)
+  const adapter = createAgyLlmAdapter({ compactor: {
+    interceptNativeAutoCheckpoint: true, nativeCheckpointExecutable: path, nativeCheckpointSha256: sha256,
+  } }, {
+    enableLiveProbe: false,
+    ctx: { get: (key) => key === 'sessions' ? { get: (id) => ({ header: { agentPreset: id } }) } : undefined },
+    async startTransport(options) {
+      starts.push(options.nativeCheckpointCopy)
+      throw new Error('fixture stops before spawn')
+    },
+  })
+  try {
+    for (const [sessionId, purpose] of [['standard'], ['standard', 'compaction'], ['agy-optimized-e2']]) {
+      for await (const _chunk of adapter.stream({ sessionId, purpose, provider: 'antigravity-acp', model: 'fixture', messages: [] })) {}
+    }
+    assert.deepEqual(starts, [{ path, sha256 }, undefined, undefined])
+  } finally {
+    await adapter.disposeAll()
+  }
+})
+
+test('request seam only substitutes the exact owned prefix with a committed summary', () => {
+  const owner = {}
+  const target = '/v1internal:streamGenerateContent?alt=sse'
+  const prefix = [
+    { role: 'user', parts: [{ text: 'old' }] },
+    { role: 'model', parts: [{ functionCall: { name: 'old-tool', id: 'a', args: {} }, thoughtSignature: 'opaque' }] },
+    { role: 'user', parts: [{ functionResponse: { name: 'old-tool', id: 'a', response: {} } }] },
+  ]
+  const tail = [
+    { role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'AQIDBA==' } }] },
+    { role: 'model', parts: [{ functionCall: { name: 'current-tool', id: 'b', args: {} } }] },
+    { role: 'function', parts: [{ functionResponse: { name: 'current-tool', id: 'b', response: { result: 'kept' } } }] },
+  ]
+  const contents = [...prefix, ...tail]
+  const body = { model: 'fixture', request: { contents, systemInstruction: { parts: [{ text: 'system' }] }, tools: [{}] } }
+  const request = { method: 'POST', target, body, owner }
+  const projection = { owner, target, model: 'fixture', compactionId: 'checkpoint', prefix: structuredClone(prefix), summary: 'DSH summary' }
+  const result = projectStepRequest(request, projection)
+  assert.equal(result.model, body.model)
+  assert.equal(result.request.systemInstruction, body.request.systemInstruction)
+  assert.equal(result.request.tools, body.request.tools)
+  assert.equal(body.request.contents, contents)
+  assert.deepEqual(result.request.contents, [{ role: 'user', parts: [{ text: 'DSH summary' }] }, ...tail])
+  assert.equal(result.request.contents.at(-1), tail.at(-1))
+  for (const changed of [
+    { owner: {} }, { model: 'different' }, { compactionId: undefined }, { prefix: prefix.slice(0, 2) },
+    { prefix: [prefix[0], { ...prefix[1], parts: [{ ...prefix[1].parts[0], thoughtSignature: 'changed' }] }, prefix[2]] },
+  ]) assert.equal(projectStepRequest(request, { ...projection, ...changed }), body)
+  for (const target of ['https://bad.invalid/v1internal:streamGenerateContent', '/v1internal:countTokens']) {
+    assert.equal(projectStepRequest({ ...request, target }, { ...projection, target }), body)
+  }
+  const direct = '/v1beta/models/fixture:generateContent'
+  assert.deepEqual(projectStepRequest({ ...request, target: direct, body: body.request }, { ...projection, target: direct }), result.request)
+  const cached = { ...body.request, cachedContent: 'cachedContents/x' }
+  assert.equal(projectStepRequest({ ...request, target: direct, body: cached }, { ...projection, target: direct }), cached)
+})
 
 for (const outcome of ['commit', 'save-failed', 'no-system-append']) {
   test(`DSH pressure delegation and native checkpoint rebind: ${outcome}`, async (t) => {

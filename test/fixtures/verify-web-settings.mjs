@@ -20,4 +20,14 @@ export async function verifyWebSettings({rpc,httpRequest,base,authCookie}) {
   const clean=await read();assert.equal(clean.value.prompt.identity.enabled,before)
   // The executable path is a bootstrap administrator setting, not a browser RPC.
   assert.equal((await write([{op:'set',path:['acp','executable'],value:'/not-a-command'}],clean.revision)).result?.ok,false)
+  const checkpoint=['compactor','interceptNativeAutoCheckpoint']
+  assert.equal(clean.value.compactor.interceptNativeAutoCheckpoint,false)
+  for(const key of ['nativeCheckpointExecutable','nativeCheckpointSha256']) {
+    assert.equal((await write([{op:'set',path:['compactor',key],value:'not-writable'}],clean.revision)).result?.ok,false)
+  }
+  assert.equal((await write([{op:'set',path:checkpoint,value:true}],clean.revision)).result?.ok,true)
+  const enabled=await read()
+  assert.equal(enabled.value.compactor.interceptNativeAutoCheckpoint,true)
+  assert.equal((await write([{op:'unset',path:checkpoint}],enabled.revision)).result?.ok,true)
+  assert.equal((await read()).value.compactor.interceptNativeAutoCheckpoint,false)
 }

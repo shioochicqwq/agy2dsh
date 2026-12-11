@@ -61,6 +61,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   compactor: Object.freeze({
     // A hint consumed by AGY where supported; not a proven ACP disabler.
     nativeAutoCompactOverride: NATIVE_COMPACT_MAX_OVERRIDE,
+    interceptNativeAutoCheckpoint: false,
     summarizationProvider: '',
     summarizationModel: '',
   }),
@@ -137,6 +138,9 @@ export function normalizeConfig(raw = {}) {
   const summarizeModel = typeof rawComp.summarizationModel === 'string' ? rawComp.summarizationModel.trim() : ''
   const compactor = {
     nativeAutoCompactOverride,
+    interceptNativeAutoCheckpoint: rawComp.interceptNativeAutoCheckpoint === true,
+    nativeCheckpointExecutable: typeof rawComp.nativeCheckpointExecutable === 'string' ? rawComp.nativeCheckpointExecutable.trim() : '',
+    nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
     summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',
     summarizationModel: summarizeProvider && summarizeModel ? summarizeModel : '',
   }
@@ -167,6 +171,12 @@ export function normalizeConfig(raw = {}) {
     remote,
     stateFile,
   }
+}
+
+/** Select only the owner-pinned artifact. No environment or PATH discovery for the copy. */
+export function nativeCheckpointBinary(config) {
+  const { interceptNativeAutoCheckpoint, nativeCheckpointExecutable, nativeCheckpointSha256 } = config.compactor
+  return interceptNativeAutoCheckpoint ? { path: nativeCheckpointExecutable, sha256: nativeCheckpointSha256 } : undefined
 }
 
 /**

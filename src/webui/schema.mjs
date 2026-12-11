@@ -9,7 +9,7 @@ export function settingsSchema(z) {
     defaultPreset: vol(z.string().default('agy-native')),
     acp: z.object({standardAutoDefer:vol(z.boolean().default(true)), mcpChannelMode:vol(z.union(['auto','unified','dual'].map(x=>z.const(x))).default('auto'))}),
     prompt:z.object({identity:z.object({enabled:vol(z.boolean().default(true))})}),
-    compactor:z.object({summarizationProvider:str(),summarizationModel:str()})
+    compactor:z.object({summarizationProvider:str(),summarizationModel:str(),interceptNativeAutoCheckpoint:vol(z.boolean().default(false))})
   })
 }
 export function readSettings(raw) {

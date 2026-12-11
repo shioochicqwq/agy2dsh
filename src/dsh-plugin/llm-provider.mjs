@@ -27,7 +27,7 @@ import {
   applyProgressiveDisclosure,
   getStandardActivatedTools,
 } from '../dsh-native/progressive-tools.mjs'
-import { AGY_PROVIDER_ID, resolveSharedConfig } from '../config.mjs'
+import { AGY_PROVIDER_ID, nativeCheckpointBinary, resolveSharedConfig } from '../config.mjs'
 
 export const name = 'agy2dsh-llm-provider'
 export const inject = ['llm']
@@ -370,7 +370,7 @@ export function createAgyLlmAdapter(
     }
   }
 
-  function buildHost() {
+  function buildHost({ primary = false } = {}) {
     const config = readConfig()
     if (typeof createHost === 'function') return createHost()
     return new AgyBridgeHost({
@@ -381,6 +381,7 @@ export function createAgyLlmAdapter(
       idleStopMs: config.acp.idleStopMs,
       turnTimeoutMs: config.acp.turnTimeoutMs,
       nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
+      nativeCheckpointCopy: primary ? nativeCheckpointBinary(config) : undefined,
       onModelContextWindow: recordObservedContextWindow,
       progressiveDisclosure: config.acp.progressiveDisclosure,
       mcpChannelMode: config.acp.mcpChannelMode,
@@ -468,7 +469,8 @@ export function createAgyLlmAdapter(
       const key = String(effectiveOptions.sessionId)
       let host = sessionHosts.get(key)
       if (!host) {
-        host = buildHost()
+        const preset = resolveSessionPreset(key)
+        host = buildHost({ primary: getPresetDescriptor(typeof preset === 'string' ? preset : preset?.id)?.frozenArm !== 'e2' })
         sessionHosts.set(key, host)
       }
       for await (const chunk of host.stream(effectiveOptions, { cwd, resolveImage })) {

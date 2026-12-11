@@ -17,10 +17,13 @@ test('native bundle page registers only while served; stages a version-fenced mo
   const render=()=>{index=0;return page({...props,t:key=>key})}
   const first=render()
   assert.equal(first.type,'SettingsForm')
+  const checkpointSwitch=first.children.flatMap(x=>x?.children??[]).find(x=>x?.props?.label==='nativeCheckpoint')
+  assert.equal(checkpointSwitch.props.checked,false)
+  checkpointSwitch.props.onChange(true)
   first.children.find(x=>x?.props?.label==='provider').props.pick(JSON.stringify(['other','example']))
   assert.equal(ops.length,0)
   await render().props.onSave()
-  assert.deepEqual(JSON.parse(JSON.stringify(ops)),[[[{op:'set',path:['compactor','summarizationProvider'],value:'other'},{op:'set',path:['compactor','summarizationModel'],value:'example'}],11]])
+  assert.deepEqual(JSON.parse(JSON.stringify(ops)),[[[{op:'set',path:['compactor','interceptNativeAutoCheckpoint'],value:true},{op:'set',path:['compactor','summarizationProvider'],value:'other'},{op:'set',path:['compactor','summarizationModel'],value:'example'}],11]])
   disposers.reverse().forEach(fn=>fn());assert.equal(page,null)
 })
 test('host read samples current volatile values without dropping unedited host-only config',()=>{

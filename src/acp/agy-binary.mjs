@@ -15,10 +15,11 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { accessSync, constants, existsSync } from 'node:fs'
+import { accessSync, constants, createReadStream, existsSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
+import { agyEnv } from './agy-acp.mjs'
 
 export const AGY_MANIFEST_BASE_URL =
   'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests'
@@ -62,13 +63,14 @@ export function findOnPath(name, envPath = process.env.PATH || '') {
   return undefined
 }
 
-export function readBinaryVersion(executable) {
+export function readBinaryVersion(executable, { disableAutoUpdate = false } = {}) {
   if (!executable || !isExecutable(executable)) return null
   try {
     return execFileSync(executable, ['--version'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 5_000,
+      ...(disableAutoUpdate ? { env: { ...agyEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: '1' } } : {}),
     }).trim()
   } catch {
     return null
@@ -354,6 +356,31 @@ export async function inspectAgyBinary({
     }
   }
   return { found: false, source: null, path: null, version: null, managedDir }
+}
+
+/** Verify a host-owner selected, externally validated checkpoint-only copy before running it. */
+export async function verifyNativeCheckpointBinary(copy, { executable, signal } = {}) {
+  if (!path.isAbsolute(copy.path || '') || !/^[a-f0-9]{64}$/.test(copy.sha256 || '')) {
+    throw new Error('Native auto-checkpoint interception requires an absolute patched executable path and a verified SHA-256 pin')
+  }
+  try {
+    const resolved = await fs.realpath(copy.path)
+    const selected = await fs.stat(resolved, { bigint: true })
+    if (!selected.isFile()) throw new Error()
+    await fs.access(resolved, constants.X_OK)
+    const original = await inspectAgyBinary({ executable, readVersion: false })
+    if (original.found) {
+      const baseline = await fs.stat(original.path, { bigint: true })
+      if (baseline.dev === selected.dev && baseline.ino === selected.ino) throw new Error()
+    }
+    const hash = createHash('sha256')
+    for await (const chunk of createReadStream(resolved, { signal })) hash.update(chunk)
+    if (hash.digest('hex') !== copy.sha256) throw new Error()
+    return resolved
+  } catch {
+    signal?.throwIfAborted()
+    throw new Error('Native auto-checkpoint interception requires a distinct executable copy matching the configured SHA-256 pin; turn it off to use the original')
+  }
 }
 
 /**

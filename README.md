@@ -93,6 +93,25 @@ dsh web --host 127.0.0.1 --port 3080
 - **第三方预设**：用户在 DSH 预设选择器选中该第三方预设，再将模型选为 `Antigravity (ACP)` 下任意模型即可；完整继承该预设解析后的系统提示词、工具和隔离组件。
 - **压缩**：DSH Native 保留各自作用域的 `ctx.compaction`。AGY Native 和 Preview 使用当前预设生效的 `CompactionEngine` 服务；第三方引擎可按 DSH 原生预设合成机制替换 `compaction-basic` 行，不需要 agy2dsh 专用适配器。默认包装器在作用域已有压缩服务时不再挂载 Basic。压缩后以 DSH 可见历史与附件引用重建 ACP 会话，主模型选择不由摘要模型替换。`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 只是阈值提示，不能作为关闭开关；ACP 下是否仍独立压缩需要真实 AGY 验收。
 
+### 可选：使用独立补丁副本拦截 AGY 自动 checkpoint
+
+默认关闭，不改变 `acp.executable` 或现有查找顺序。只为正式 AGY ACP 会话及 `antigravity-acp` 主模型请求选择副本；冻结 E2、模型探测、宿主安装/登录和辅助摘要请求继续走原路径。先由宿主管理员验证补丁**只关闭自动 checkpoint**，且适配目标系统/架构，再把副本放入宿主专用、工作区和非信任进程不可写的目录。配置后才能使用 WebUI 开关；路径和摘要不提供浏览器写入能力。
+
+```yaml
+compactor:
+  interceptNativeAutoCheckpoint: false # 验证副本并配置下列字段后，才显式开启
+  nativeCheckpointExecutable: /absolute/path/to/verified/agy-nocompact
+  nativeCheckpointSha256: "<该已验证补丁副本的完整 SHA-256>"
+```
+
+开启后，每次启动选定的 worker 前检查副本为独立可执行文件且符合 SHA-256 pin；校验失败拒绝启动，不静默回退。pin 只核对字节，不证明补丁语义或平台兼容。副本启动禁用自动更新；插件不下载、生成或覆盖补丁。关闭开关并重载现有会话/宿主所属 profile 即可恢复原路径。上传研究的已校验产物是 Android aarch64 版 AGY 1.5.28；研究仅证明两个自动 checkpoint 入口的静态修改，未验证真实模型回合，不可在 Linux x86-64 宿主上使用。
+
+### 轮内压缩：仅保留请求投影接缝，不启用网络拦截
+
+[`projectStepRequest`](src/acp/step-request.mjs) 是未接入运行时的请求体投影接缝：仅识别显式绑定的 `POST /v1internal:{generateContent,streamGenerateContent}`（`model` + `request.contents`）或 `POST /v1[beta]/models/<model>:{generateContent,streamGenerateContent}`（顶层 `contents`），可带精确的 `?alt=sse`。Cloud Code 嵌套格式来自上传的合成测试；Gemini 格式来自仓库 BYOK 回环 fixture，不代表所有 AGY 路由均受支持。接缝只接受宿主绑定的当前 worker / 会话 / generation 身份和**已提交的 DSH checkpoint 的精确 wire 前缀及摘要**，不从请求收取身份或裁切位置。身份、端点、模型、前缀或函数调用配对不符时返回原对象，适配层应发送原字节。替换时只改 `contents`：原系统提示、工具、模型和保留尾部的角色、图片、函数调用及结果不变。没有监听器、endpoint 环境注入、凭证读写或响应包装；补丁开关不启用这条路径。
+
+**启用前缺少的契约：** alpha.3 的 `compactIfNeeded` 使用持久请求头与 DSH surface；`compactRegion` 直接提交到当前 DSH turn 并检查 surface/工具配对，`compactNow` 要求 idle maintenance。AGY ACP 的一个 `session/prompt` 可包含多个模型步骤：现有更新不能证明某个出站请求的 DSH 历史前缀、原生会话已暂停在完整工具边界，或提交后能安全恢复原 prompt。也未证实被阻塞 worker 的原生锁允许独立 AGY 摘要 worker 并发。后续需验证这些契约，再为明确配置的模型端点绑定单 worker 回环适配器；未知格式不改写，仅透明流式返回模型响应和错误，不重试认证失败。摘要必须走 preset 已选引擎及独立、不进入拦截器的辅助路由；已提交的 compaction ID 由现有 DSH state/reconcile 在轮次边界交接，不再为同一前缀做摘要、不写原生 SQLite。本次保持现有交接逻辑不变。
+
 ### 工具渐进披露与回退策略（AGY 1.5.26 原生单通道 + 1.5.25 回退）
 - **默认模式（`acp.progressiveDisclosure: 'native'`, `acp.mcpChannelMode: 'auto'`）**：
   - **DSH 决定急切/延迟，AGY 执行原生渐进披露，DSH 执行工具并保留宿主权限**：
@@ -124,7 +143,7 @@ dsh plugin --profile web remove agy2dsh
 ## 已知限制与不适用边界（诚实标注）
 
 1. **版本锁定**：目标及离线测试为 `@deepseek-ai/dsh@0.2.3-alpha.3`；不承诺兼容 `0.2.3-alpha.2` 或未来版本。
-2. **AGY 内部压缩仍不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Preview 由 DSH 计量可见历史并决定压缩，候选会话准备成功后持久化待重放状态，在下一次真实用户请求中重放保留历史与图片，不额外发起 bootstrap 推理，不把旧工具结果提升成系统指令。收到 ACP 原生压缩通知时标记执行上下文失同步，而不是覆盖 DSH 历史。1.5.28 尚未实测收到真实压缩通知；旧 Native 会话及其私有状态在确认完整迁移前保留。
+2. **原版 AGY 内部压缩不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Preview 由 DSH 计量可见历史并决定压缩，候选会话准备成功后持久化待重放状态，在下一次真实用户请求中重放保留历史与图片，不额外发起 bootstrap 推理，不把旧工具结果提升成系统指令。收到 ACP 原生压缩通知时标记执行上下文失同步，而不是覆盖 DSH 历史。1.5.28 尚未实测收到真实压缩通知；旧 Native 会话及其私有状态在确认完整迁移前保留。
    - 传输限制：1.5.28 的隔离回环实测中，240,080 字节分为三个 ACP 文本块仍发生主模型出站截断（第三块仅剩 31,929 个填充字符，末尾标记丢失），PNG 完整转发；因此保留 150,000 字节保守传输拒绝保护，不截断 DSH 持久化历史，也不保证该保护阈值对所有版本/模型都充分。
 3. **低版本回退才需 `nc`（netcat）**：AGY `>= 1.5.26` 走单通道 `dsh-tools` stdio 桥，**不再需要 `nc` 或 `--ide-mcp-port`**；仅 AGY `< 1.5.26` 或显式 `acp.mcpChannelMode: 'dual'` 时才依赖 `PATH` 中的 `nc`。
 4. **不能通用兼容的插件类型（DSH alpha.3 / ACP 边界）**：

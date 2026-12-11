@@ -31,6 +31,7 @@ import {
   readBinaryVersion,
   resolveAgyBinary,
   supportsNativePerToolMcpEagerness,
+  verifyNativeCheckpointBinary,
 } from './agy-binary.mjs'
 import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-pressure-hint.mjs'
 import {
@@ -424,11 +425,14 @@ export async function startDefaultBridgeTransport({
   mcpChannelMode = 'auto',
   turnTimeoutMs = 0,
   nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
+  nativeCheckpointCopy,
   signal,
   onCall,
   onUpdate,
 }) {
-  const bin = await resolveAgyBinary({ executable, autoInstall })
+  const bin = nativeCheckpointCopy
+    ? await verifyNativeCheckpointBinary(nativeCheckpointCopy, { executable, signal })
+    : await resolveAgyBinary({ executable, autoInstall })
   signal?.throwIfAborted()
   const effectiveGeminiDir = geminiDir || defaultGeminiDir()
   await ensureBridgeAgentDefinition(effectiveGeminiDir)
@@ -438,7 +442,7 @@ export async function startDefaultBridgeTransport({
   const initialLazy = progressiveDisclosure === 'native' && Array.isArray(lazyTools) ? lazyTools : []
   const hasAnyTools = initialEager.length > 0 || initialLazy.length > 0
 
-  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin) : null
+  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin, { disableAutoUpdate: Boolean(nativeCheckpointCopy) }) : null
   const resolvedChannelMode =
     mcpChannelMode === 'unified'
       ? 'unified'
@@ -833,6 +837,7 @@ export class AgyBridgeHost {
     mcpChannelMode = 'auto',
     turnTimeoutMs = 0,
     nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
+    nativeCheckpointCopy,
     onModelContextWindow,
     startTransport,
     resolveImage,
@@ -855,6 +860,7 @@ export class AgyBridgeHost {
       mcpChannelMode: ['auto', 'unified', 'dual'].includes(mcpChannelMode) ? mcpChannelMode : 'auto',
       turnTimeoutMs: Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : 0,
       nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
+      nativeCheckpointCopy,
       onModelContextWindow: typeof onModelContextWindow === 'function' ? onModelContextWindow : undefined,
       startTransport: startTransport ?? startDefaultBridgeTransport,
       resolveImage,
@@ -1268,6 +1274,7 @@ export class AgyBridgeHost {
       mcpChannelMode: this.#options.mcpChannelMode,
       turnTimeoutMs: this.#options.turnTimeoutMs,
       nativeAutoCompactOverride: this.#options.nativeAutoCompactOverride,
+      nativeCheckpointCopy: this.#options.nativeCheckpointCopy,
       signal: step.controller.signal,
       onCall: async (name, args, id) => {
         try {
