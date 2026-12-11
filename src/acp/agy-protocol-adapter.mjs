@@ -4,7 +4,7 @@
 //
 // Quota/503 soft-error line filtering is adapted from patlux/pi-antigravity-thin-client
 // (MIT, commit 5b5df0287d5e592c3e766bc4ece4efdd98dedaeb, src/stream/event-mapper.ts).
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
@@ -889,37 +889,48 @@ export function formatSessionStatsResponse(s) {
 // ── Read-only Native Background Task Inspector (graceful empty fallback) ──
 const NATIVE_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
 
-export function inspectNativeBackgroundTasks(nativeId, { geminiDir } = {}) {
-	if (typeof nativeId !== 'string' || !NATIVE_ID_PATTERN.test(nativeId)) return [];
+export function inspectNativeBackgroundTasks(nativeId, { geminiDir, strict = false } = {}) {
+	const incomplete = () => {
+		if (strict) throw new Error('AGY background task state is unreadable; cannot safely move this session');
+		return [];
+	};
+	if (typeof nativeId !== 'string' || !NATIVE_ID_PATTERN.test(nativeId)) return incomplete();
 	const root = geminiDir || join(homedir(), '.gemini');
-	if (!isAbsolute(root)) return [];
+	if (!isAbsolute(root)) return incomplete();
 	const tasksDir = join(root, 'antigravity-cli', 'brain', nativeId, '.system_generated', 'tasks');
-	if (!existsSync(tasksDir)) return [];
 	const jobs = [];
+	let entries;
 	try {
-		for (const entry of readdirSync(tasksDir, { withFileTypes: true })) {
-			if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-			try {
-				const doc = JSON.parse(readFileSync(join(tasksDir, entry.name), 'utf8'));
-				if (!doc || typeof doc !== 'object') continue;
-				const id = clip(String(doc.id ?? doc.taskId ?? entry.name.replace(/\.json$/, '')), 120);
-				const rawStatus = String(doc.status ?? doc.state ?? 'running').toLowerCase();
-				const status = rawStatus === 'done' || rawStatus === 'finished' ? 'completed'
-					: ['running', 'stopping', 'completed', 'failed', 'killed'].includes(rawStatus) ? rawStatus
-					: rawStatus === 'cancelled' || rawStatus === 'canceled' ? 'killed'
-					: 'running';
-				jobs.push({
-					id,
-					kind: clip(String(doc.kind ?? doc.type ?? 'task'), 60),
-					label: clip(String(doc.label ?? doc.description ?? doc.command ?? id), 200),
-					status,
-					...(typeof doc.progress === 'string' ? { progress: clip(doc.progress, 200) } : {}),
-					...(typeof doc.detail === 'string' ? { detail: clip(doc.detail, 200) } : {}),
-					...(Number.isFinite(doc.startedAt) ? { startedAt: doc.startedAt } : {}),
-					...(Number.isFinite(doc.finishedAt) ? { finishedAt: doc.finishedAt } : {}),
-				});
-			} catch { /* ignore unreadable/partial task files */ }
-		}
-	} catch { /* ignore */ }
+		entries = readdirSync(tasksDir, { withFileTypes: true });
+	} catch (error) {
+		return error?.code === 'ENOENT' ? [] : incomplete();
+	}
+	for (const entry of entries) {
+		if (strict && entry.isSymbolicLink() && entry.name.endsWith('.json')) return incomplete();
+		if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+		try {
+			const doc = JSON.parse(readFileSync(join(tasksDir, entry.name), 'utf8'));
+			if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+				if (strict) return incomplete();
+				continue;
+			}
+			const id = clip(String(doc.id ?? doc.taskId ?? entry.name.replace(/\.json$/, '')), 120);
+			const rawStatus = String(doc.status ?? doc.state ?? 'running').toLowerCase();
+			const status = rawStatus === 'done' || rawStatus === 'finished' ? 'completed'
+				: ['running', 'stopping', 'completed', 'failed', 'killed'].includes(rawStatus) ? rawStatus
+				: rawStatus === 'cancelled' || rawStatus === 'canceled' ? 'killed'
+				: 'running';
+			jobs.push({
+				id,
+				kind: clip(String(doc.kind ?? doc.type ?? 'task'), 60),
+				label: clip(String(doc.label ?? doc.description ?? doc.command ?? id), 200),
+				status,
+				...(typeof doc.progress === 'string' ? { progress: clip(doc.progress, 200) } : {}),
+				...(typeof doc.detail === 'string' ? { detail: clip(doc.detail, 200) } : {}),
+				...(Number.isFinite(doc.startedAt) ? { startedAt: doc.startedAt } : {}),
+				...(Number.isFinite(doc.finishedAt) ? { finishedAt: doc.finishedAt } : {}),
+			});
+		} catch { if (strict) return incomplete(); }
+	}
 	return jobs;
 }

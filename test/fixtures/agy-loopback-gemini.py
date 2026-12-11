@@ -5,7 +5,9 @@ import json
 import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 MODEL = "gemini-byok-fixture"
@@ -85,6 +87,14 @@ class Handler(BaseHTTPRequestHandler):
         print(json.dumps(logged, separators=(",", ":")), file=sys.stderr, flush=True)
         if action == "countTokens":
             return self.emit(200, {"totalTokens": 16})
+        if roundtripped and self.server.hold_dir:
+            # Test-only gate. No inference body is logged or modified.
+            (self.server.hold_dir / "reached").touch()
+            deadline = time.monotonic() + 8
+            while not (self.server.hold_dir / "release").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not (self.server.hold_dir / "release").exists():
+                return self.error_response(500, "FIXTURE_GATE_TIMEOUT")
         fn = self.server.fixture_tool
         if fn and fn in declared and not roundtripped:
             chunks = [response({"functionCall": {"name": fn, "args": self.server.fixture_args}}, True)]
@@ -109,6 +119,7 @@ def main():
     parser.add_argument("--fixture-tool", help="Only call this exact declared test tool")
     parser.add_argument("--fixture-args", default="{}", help="JSON args for the test tool; supply only safe scratch paths")
     parser.add_argument("--max-requests", type=int, default=12)
+    parser.add_argument("--hold-dir", type=Path, help="Private fixture directory for a tool-result generation gate")
     args = parser.parse_args()
     fixture_args = json.loads(args.fixture_args)
     if not isinstance(fixture_args, dict):
@@ -119,6 +130,7 @@ def main():
         server.request_lock = threading.Lock()
         server.fixture_tool = args.fixture_tool
         server.fixture_args = fixture_args
+        server.hold_dir = args.hold_dir
         print("http://127.0.0.1:" + str(server.server_port), flush=True)
         server.serve_forever()
 

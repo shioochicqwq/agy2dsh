@@ -156,29 +156,13 @@ export function ledgerEntries(messages) {
       digest: transcriptDigest([message]),
       role: message.role,
       turnDigest: payload?.digest,
-      toolResult:
-        message.role === 'tool'
-          ? {
-              id: String(message.toolCallId ?? message.source?.callId ?? ''),
-              isError: Boolean(message.isError),
-            }
-          : undefined,
     }
   })
 }
 
 function entryMatchesMessage(entry, message) {
-  if (!entry || !message || entry.role !== message.role) return false
-  if (entry.digest === transcriptDigest([message])) return true
-  // Allow locally pruned tool results when toolCallId still matches (DSH tool-result-pruner).
-  if (
-    message.role === 'tool' &&
-    entry.toolResult &&
-    String(message.toolCallId ?? message.source?.callId ?? '') === entry.toolResult.id
-  ) {
-    return true
-  }
-  return false
+  // A stable tool ID is not proof that the native worker saw the same result.
+  return entry && message && entry.role === message.role && entry.digest === transcriptDigest([message])
 }
 
 /**

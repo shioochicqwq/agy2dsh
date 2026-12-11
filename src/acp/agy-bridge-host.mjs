@@ -950,6 +950,7 @@ export class AgyBridgeHost {
       aborted: false,
     }
     this.#step = step
+    let beforeRetirement = true
 
     const onAbort = () => {
       step.aborted = true
@@ -1019,17 +1020,6 @@ export class AgyBridgeHost {
         }
       }
 
-      // AGY freezes its per-turn tool declarations when `session/prompt` starts.
-      // When a dynamic tool change happened during a parked tool call and we
-      // refreshed MCP in place via `list_changed`, detach the parked turn cleanly
-      // so the tool result starts a fresh `session/prompt` turn on the SAME PID
-      // with the refreshed tool declarations!
-      if (toolsRefreshedInPlace && !processMoves && this.#pending?.state === 'parked') {
-        const pending = this.#pending
-        this.#detach(pending)
-        if (pending.drain) await this.#setup(pending.drain)
-      }
-
       let effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
       let systemKey = effectiveSystem
 
@@ -1052,8 +1042,19 @@ export class AgyBridgeHost {
         plan = planTurn(messages, undefined)
       }
 
+      const encodeReplay = () => replayPrompt(plan.replay, { allMessages: messages, resolveImage })
+      // A fresh continuation must be representable before cancelling the old
+      // parked ACP prompt. This is DSH-owned tool history, not a native tool migration.
+      let replay = plan.kind === 'resume' ? undefined : await this.#setup(encodeReplay())
+      step.controller.signal.throwIfAborted()
+      beforeRetirement = false
       if (plan.kind !== 'resume') {
         await this.#setup(this.#abandonTurn())
+      } else if (toolsRefreshedInPlace && !processMoves && this.#pending?.state === 'parked') {
+        // AGY freezes tools per prompt; refresh on a new prompt on this PID.
+        const pending = this.#pending
+        this.#detach(pending)
+        if (pending.drain) await this.#setup(pending.drain)
       }
 
       if (!this.#process || processMoves) {
@@ -1092,6 +1093,7 @@ export class AgyBridgeHost {
           loadId = forkId
         } else {
           plan = { kind: 'fresh', replay: [...messages] }
+          replay = await this.#setup(encodeReplay())
         }
       }
 
@@ -1103,17 +1105,13 @@ export class AgyBridgeHost {
           this.#stopProcess()
           await this.#startProcess({ eagerTools, lazyTools, allTools, eagerKey, lazyKey, toolsKey }, cwd, step)
           plan = { kind: 'fresh', replay: [...messages] }
+          replay = await this.#setup(encodeReplay())
         }
       }
 
-      const replay =
-        plan.kind === 'resume'
-          ? undefined
-          : await replayPrompt(plan.replay, { allMessages: messages, resolveImage })
-
       if (plan.kind === 'fresh') {
-        await this.#setup(this.#unloadConversation())
         const proc = this.#requireProcess()
+        const previous = this.#conversation
         const meta = systemMeta(effectiveSystem)
         const created = await this.#setup(
           proc.connection.newSession({
@@ -1123,19 +1121,30 @@ export class AgyBridgeHost {
           }),
         )
         const sid = created?.sessionId
-        if (!sid) throw new Error('Antigravity CLI session/new returned no sessionId')
+        if (!sid || sid === previous?.id) throw new Error('Antigravity CLI session/new returned no distinct sessionId')
         this.#ownedConversations.add(sid)
-        this.#conversation = {
+        const candidate = {
           id: sid,
           systemKey,
           loaded: true,
           agyModels: modelValuesFromConfig(created.configOptions),
           defaultEffort: thoughtLevelFromConfig(created.configOptions),
         }
+        try {
+          await this.#setup(this.#configure(options.model, options.reasoningEffort, candidate))
+          step.controller.signal.throwIfAborted()
+        } catch (err) {
+          // No prompt has been sent to this candidate. Keep the old ID and
+          // leave durable stores alone; never retry with the uncompressed prompt.
+          try { await this.#setup(proc.connection.closeSession({ sessionId: sid })) } catch { /* process teardown */ }
+          throw err
+        }
+        await this.#setup(this.#unloadConversation())
+        this.#conversation = candidate
         this.#contextTokens = 0
+      } else {
+        await this.#setup(this.#configure(options.model, options.reasoningEffort))
       }
-
-      await this.#setup(this.#configure(options.model, options.reasoningEffort))
       step.controller.signal.throwIfAborted()
 
       if (plan.kind === 'resume') {
@@ -1186,7 +1195,9 @@ export class AgyBridgeHost {
 
       await step.done.promise
     } catch (err) {
-      this.#fail(err)
+      // Failed replay preflight does not retire an otherwise parked prompt.
+      // Its normal hold-limit and explicit abort/disposal still apply.
+      if (!beforeRetirement || !this.#pending) this.#fail(err)
       throw err
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
@@ -1401,8 +1412,7 @@ export class AgyBridgeHost {
     }
   }
 
-  async #configure(modelId, effort) {
-    const conv = this.#conversation
+  async #configure(modelId, effort, conv = this.#conversation) {
     if (!conv) throw new Error('Antigravity CLI conversation is unavailable')
     const connection = this.#requireProcess().connection
     const agyModel = resolveAgyModelValue(modelId, effort, conv.agyModels, conv.defaultEffort)

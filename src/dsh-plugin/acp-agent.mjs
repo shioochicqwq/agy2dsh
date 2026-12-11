@@ -331,7 +331,7 @@ export class AgyAcpAgent {
       source: message?.source || { kind: 'user' },
     }
     if (target === 'next-step' && this.status === 'running' && this.conn && this.nativeId &&
-        (!this.policy.compactor.enabled || this._activeTurn?.acceptingUpdates)) {
+        (!this.policy.compactor.enabled || (this._activeTurn?.acceptingUpdates && !this._activeTurn.primarySettled))) {
       // Native AGY ACP steering: concurrent session/prompt supersedes in-flight prompt.
       this._nextStep.push(normalized)
       void this._deliverSteer(normalized)
@@ -739,12 +739,15 @@ export class AgyAcpAgent {
       const blocks = await toAcpPromptBlocks(message, this._service('attachments'), this.activeAbort?.signal)
       if (blocks.length === 0) return
       if (this.policy.compactor.enabled &&
-          (this.conn !== conn || this.nativeId !== nativeId || this._activeTurn !== owner || !owner.acceptingUpdates)) return
+          (this.conn !== conn || this.nativeId !== nativeId || this._activeTurn !== owner ||
+            !owner.acceptingUpdates || owner.primarySettled)) return
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
-      await this.conn.request('session/prompt', {
+      const prompt = this.conn.request('session/prompt', {
         sessionId: this.nativeId,
         prompt: blocks,
       }, promptTimeout, { resetOnActivity: promptTimeout !== null })
+      if (this.policy.compactor.enabled) owner.steerPrompts.add(prompt)
+      try { await prompt } finally { owner.steerPrompts.delete(prompt) }
     } catch (err) {
       if (this._activeTurn && seq === this.promptSeq) {
         this._activeTurn.error = err
@@ -783,7 +786,9 @@ export class AgyAcpAgent {
       settled: false,
       error: null,
       updateTail: Promise.resolve(),
+      steerPrompts: new Set(),
       acceptingUpdates: false,
+      primarySettled: false,
     }
     this._activeTurn = turnState
 
@@ -847,6 +852,18 @@ export class AgyAcpAgent {
       stopReason = abort.signal.aborted ? 'cancelled' : 'error'
       turnState.error = err
     } finally {
+      turnState.primarySettled = true
+      // A prompt's end_turn is not proof that a separately admitted ACP
+      // steer prompt has also stopped. Do not rebind while it can still run.
+      if (this.policy.compactor.enabled && turnState.steerPrompts.size) {
+        const results = await Promise.allSettled(turnState.steerPrompts)
+        if (results.some(r => r.status === 'rejected')) {
+          turnState.error ??= results.find(r => r.status === 'rejected').reason
+          if (stopReason !== 'cancelled') stopReason = 'error'
+        } else if (results.some(r => r.value?.stopReason !== 'end_turn') && stopReason === 'end_turn') {
+          stopReason = 'blocked'
+        }
+      }
       turnState.acceptingUpdates = false
       await turnState.updateTail
       await stopTrackingArtifacts?.()
@@ -1317,7 +1334,9 @@ export class AgyAcpAgent {
     if (!this.nativeContextDirty && (!checkpoint || checkpoint.id === this.appliedCompactionId)) return
     const engine = this._compactionEngine()
     if (this.historyIncomplete) throw await compactionFailure(new Error('AGY history mirror is incomplete'), engine, this)
-    if (this._nativeHasRunningTasks()) throw await compactionFailure(new Error('AGY still has running background tasks'), engine, this)
+    const assertDrained = () => {
+      if (this._nativeHasRunningTasks()) throw new Error('AGY still has running or unreadable background tasks; keep the old session and retry after drain')
+    }
     if (typeof this.session.deriveMessages !== 'function') throw await compactionFailure(new Error('DSH history unavailable'), engine, this)
 
     const oldId = this.nativeId
@@ -1331,6 +1350,7 @@ export class AgyAcpAgent {
     let candidateId
     try {
       signal.throwIfAborted()
+      assertDrained()
       // Validate the full retained surface and attachments before committing a binding.
       await nativeReplayPrompt(this.session.deriveMessages(), null, this._imageResolver(signal))
       const cwd = this.launchPolicy.cwd
@@ -1348,6 +1368,7 @@ export class AgyAcpAgent {
       await this._syncModelToLiveAcp(conn, candidateId, options, { strict: true })
       signal.throwIfAborted()
       if (this.conn !== conn || this.disposed) throw new Error('AGY disconnected during rebind')
+      assertDrained()
 
       this.nativeId = candidateId
       this.generation = oldGeneration + 1
@@ -1382,7 +1403,10 @@ export class AgyAcpAgent {
   }
 
   _nativeHasRunningTasks() {
-    return inspectNativeBackgroundTasks(this.nativeId, { geminiDir: this.config.acp.geminiDir }).some((task) => ['running', 'stopping'].includes(task.status))
+    try {
+      return inspectNativeBackgroundTasks(this.nativeId, { geminiDir: this.config.acp.geminiDir, strict: true })
+        .some((task) => ['running', 'stopping'].includes(task.status))
+    } catch { return true }
   }
 
   _compactionEngine() {

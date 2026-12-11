@@ -1,8 +1,6 @@
 import { createServer, request } from 'node:http'
 import { pipeline } from 'node:stream'
 
-import { projectStepRequest } from './step-request.mjs'
-
 const MODEL_ROUTE = /^\/(?:v1|v1beta)\/models(?:\/[A-Za-z0-9_.-]+)?$/
 const GENERATE_ROUTE = /^\/(?:v1|v1beta)\/models\/[A-Za-z0-9_.-]+:(?:generateContent|streamGenerateContent)(?:\?alt=sse)?$/
 const COUNT_ROUTE = /^\/(?:v1|v1beta)\/models\/[A-Za-z0-9_.-]+:countTokens$/
@@ -17,18 +15,18 @@ function relayHeaders(headers) {
  * Pre-forward carrier for a private, owner-operated Gemini-compatible loopback
  * endpoint. One listener per worker; never use it for Google OAuth Cloud Code or
  * as a general HTTP proxy. The caller must isolate the worker and close the
- * listener on disposal. No production launcher wires it without a trusted
- * request ownership/DSH-prefix capture contract.
+ * listener on disposal. Arming only holds HTTP; it does not prove that ACP
+ * has settled tools or can retire the old prompt without cancelling them.
  */
-export async function openStepLoopback({ upstream, owner, readProjection }) {
-  if (!owner || typeof owner !== 'object' || typeof readProjection !== 'function') {
-    throw new Error('Step relay requires a trusted worker binding and committed projection reader')
-  }
+export async function openStepLoopback({ upstream }) {
   const origin = new URL(upstream)
   if (origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1' || !origin.port ||
       origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password) {
     throw new Error('Step relay requires an explicit owner loopback HTTP origin and port')
   }
+  let barrier
+  let closed = false
+  let inFlight = 0
   const server = createServer((incoming, outgoing) => {
     const { method, url: target } = incoming
     const generate = method === 'POST' && GENERATE_ROUTE.test(target)
@@ -49,36 +47,28 @@ export async function openStepLoopback({ upstream, owner, readProjection }) {
       if (!outgoing.headersSent) outgoing.writeHead(502).end()
       else outgoing.destroy()
     }
-    const forward = (body, headers = relayHeaders(incoming.headers)) => {
+    const forward = () => {
       if (signal.signal.aborted) return
+      if (generate) {
+        inFlight++
+        outgoing.once('close', () => { inFlight-- })
+      }
+      const headers = relayHeaders(incoming.headers)
       const upstreamRequest = request({ hostname: origin.hostname, port: origin.port, path: target, method, headers, signal: signal.signal }, response => {
         outgoing.writeHead(response.statusCode, relayHeaders(response.headers))
         pipeline(response, outgoing, () => {})
       })
       upstreamRequest.on('error', fail)
-      if (body) upstreamRequest.end(body)
-      else pipeline(incoming, upstreamRequest, () => {})
+      pipeline(incoming, upstreamRequest, () => {})
     }
-    const length = Number(incoming.headers['content-length'])
-    const inspectable = generate && length > 0 && length <= 2 * 1024 * 1024 &&
-      !incoming.headers['content-encoding'] &&
-      /^application\/json(?:\s*;|$)/i.test(incoming.headers['content-type'] ?? '')
-    if (!inspectable) return forward()
-
-    // Preserve invalid JSON, unsupported encodings and unbounded bodies unchanged.
-    const chunks = []
-    incoming.on('data', chunk => chunks.push(chunk))
-    incoming.once('error', fail)
-    incoming.once('end', () => {
-      const original = Buffer.concat(chunks)
-      let body = original
-      try {
-        const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(original))
-        const projected = projectStepRequest({ owner, method, target, body: parsed }, readProjection(target))
-        if (projected !== parsed) body = Buffer.from(JSON.stringify(projected))
-      } catch { /* unsupported request or missing trusted projection */ }
-      forward(body, { ...relayHeaders(incoming.headers), 'content-length': body.length })
-    })
+    if (!generate || !barrier) return forward()
+    // Leave the body unread; the socket provides backpressure. Only rollback
+    // can release it to the original endpoint, at most once. Successful
+    // retirement must close this listener AFTER the old prompt has ended.
+    const held = barrier
+    held.requests.add(forward)
+    outgoing.once('close', () => held.requests.delete(forward))
+    held.arrived(true)
   })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
@@ -89,9 +79,30 @@ export async function openStepLoopback({ upstream, owner, readProjection }) {
   })
   return {
     origin: `http://127.0.0.1:${server.address().port}`,
-    close: () => new Promise((resolve, reject) => {
-      server.close(error => error ? reject(error) : resolve())
-      server.closeAllConnections()
-    }),
+    holdNextGeneration() {
+      if (closed || barrier || inFlight) throw new Error('Generation barrier requires an idle relay')
+      let arrived
+      const reached = new Promise(resolve => { arrived = resolve })
+      const held = { arrived, requests: new Set() }
+      barrier = held
+      return { reached, release() {
+        if (barrier !== held) return
+        barrier = undefined
+        arrived(false)
+        for (const forward of held.requests) forward()
+        held.requests.clear()
+      } }
+    },
+    close() {
+      if (closed) return Promise.resolve()
+      closed = true
+      barrier?.arrived(false)
+      barrier?.requests.clear()
+      barrier = undefined
+      return new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve())
+        server.closeAllConnections()
+      })
+    },
   }
 }

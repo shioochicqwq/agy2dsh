@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,10 +11,18 @@ import { AgyStateStore } from '../../src/acp/state-store.mjs'
 import { createAgyLlmAdapter } from '../../src/dsh-plugin/llm-provider.mjs'
 import { normalizeConfig } from '../../src/config.mjs'
 
-const [bin, serverScript = fileURLToPath(new URL('./agy-loopback-gemini.py', import.meta.url))] = process.argv.slice(2).map(p=>resolve(p))
+const [bin, serverScript = fileURLToPath(new URL('./agy-loopback-gemini.py', import.meta.url))] = process.argv.slice(2).filter(arg=>arg!=='--tool-gate').map(p=>resolve(p))
+const toolGate = process.argv.includes('--tool-gate')
 if (!bin || !serverScript || !existsSync(bin) || !existsSync(serverScript) || process.platform !== 'linux') process.exit(2)
 const scratch = mkdtempSync(join(tmpdir(), 'agy2dsh-product-loopback-'))
-const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', '12'], {
+const marker = join(scratch, 'native-tool-finished')
+const approvedCommand = `sleep 3; touch ${marker}`
+const toolSummary = 'Write the isolated native tool fixture marker after a short delay'
+const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', '12', ...(toolGate ? [
+  '--hold-dir', scratch, '--fixture-tool', 'run_command', '--fixture-args', JSON.stringify({
+    CommandLine: approvedCommand, toolSummary, WaitMsBeforeAsync: 5,
+  }),
+] : [])], {
   env: {PATH:'/usr/bin:/bin',HOME:scratch}, stdio: ['ignore','pipe','pipe'],
 })
 const serverClosed = new Promise(resolve=>server.once('close',resolve))
@@ -29,9 +38,9 @@ try {
   ])
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d{1,5}$/)
   const version = execFileSync(bin, ['--version'], {env:{PATH:'/usr/bin:/bin',HOME:scratch},timeout:3000,encoding:'utf8'})
-  assert.match(version,/\b1\.5\.26\b/)
-  console.log('AGY pin 1.5.26: PASS')
-  for (const mode of ['agy-native','agy-optimized-preview','dsh-llm-adapter']) {
+  assert.match(version,/\b1\.5\.(?:26|28)\b/)
+  console.log('AGY supported fixture version: PASS')
+  for (const mode of toolGate ? ['agy-native'] : ['agy-native','agy-optimized-preview','dsh-llm-adapter']) {
     const root = join(scratch,mode), home=join(root,'home'), cwd=join(root,'workspace')
     const geminiDir=join(home,'.gemini'), cfg=join(geminiDir,'antigravity-cli')
     mkdirSync(cfg,{recursive:true});mkdirSync(cwd)
@@ -61,19 +70,46 @@ try {
         const session={id:mode,header:{cwd},snapshotEvents:()=>events,append(type,data){const ev={type,data,seq:events.length+1};events.push(ev);return ev}}
         // Only the DSH Session observation surface is emulated. Product
         // AgyAcpAgent uses its real, unmodified default openAgyAcp connection.
-        const agent=new AgyAcpAgent({ctx:{get:()=>undefined},session,config:normalizeConfig(raw),
+        // Only the fixed scratch command from this local fixture may receive a
+        // one-shot approval. The normal agent policy/callback is not replaced.
+        let approved = false
+        const approval={request:async ({reason})=>{
+          if (typeof reason !== 'string' || !reason.includes(approvedCommand)) return 'rejected'
+          approved = true
+          return 'allowed-once'
+        }}
+        const agent=new AgyAcpAgent({ctx:{get:(key)=>toolGate&&key==='approval'?approval:undefined},session,config:normalizeConfig(raw),
           stateStore:new AgyStateStore(join(root,'state.json')),presetId:mode})
         try {
-          agent.send(text)
+          agent.send(toolGate ? 'Run the fixture command once, then answer MOCK_AGY_BYOK_OK.' : text)
+          if (toolGate) {
+            for (let i=0;i<100&&!existsSync(join(scratch,'reached'));i++) await delay(50)
+            assert.ok(existsSync(join(scratch,'reached')), 'generation did not reach the fixture gate')
+            assert.equal(approved,true,'only the isolated command may be approved')
+            assert.equal(existsSync(marker),false,'fixture command must still be running when generation reaches the gate')
+            for (let i=0;i<100&&!existsSync(marker);i++) await delay(50)
+            assert.ok(existsSync(marker),'native background command did not complete while generation was held')
+            assert.equal(events.some(e=>e.type==='turn/end'),false)
+            writeFileSync(join(scratch,'release'),'')
+            console.log('Native tool finished while old generation was held: PASS')
+          }
           await agent.whenIdle()
           output=events.filter(e=>e.type==='assistant/message')
             .flatMap(e=>e.data.message.content).filter(block=>block.type==='text').map(b=>b.text).join('')
-          assert.equal(events.findLast(e=>e.type==='turn/end')?.data.reason,'completed')
+          assert.equal(events.findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
+          if (toolGate) {
+            assert.equal(events.filter(e=>e.type==='tool/call').length,1)
+            // Native jobs may include a completion notice as well as model
+            // text. For this mode only the fixed marker is relevant.
+            assert.match(output,/MOCK_AGY_BYOK_OK/)
+            output='MOCK_AGY_BYOK_OK'
+          }
         } finally { await agent.dispose() }
       }
       assert.equal(output.trim(),'MOCK_AGY_BYOK_OK')
       console.log(mode+': PASS')
     } catch {
+      if (toolGate) console.log(`Tool fixture: reached=${existsSync(join(scratch,'reached'))}; finished=${existsSync(marker)}`)
       console.log(mode+': NOT VERIFIED (marker or driver status)')
       process.exitCode=1
     }

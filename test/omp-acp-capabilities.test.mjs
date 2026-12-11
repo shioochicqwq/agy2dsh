@@ -609,6 +609,10 @@ test('reconcile handles digest, planTurn, replay budget, >8KiB/image toolResultD
   // Live resume when ledger matches
   const ledger = { entries: ledgerEntries([m1, a1]) }
   assert.equal(planTurn([m1, a1, m2], ledger).kind, 'resume')
+  const originalTool = { role: 'tool', toolCallId: 'stable', content: [{ type: 'text', text: 'before pruning' }] }
+  const toolLedger = { entries: ledgerEntries([m1, originalTool]) }
+  assert.equal(planTurn([m1, originalTool, m2], toolLedger).kind, 'resume')
+  assert.equal(planTurn([m1, { ...originalTool, content: [{ type: 'text', text: 'after pruning' }] }, m2], toolLedger).kind, 'fresh')
 
   // Checkpoint restore when no live ledger (e.g. after restart/fork/rewind)
   const restored = planTurn([m1, a1, m2], undefined)
