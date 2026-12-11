@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { linkSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
@@ -9,6 +10,8 @@ import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { normalizeConfig } from '../src/config.mjs'
 import { verifyNativeCheckpointBinary } from '../src/acp/agy-binary.mjs'
 import { projectStepRequest } from '../src/acp/step-request.mjs'
+import { openStepLoopback } from '../src/acp/step-loopback.mjs'
+import { committedStepProjection } from '../src/dsh-plugin/native-checkpoint.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
 
 const summary = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' },
@@ -114,7 +117,70 @@ test('request seam only substitutes the exact owned prefix with a committed summ
   assert.equal(projectStepRequest({ ...request, target: direct, body: cached }, { ...projection, target: direct }), cached)
 })
 
-for (const outcome of ['commit', 'save-failed', 'no-system-append']) {
+test('worker loopback projects only a committed wire prefix and streams status and response bytes unchanged', { timeout: 5000 }, async () => {
+  const target = '/v1beta/models/fixture:streamGenerateContent?alt=sse'
+  const owner = {}
+  const prefix = [{ role: 'user', parts: [{ text: 'old' }] }]
+  const tail = [{ role: 'user', parts: [{ text: 'current' }] }]
+  const message = { ...summary, content: [{ type: 'text', text: '<checkpoint>' }, ...summary.content] }
+  const events = [{ type: 'compaction/summary', data: { compactionId: 'checkpoint', shadowedSeqs: [5] } }]
+  const session = { snapshotEvents: () => events, deriveMessages: () => [message, retained] }
+  const capture = { owner, session, target, nodes: [5], prefix }
+  const observed = []
+  let release
+  const upstream = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    observed.push(Buffer.concat(chunks).toString())
+    if (req.url !== target) return res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"fixture"}')
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: first\n\n')
+    await new Promise(resolve => { release = resolve })
+    res.end('data: second\n\n')
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const relay = await openStepLoopback({ upstream: `http://127.0.0.1:${upstream.address().port}`, owner,
+    readProjection: () => committedStepProjection(session, capture) })
+  const send = (path, body, first = () => {}) => new Promise((resolve, reject) => {
+    const req = request(`${relay.origin}${path}`, { method: 'POST', headers: {
+      'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+    } }, res => {
+      const chunks = []
+      res.on('data', chunk => { if (!chunks.length) first(chunk.toString()); chunks.push(chunk) })
+      res.on('end', () => resolve([res.statusCode, Buffer.concat(chunks).toString()]))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+  try {
+    const body = JSON.stringify({ contents: [...prefix, ...tail], tools: [] }, null, 2)
+    const stream = () => send(target, body, chunk => {
+      assert.equal(chunk, 'data: first\n\n')
+      release() // Waiting for this first chunk proves the relay did not buffer the response.
+    })
+    assert.deepEqual(await stream(), [200, 'data: first\n\ndata: second\n\n'])
+    assert.equal(observed[0], body, 'a summary record without a successful end does not rewrite')
+    events.push({ type: 'compaction/end', data: { compactionId: 'checkpoint' } })
+    assert.equal(committedStepProjection(session, { ...capture, nodes: [6] }), undefined)
+    assert.deepEqual(await stream(), [200, 'data: first\n\ndata: second\n\n'])
+    assert.deepEqual(JSON.parse(observed[1]), { tools: [], contents: [
+      { role: 'user', parts: [{ text: '<checkpoint>\nDSH summary' }] }, ...tail,
+    ] })
+    assert.deepEqual(await send('/v1beta/models/fixture:countTokens', body), [401, '{"error":"fixture"}'])
+    assert.equal(observed[2], body)
+    assert.deepEqual(await send('/v1beta/models/fixture:generateContent', body), [401, '{"error":"fixture"}'])
+    assert.equal(observed[3], body)
+    assert.equal((await send('/v1internal:generateContent', body))[0], 404)
+    assert.equal(observed.length, 4, 'no alternate destination or auth-error retry')
+  } finally {
+    release?.()
+    await relay.close()
+    await new Promise(resolve => upstream.close(resolve))
+  }
+})
+
+for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-only']) {
   test(`DSH pressure delegation and native checkpoint rebind: ${outcome}`, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-compact-'))
     const store = new AgyStateStore(join(dir, 'state'))
@@ -125,8 +191,10 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append']) {
     }
     const events = []
     let messages = []
+    let replaceGeneration = 0
     const session = {
       id: 'dsh', header: { cwd: dir },
+      surface: { get replaceGeneration() { return replaceGeneration } },
       append(type, data) {
         if (type === 'user/message') messages.push(data)
         const event = { seq: events.length + 1, type, data }
@@ -148,8 +216,9 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append']) {
         assert.ok(['step/end', 'turn/start'].includes(events.at(-1).type))
         assert.equal(session.requestHeader().config.model, 'gemini-4-neon')
         if (engineCalls++ === 0) {
-          messages = [summary, retained]
-          session.append('compaction/end', { compactionId: 'checkpoint' })
+          replaceGeneration++
+          messages = outcome === 'pruning-only' ? [retained] : [summary, retained]
+          if (outcome !== 'pruning-only') session.append('compaction/end', { compactionId: 'checkpoint' })
         }
       },
     }
@@ -185,7 +254,7 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append']) {
     agent.send('Actual next request')
     await agent.whenIdle()
 
-    assert.equal(engineCalls, outcome === 'save-failed' ? 2 : 3)
+    assert.equal(engineCalls, outcome === 'save-failed' ? 1 : outcome === 'pruning-only' ? 3 : 2)
     const starts = requests.filter(({ method }) => method === 'session/new')
     const prompts = requests.filter(({ method }) => method === 'session/prompt')
     const closes = requests.filter(({ method }) => method === 'session/close').map(({ params }) => params.sessionId)
@@ -205,7 +274,8 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append']) {
     assert.equal(starts[1].params._meta, undefined, 'history is not elevated to system instructions')
     if (outcome !== 'save-failed') {
       const injected = prompts[1].params.prompt.slice(0, -1).map(b => b.text ?? '').join('\n')
-      assert.match(injected, /DSH summary/)
+      if (outcome === 'pruning-only') assert.doesNotMatch(injected, /DSH summary/)
+      else assert.match(injected, /DSH summary/)
       assert.match(injected, /Retained tail/)
       assert.doesNotMatch(injected, /Actual next request/)
       assert.ok(requests.some(({ method, params }) => method === 'session/set_config_option' &&

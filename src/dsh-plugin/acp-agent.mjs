@@ -330,7 +330,8 @@ export class AgyAcpAgent {
       content: Array.isArray(message?.content) ? message.content : [{ type: 'text', text: String(message ?? '') }],
       source: message?.source || { kind: 'user' },
     }
-    if (target === 'next-step' && this.status === 'running' && this.conn && this.nativeId) {
+    if (target === 'next-step' && this.status === 'running' && this.conn && this.nativeId &&
+        (!this.policy.compactor.enabled || this._activeTurn?.acceptingUpdates)) {
       // Native AGY ACP steering: concurrent session/prompt supersedes in-flight prompt.
       this._nextStep.push(normalized)
       void this._deliverSteer(normalized)
@@ -728,12 +729,17 @@ export class AgyAcpAgent {
 
   async _deliverSteer(message) {
     if (!this.conn || !this.nativeId || !this._activeTurn) return
+    const conn = this.conn
+    const nativeId = this.nativeId
+    const owner = this._activeTurn
     this.promptSeq += 1
     const seq = this.promptSeq
     this.session.append('user/message', message, { surfaceOp: 'append' })
     try {
       const blocks = await toAcpPromptBlocks(message, this._service('attachments'), this.activeAbort?.signal)
       if (blocks.length === 0) return
+      if (this.policy.compactor.enabled &&
+          (this.conn !== conn || this.nativeId !== nativeId || this._activeTurn !== owner || !owner.acceptingUpdates)) return
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
       await this.conn.request('session/prompt', {
         sessionId: this.nativeId,
@@ -786,7 +792,10 @@ export class AgyAcpAgent {
     let admitted = false
     try {
       const conn = await this._ensureConnected()
-      if (this.session.requestHeader?.()) {
+      const committed = this.policy.compactor.enabled ? latestNativeCheckpoint(this.session) : null
+      // A checkpoint already committed by DSH must hand off first. Retrying
+      // a failed rebind must not rerun the summary on that same history.
+      if (this.session.requestHeader?.() && (!committed || committed.id === this.appliedCompactionId)) {
         await this._considerDshCompaction(abort.signal, { beforeTurn: true })
       }
       await this._rebindCompactedSession(conn, abort.signal)
@@ -1385,6 +1394,7 @@ export class AgyAcpAgent {
         this.pendingPermissions.size !== 0 || this.pendingQuestions.size !== 0) return
     const engine = this._compactionEngine()
     if (!engine || typeof engine.compactIfNeeded !== 'function' || engine.config?.auto === false || this._nativeHasRunningTasks()) return
+    const before = this.session.surface?.replaceGeneration
     try {
       const header = this.session.requestHeader?.()
       const selected = this._activeTurn?.selectedModel ?? this._selectedModel
@@ -1399,6 +1409,14 @@ export class AgyAcpAgent {
     } catch (error) {
       signal.throwIfAborted()
       throw await compactionFailure(error, engine, this)
+    } finally {
+      // Basic may land tool pruning without a summary, or before a summary
+      // fails. The native store still contains the unpruned content.
+      if (typeof before === 'number' && this.session.surface.replaceGeneration !== before) {
+        this.nativeContextDirty = true
+        this.nativeCheckpoint = null
+        this._persistState()
+      }
     }
   }
 

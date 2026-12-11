@@ -57,6 +57,8 @@ async function loadAlpha3Modules() {
     dshAgent,
     dshAgentLoop,
     dshCompaction,
+    dshCompactionBasic,
+    dshTokenMeter,
     dshSessionFork,
   ] = await Promise.all([
     load('@deepseek-ai/cordis'),
@@ -69,6 +71,8 @@ async function loadAlpha3Modules() {
     load('@deepseek-ai/dsh-agent'),
     load('@deepseek-ai/dsh-agent-loop'),
     load('@deepseek-ai/dsh-compaction'),
+    load('@deepseek-ai/dsh-compaction-basic'),
+    load('@deepseek-ai/dsh-token-meter'),
     load('@deepseek-ai/dsh-session/fork'),
   ])
   return {
@@ -76,6 +80,7 @@ async function loadAlpha3Modules() {
     SessionStore: dshSession.SessionStore || dshSession.default,
     SessionProjectionRegistry: dshSessionProjection.SessionProjectionRegistry || dshSessionProjection.default,
     LlmRuntime: dshLlm.LlmRuntime || dshLlm.default,
+    LlmAdapter: dshLlm.LlmAdapter,
     createUserMessage: dshLlm.createUserMessage,
     SystemPrompt: dshSystemPrompt.SystemPrompt || dshSystemPrompt.default,
     ToolService: dshTools.ToolService || dshTools.default,
@@ -83,6 +88,8 @@ async function loadAlpha3Modules() {
     AgentRegistry: dshAgent.AgentRegistry || dshAgent.default,
     AgentLoop: dshAgentLoop.AgentLoop || dshAgentLoop.default,
     CompactionEngine: dshCompaction.CompactionEngine || dshCompaction.default,
+    BasicCompactionEngine: dshCompactionBasic.BasicCompactionEngine,
+    TokenMeter: dshTokenMeter.TokenMeter,
     compactCheckpointSource: dshCompaction.compactCheckpointSource,
     buildForkSeed: dshSessionFork.buildForkSeed,
   }
@@ -626,6 +633,78 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
     const boundary = events.at(-1).seq
     const seed = mods.buildForkSeed(events, boundary)
     assert.ok(seed.length >= events.length)
+  } finally {
+    await disposeAgent?.().catch(() => {})
+    await adapter.disposeAll().catch(() => {})
+    await ctx.fiber.dispose().catch(() => {})
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('alpha.3 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
+  if (!existsSync(ALPHA3_ROOT)) return t.skip('DSH 0.2.3-alpha.3 cache not available')
+  const mods = await loadAlpha3Modules()
+  const oldText = 'Bulk context that should be shadowed. '.repeat(200)
+  const summaryText = 'DSH_CHECKPOINT_FROM_SIDE_ROUTE'
+  const toolMarker = 'TOOL_STEP_THEN_CONTINUE'
+  let preCompactId, continuingId, sideCalls = 0
+  const { startTransport } = createRealMcpScriptedTransport(async ({ sessionId, blocks, mcpClient, emitUpdate }) => {
+    const prompt = blocks.map(b => b.text ?? '').join('\n')
+    if (prompt.includes(summaryText)) {
+      assert.doesNotMatch(prompt, /Bulk context that should be shadowed/)
+      assert.match(prompt, /acme_calc=12/)
+      continuingId = sessionId
+      emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CONTINUED_AFTER_CHECKPOINT' } })
+    } else {
+      assert.match(prompt, new RegExp(toolMarker))
+      preCompactId = sessionId
+      emitUpdate({ sessionUpdate: 'tool_call', title: 'mcp_ide-tools_acme_calc' })
+      await mcpClient.rpc('tools/call', { name: 'acme_calc', arguments: { op: 'add', a: 7, b: 5 },
+        _meta: { 'antigravity.google/conversation_id': sessionId } })
+    }
+    return { stopReason: 'end_turn' }
+  })
+  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, { startTransport })
+  let disposeAgent
+  try {
+    thirdPartyToolsPlugin.apply(ctx)
+    // Use only the engine's published configuration. The mock main model's capacity
+    // prices the first big input above pressure only after its tool step lands.
+    const originalResolveModel = adapter.resolveModel.bind(adapter)
+    adapter.resolveModel = async (provider, model) => ({ ...await originalResolveModel(provider, model), context: { contextWindow: 2048 } })
+    ctx.llm.registerAdapter(['fixture-summary'], new class extends mods.LlmAdapter {
+      async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 8192 } } }
+      async *stream(options) {
+        assert.equal(options.purpose, 'compaction')
+        assert.equal(options.model, 'digest')
+        assert.ok(adapter.getSessionHost(options.sessionId)?.hasPendingTurn, 'the main ACP prompt must still be parked')
+        sideCalls++
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: summaryText }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: summaryText } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }())
+    await ctx.plugin(mods.TokenMeter)
+    await ctx.plugin(mods.BasicCompactionEngine, { headroomTokens: 128, retainTokens: 1,
+      summarizationProvider: 'fixture-summary', summarizationModel: 'digest' })
+    const { agent, dispose } = await factory.createAgent(ctx, {
+      sessionId: `sess_${randomUUID()}`, meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    disposeAgent = dispose
+    agent.send(mods.createUserMessage({ content: [{ type: 'text', text: oldText + toolMarker }], source: { kind: 'user' } }), 'next-turn', true)
+    await agent.whenIdle()
+    const events = agent.session.snapshotEvents()
+    const committed = events.filter(e => e.type === 'compaction/end' && !e.data.error)
+    assert.equal(sideCalls, 1, JSON.stringify(events.filter(e => e.type === 'compaction/end' || e.type === 'turn/end')))
+    assert.equal(committed.length, 1)
+    assert.notEqual(continuingId, preCompactId)
+    assert.ok(events.some(e => e.type === 'tool/result' && e.seq < committed[0].seq))
+    assert.ok(events.some(e => e.type === 'step/start' && e.data.turn === committed[0].data.turn && e.seq > committed[0].seq))
+    assert.equal(events.filter(e => e.type === 'turn/start').length, 1)
+    assert.equal(events.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
+    assert.ok(agent.session.deriveMessages().some(m => m.source?.compactionId === committed[0].data.compactionId))
   } finally {
     await disposeAgent?.().catch(() => {})
     await adapter.disposeAll().catch(() => {})
