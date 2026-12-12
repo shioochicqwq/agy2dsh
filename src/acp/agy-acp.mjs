@@ -16,10 +16,23 @@ const MAX_FRAME = 24 * 1024 * 1024;
 
 // Do not pass DSH/Git/RCM/API-token environment variables into the agent or its tools.
 // HOME and standard XDG locations let AGY handle its own preconfigured local login.
+// Windows process creation needs its OS baseline too; on Windows the environment is
+// case-insensitive, so compare normalized names and keep the original spelling.
 // Preserve an explicit owner-set AGY_CLI_AUTO_COMPACT_OVERRIDE when present.
-export function agyEnv(env = process.env) {
-	return Object.fromEntries(Object.entries(env).filter(([key]) =>
-		/^(HOME|USER|LOGNAME|PATH|SHELL|TMPDIR|LANG|LANGUAGE|LC_[A-Z_]+|XDG_(CONFIG|DATA|CACHE|STATE|RUNTIME)_DIR|DBUS_SESSION_BUS_ADDRESS|AGY_CLI_AUTO_COMPACT_OVERRIDE)$/.test(key)));
+const WINDOWS_ENV = new Set([
+	'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USERDOMAIN',
+	'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR',
+	'TMP', 'TEMP', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
+	'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES',
+	'COMMONPROGRAMFILES(X86)',
+]);
+const BASE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|TMPDIR|LANG|LANGUAGE|LC_[A-Z_]+|XDG_(CONFIG|DATA|CACHE|STATE|RUNTIME)_DIR|DBUS_SESSION_BUS_ADDRESS|AGY_CLI_AUTO_COMPACT_OVERRIDE)$/;
+
+export function agyEnv(env = process.env, platform = process.platform) {
+	return Object.fromEntries(Object.entries(env).filter(([key]) => {
+		const name = platform === 'win32' ? key.toUpperCase() : key;
+		return BASE_ENV.test(name) || (platform === 'win32' && WINDOWS_ENV.has(name));
+	}));
 }
 
 export function openAgyAcp({ executable, cwd, geminiDir, logFile, agent, ideMcpPort, extraEnv, permissionPreset = 'workspace-write', sandbox = {}, spawnChild = spawn, onUpdate, onRequest, onClose }) {

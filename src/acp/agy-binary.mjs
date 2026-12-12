@@ -15,7 +15,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { accessSync, constants, createReadStream, existsSync } from 'node:fs'
+import { accessSync, constants, createReadStream, existsSync, statSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
@@ -41,7 +41,7 @@ function isExecutable(filePath) {
   if (!filePath || typeof filePath !== 'string') return false
   try {
     accessSync(filePath, constants.X_OK)
-    return true
+    return statSync(filePath).isFile()
   } catch {
     return false
   }
@@ -52,7 +52,8 @@ export function findOnPath(name, envPath = process.env.PATH || '') {
   if (name.includes('/') || name.includes('\\')) {
     return isExecutable(name) ? name : undefined
   }
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : ['']
+  const exts = process.platform !== 'win32' || path.extname(name) ? ['']
+    : name.toLowerCase() === 'dsh' ? ['.exe', '.cmd'] : ['.exe']
   for (const dir of String(envPath).split(path.delimiter)) {
     if (!dir) continue
     for (const ext of exts) {
@@ -70,7 +71,8 @@ export function readBinaryVersion(executable, { disableAutoUpdate = false } = {}
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 5_000,
-      ...(disableAutoUpdate ? { env: { ...agyEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: '1' } } : {}),
+      // Never let a version probe inherit DSH/Git/API environment secrets.
+      env: { ...agyEnv(), ...(disableAutoUpdate ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}) },
     }).trim()
   } catch {
     return null
@@ -326,6 +328,7 @@ export async function inspectAgyBinary({
   env = process.env,
   readVersion = true,
   homeDir = homedir(),
+  platform = process.platform,
 } = {}) {
   const envOverride = env?.AGY_BIN || env?.PI_AGY_PATH
   if (typeof executable === 'string' && executable.trim()) {
@@ -344,13 +347,20 @@ export async function inspectAgyBinary({
   if (onPath) {
     return { found: true, source: 'path', path: onPath, version: readVersion ? readBinaryVersion(onPath) : null }
   }
-  const localBin = path.join(homeDir, '.local', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy')
-  if (isExecutable(localBin)) {
-    return { found: true, source: 'user-local', path: localBin, version: readVersion ? readBinaryVersion(localBin) : null }
+  const localBinaries = [path.join(homeDir, '.local', 'bin', platform === 'win32' ? 'agy.exe' : 'agy')]
+  if (platform === 'win32') {
+    // Official PowerShell/CMD installers default here. PATH remains first so a
+    // host-managed installation is never shadowed by an old copy.
+    localBinaries.push(path.join(env?.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'), 'agy', 'bin', 'agy.exe'))
+  }
+  for (const localBin of localBinaries) {
+    if (isExecutable(localBin)) {
+      return { found: true, source: 'user-local', path: localBin, version: readVersion ? readBinaryVersion(localBin) : null }
+    }
   }
   const record = await readInstallRecord(managedDir).catch(() => undefined)
   if (record) {
-    const managed = releasePath(managedDir, record.version)
+    const managed = releasePath(managedDir, record.version, platform)
     if (isExecutable(managed)) {
       return { found: true, source: 'managed', path: managed, version: record.version, checkedAt: record.checkedAt }
     }
@@ -394,13 +404,15 @@ export async function resolveAgyBinary({
   fetchImpl = fetch,
   env = process.env,
   homeDir = homedir(),
+  platform = process.platform,
+  arch = process.arch,
 } = {}) {
-  const inspected = await inspectAgyBinary({ executable, managedDir, env, homeDir })
+  const inspected = await inspectAgyBinary({ executable, managedDir, env, homeDir, platform })
   if (inspected.found) {
     return inspected.path
   }
   if (autoInstall) {
-    const result = await updateAgyBinary(managedDir, { fetchImpl })
+    const result = await updateAgyBinary(managedDir, { fetchImpl, platform, arch })
     return result.path
   }
   throw new Error(

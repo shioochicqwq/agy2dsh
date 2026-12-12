@@ -406,6 +406,8 @@ test('real local AGY 1.5.26+ startDefaultBridgeTransport uses unified dsh-tools 
     await transport.connection.closeSession({ sessionId: created.sessionId })
   } finally {
     transport?.close()
+    // Windows keeps the worker's current directory locked until process exit.
+    await transport?.exited
     rmSync(workDir, { recursive: true, force: true })
   }
 })

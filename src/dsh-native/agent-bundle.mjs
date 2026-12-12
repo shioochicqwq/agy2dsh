@@ -12,7 +12,7 @@
  *     Legacy helpers (`DSH_NATIVE_TOOL_ROSTERS`, `buildDshNativePrompt`, etc.)
  *     are retained for backwards compatibility and standalone tests.
  */
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getDshNativeMode, parsePresetId } from '../harness-groups.mjs'
@@ -26,6 +26,7 @@ import {
 } from '../e2/frozen-e2.mjs'
 
 import { OPTIMIZED_AGENT_NAME, renderOptimizedAgentMarkdown } from './optimized-preview.mjs'
+import { nodeRuntimeEnv } from '../node-runtime.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MCP_HOST_SCRIPT = join(HERE, 'mcp-host.mjs')
@@ -127,6 +128,7 @@ export function resolveHarnessAcpOverlay(presetId, {
           command: nodeBin,
           args: [MCP_HOST_SCRIPT, '--mode', 'e2', '--workspace', cwd],
           env: [
+            ...nodeRuntimeEnv(),
             { name: 'AGY2DSH_MODE', value: 'e2' },
             { name: 'AGY2DSH_WORKSPACE', value: cwd },
             { name: 'DSH_PERMISSION_MODE', value: permissionPreset },
@@ -159,6 +161,7 @@ export function resolveHarnessAcpOverlay(presetId, {
         command: nodeBin,
         args: [MCP_HOST_SCRIPT, '--mode', `dsh-${modeId}`, '--workspace', cwd],
         env: [
+          ...nodeRuntimeEnv(),
           { name: 'AGY2DSH_MODE', value: `dsh-${modeId}` },
           { name: 'AGY2DSH_WORKSPACE', value: cwd },
           { name: 'DSH_PERMISSION_MODE', value: permissionPreset },
@@ -176,11 +179,24 @@ export function resolveHarnessAcpOverlay(presetId, {
 export function materializeAgentBundle(overlay, { baseDir }) {
   if (!overlay) return null
   const agentsDir = join(baseDir, 'config', 'agents')
-  mkdirSync(agentsDir, { recursive: true })
   const agentFile = join(agentsDir, `${overlay.agentName}.md`)
-  writeFileSync(agentFile, overlay.agentMarkdown, 'utf8')
+  const mcpConfigFile = join(baseDir, 'mcp_config.json')
+  let existing = { mcpServers: {} }
+  try {
+    existing = JSON.parse(readFileSync(mcpConfigFile, 'utf8').replace(/^\uFEFF/, ''))
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('AGY mcp_config.json is not valid JSON; refusing to overwrite it', { cause: error })
+    if (error?.code !== 'ENOENT') throw error
+  }
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing) ||
+      (existing.mcpServers !== undefined && (typeof existing.mcpServers !== 'object' ||
+        existing.mcpServers === null || Array.isArray(existing.mcpServers)))) {
+    throw new Error('AGY mcp_config.json has an unsupported shape; refusing to overwrite it')
+  }
   const mcpConfig = {
+    ...existing,
     mcpServers: {
+      ...existing.mcpServers,
       [overlay.mcpServerName]: {
         command: overlay.acpMcpServers[0].command,
         args: overlay.acpMcpServers[0].args,
@@ -191,7 +207,8 @@ export function materializeAgentBundle(overlay, { baseDir }) {
       },
     },
   }
-  const mcpConfigFile = join(baseDir, 'mcp_config.json')
+  mkdirSync(agentsDir, { recursive: true })
+  writeFileSync(agentFile, overlay.agentMarkdown, 'utf8')
   writeFileSync(mcpConfigFile, JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8')
   return { agentFile, mcpConfigFile }
 }

@@ -5,6 +5,7 @@
  * status/login, and orthogonal profile configuration snippets).
  */
 import { execFileSync } from 'node:child_process'
+import { dirname, join } from 'node:path'
 import { resolveBwrap } from '../src/acp/agy-sandbox.mjs'
 import {
   defaultManagedBinDir,
@@ -26,9 +27,16 @@ import {
 import { HARNESS_GROUPS, parsePresetId } from '../src/harness-groups.mjs'
 import { UPSTREAM_DSH_GO } from '../src/dsh-plugin/remote-compat.mjs'
 
-function runVersion(bin, args = ['--version']) {
+function runVersion(bin) {
   try {
-    return execFileSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+    const resolved = findOnPath(bin) ?? bin
+    // Windows npm installs a .cmd shim. Use the pinned package's Node entry
+    // directly, keeping paths with spaces out of command-shell parsing.
+    const shim = process.platform === 'win32' && /\.cmd$/i.test(resolved)
+    const entry = shim ? join(dirname(resolved), 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js') : resolved
+    return execFileSync(shim ? process.execPath : entry, shim ? [entry, '--version'] : ['--version'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000,
+    }).trim()
   } catch {
     return null
   }
@@ -73,15 +81,19 @@ async function cmdCheck(flags) {
   const ncPath = findOnPath('nc')
   const report = {
     pinnedDshVersion: DSH_PINNED_VERSION,
+    platform: process.platform,
+    arch: process.arch,
     detectedDshBin: dshBin,
     detectedDshVersion: dshVer,
     dshVersionExactMatch: dshVer === DSH_PINNED_VERSION,
     agyBinary: agy,
     agyAuth: auth,
     ncAvailableForBridge: Boolean(ncPath),
+    ncRequiredFor: 'Eager tools in dual mode (explicit, AGY < 1.5.26 or unknown version)',
     ncPath: ncPath || null,
     bwrapAvailable: Boolean(bwrap),
     bwrapPath: bwrap || null,
+    externalSandboxSupported: process.platform === 'linux',
     remoteUpstream: UPSTREAM_DSH_GO.repo,
     remoteVerifiedRelease: UPSTREAM_DSH_GO.verifiedRelease,
   }

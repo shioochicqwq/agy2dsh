@@ -10,7 +10,7 @@ import { presentNativeArtifact } from '../src/dsh-plugin/artifact-present.mjs'
 import { reviewNativePlan } from '../src/dsh-plugin/plan-review.mjs'
 import { buildPatch } from '../scripts/generate-presets.mjs'
 import { shouldUseNativeAgyAgent } from '../src/dsh-plugin/agent-factory.mjs'
-import { resolveHarnessAcpOverlay } from '../src/dsh-native/agent-bundle.mjs'
+import { materializeAgentBundle, resolveHarnessAcpOverlay } from '../src/dsh-native/agent-bundle.mjs'
 
 const route = { provider: 'antigravity-acp', model: 'gemini-4-neon' }
 const stock = 'You are a coding agent powered by the gemini-4-neon model.'
@@ -49,8 +49,9 @@ test('Antigravity identity is exact, provider-local and idempotent; does not rew
 
 test('the installed upstream preset sources regenerate the checked-in patch exactly', (t) => {
   const root = process.env.AGY2DSH_DSH_ALPHA3_DIR
-  const web = root && join(root, 'node_modules/@deepseek-ai/dsh-web-app')
-  if (!web || !existsSync(web)) return t.skip('stage DSH alpha.3 to verify exact roster parity')
+  const web = root && [root, join(root, 'node_modules/@deepseek-ai/dsh')]
+    .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh-web-app')).find(dir => existsSync(dir))
+  if (!web) return t.skip('stage DSH alpha.3 to verify exact roster parity')
   const yml = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   assert.equal(buildPatch(yml, web), yml)
   for (const mode of ['standard','ptc','cordis']) {
@@ -89,6 +90,24 @@ test('optimized preview is a controlled prompt experiment; native and E2 overlay
   assert.ok(preview.agentMarkdown.length > e2.agentMarkdown.length)
   assert.ok(preview.agentMarkdown.length < 2400, 'candidate prompt budget, not a token/performance claim')
   assert.ok(shouldUseNativeAgyAgent({ presetId: 'agy-optimized-preview' }))
+})
+
+test('AGY agent materialization preserves an existing MCP configuration', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-mcp-config-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const overlay = resolveHarnessAcpOverlay('agy-optimized-preview', { cwd: dir, dshHome: dir })
+  writeFileSync(join(dir, 'mcp_config.json'), '\uFEFF' + JSON.stringify({
+    mcpServers: { user_server: { command: 'user-command', args: ['keep'] } },
+    unrelated: true,
+  }))
+  materializeAgentBundle(overlay, { baseDir: dir })
+  const saved = JSON.parse(readFileSync(join(dir, 'mcp_config.json'), 'utf8'))
+  assert.deepEqual(saved.mcpServers.user_server, { command: 'user-command', args: ['keep'] })
+  assert.equal(saved.unrelated, true)
+  assert.ok(saved.mcpServers[overlay.mcpServerName])
+  writeFileSync(join(dir, 'mcp_config.json'), '{broken')
+  assert.throws(() => materializeAgentBundle(overlay, { baseDir: dir }), /refusing to overwrite/)
+  assert.equal(readFileSync(join(dir, 'mcp_config.json'), 'utf8'), '{broken')
 })
 
 test('artifact reader ignores malformed, private, oversized and linked files, scanning only a native session', async (t) => {

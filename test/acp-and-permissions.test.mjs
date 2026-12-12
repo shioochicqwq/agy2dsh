@@ -1,13 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { importHostModule } from '../src/node-runtime.mjs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agyAcpArgs, permissionCatalog } from '../src/acp/agy-sandbox.mjs'
+import { invocationPipePath, openInvocationHooks } from '../src/acp/invocation-hooks.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { normalizeConfig } from '../src/config.mjs'
+
+test('invocation hooks use the platform local endpoint', async () => {
+  const pipe = invocationPipePath({ pid: 42, id: 'fixture' })
+  assert.equal(pipe, '\\\\.\\pipe\\agy2dsh-42-fixture')
+  const hooks = await openInvocationHooks()
+  try {
+    if (process.platform === 'win32') assert.ok(hooks.path.startsWith(`\\\\.\\pipe\\agy2dsh-${process.pid}-`))
+    else assert.ok(hooks.path.endsWith('invocation.sock'))
+  } finally {
+    await hooks.close()
+  }
+})
 
 function makeFakeSession(id, cwd) {
   const events = []
@@ -183,7 +196,7 @@ test('AgyAcpAgent streams deltas, projects tool calls/diffs, and routes approval
       ctx: rootCtx,
       agentCtx: rootCtx,
       session,
-      config: normalizeConfig({ stateFile: join(dir, 'sessions.json') }),
+      config: normalizeConfig({ stateFile: join(dir, 'sessions.json'), acp: { executable: 'mock-agy' } }),
       stateStore: store,
       presetId: 'agy-native',
       connect,
@@ -230,7 +243,7 @@ test('permission switching enforces explicit confirmDanger, rejects unconfigured
       ctx: { get: () => undefined },
       agentCtx: {},
       session,
-      config: normalizeConfig({ stateFile: join(dir, 'sessions.json') }),
+      config: normalizeConfig({ stateFile: join(dir, 'sessions.json'), acp: { executable: 'mock-agy' } }),
       stateStore: store,
       presetId: 'agy-native',
       connect,
@@ -281,7 +294,7 @@ test('cancel aborts in-flight turn, notifies ACP session/cancel, and closes unse
       ctx: { get: () => undefined },
       agentCtx: {},
       session,
-      config: normalizeConfig({ stateFile: join(dir, 'sessions.json') }),
+      config: normalizeConfig({ stateFile: join(dir, 'sessions.json'), acp: { executable: 'mock-agy' } }),
       stateStore: store,
       presetId: 'agy-native',
       connect,
@@ -447,9 +460,9 @@ for (const scenario of ['retained', 'summarized', 'no pressure', 'unknown', 'uns
       },
     }
     if (success && process.env.AGY2DSH_DSH_ALPHA3_DIR) {
-      const req = createRequire(join(process.env.AGY2DSH_DSH_ALPHA3_DIR,'node_modules/@deepseek-ai/dsh/package.json'))
-      const { Context } = await import(req.resolve('@deepseek-ai/cordis'))
-      const { LocalAttachmentStore } = await import(req.resolve('@deepseek-ai/dsh-attachment-local'))
+      const entry = join(process.env.AGY2DSH_DSH_ALPHA3_DIR, 'node_modules/@deepseek-ai/dsh/package.json')
+      const { Context } = await importHostModule('@deepseek-ai/cordis', entry)
+      const { LocalAttachmentStore } = await importHostModule('@deepseek-ai/dsh-attachment-local', entry)
       const ctx = new Context()
       t.after(() => ctx.fiber.dispose())
       await ctx.plugin(LocalAttachmentStore, { dshHome: dir })

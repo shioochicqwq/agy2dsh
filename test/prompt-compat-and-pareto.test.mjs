@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -123,7 +124,7 @@ test('Pi edit[] port applies batch edits atomically with CRLF/BOM preservation a
 })
 
 test('MCP host executes Pi edit[] and write with zero observation tax (no prior read required)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-mcp-'))
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh MCP 中文-'))
   try {
     const target = join(dir, 'sample.txt')
     writeFileSync(target, 'foo = 1\nbar = 2\n', 'utf8')
@@ -150,6 +151,26 @@ test('MCP host executes Pi edit[] and write with zero observation tax (no prior 
     })
     assert.notEqual(editRes.isError, true)
     assert.equal(readFileSync(target, 'utf8'), 'foo = 100\nbar = 200\n')
+    const outside = await srv.handleRequest({ method: 'tools/call', params: {
+      name: 'edit', arguments: { path: join('..', 'outside.txt'), edits: [{ oldText: 'x', newText: 'y' }] },
+    } })
+    assert.equal(outside.isError, true)
+    assert.match(outside.content[0].text, /escapes workspace/)
+
+    const [server] = resolveHarnessAcpOverlay('agy-optimized-preview', { cwd: dir }).acpMcpServers
+    const init = execFileSync(server.command, server.args, {
+      cwd: dir, encoding: 'utf8', timeout: 5000,
+      input: JSON.stringify({ jsonrpc: '2.0', method: 'initialize', params: {}, id: 1 }) + '\r\n',
+    })
+    assert.ok(JSON.parse(init).result.capabilities.tools)
+    if (process.platform === 'win32') {
+      const shell = createMcpToolServer({ mode: 'e2', workspace: dir })
+      const result = await shell.handleRequest({ method: 'tools/call', params: {
+        name: 'bash', arguments: { command: 'echo test', description: 'Check shell availability' },
+      } })
+      assert.equal(result.isError, true)
+      assert.match(result.content[0].text, /requires \/bin\/bash/)
+    }
 
     // AGY Native overlay returns null (no MCP override)
     assert.equal(resolveHarnessAcpOverlay('agy-native', { cwd: dir }), null)

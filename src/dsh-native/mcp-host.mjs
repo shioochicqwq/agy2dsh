@@ -14,8 +14,9 @@
  * (newline-delimited JSON, MCP protocolVersion 2024-11-05 / 2025-03-26).
  */
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { readFile, readdir, stat } from 'node:fs/promises'
-import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { isAbsolute, resolve as resolvePath, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { applyAtomicEdits, normalizeEditArgs } from './pi-edit-tool.mjs'
 import { atomicWriteText, withFileMutationQueue } from './utils.mjs'
@@ -42,8 +43,9 @@ function resolveInWorkspace(workspace, targetPath, permissionMode) {
     throw new Error(`write denied in read-only permission mode: ${abs}`)
   }
   if (permissionMode === 'workspace-write') {
-    const rel = abs.startsWith(workspace + '/') || abs === workspace
-    if (!rel) throw new Error(`path escapes workspace in workspace-write mode: ${abs}`)
+    if (abs !== workspace && !abs.startsWith(workspace + sep)) {
+      throw new Error(`path escapes workspace in workspace-write mode: ${abs}`)
+    }
   }
   return abs
 }
@@ -153,9 +155,12 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
           throw new Error('bash execution blocked in read-only mode')
         }
         const timeoutMs = Number(args.timeoutMs) || 60_000
+        // Report an unavailable Bash as a tool error without crashing the MCP worker.
+        if (process.platform === 'win32') throw new Error('This tool requires /bin/bash on a Unix host')
+        const child = spawn('/bin/bash', ['-lc', String(args.command)], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
+        await once(child, 'spawn')
         if (args.background === true) {
           const id = `job-${nextJobId++}`
-          const child = spawn('/bin/bash', ['-lc', String(args.command)], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
           const state = { id, command: String(args.command), pid: child.pid, running: true, exitCode: null, output: '', child }
           const append = (chunk) => { state.output = (state.output + chunk.toString('utf8')).slice(-65536) }
           child.stdout.on('data', append)
@@ -165,7 +170,6 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
           return JSON.stringify({ jobId: id, pid: child.pid, status: 'running' })
         }
         return await new Promise((resolve) => {
-          const child = spawn('/bin/bash', ['-lc', String(args.command)], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
           let out = ''
           const append = (chunk) => { out = (out + chunk.toString('utf8')).slice(-131072) }
           child.stdout.on('data', append)
@@ -309,7 +313,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
   return { handleRequest, tools: activeDefs, progressive }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.main) {
   const { mode, workspace } = parseCli(process.argv.slice(2))
   const server = createMcpToolServer({ mode, workspace })
   const decoder = new StringDecoder('utf8')

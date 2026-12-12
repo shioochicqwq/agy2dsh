@@ -16,7 +16,7 @@
  * (including third-party compactors), approvals, permissions, subagents, session
  * fork/rewind/edit, and `dsh-Go` Remote work naturally with zero plugin-specific glue.
  */
-import { createRequire } from 'node:module'
+import { importHostModule } from '../node-runtime.mjs'
 import { AgyAcpAgent } from './acp-agent.mjs'
 import { AgyStateStore } from '../acp/state-store.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
@@ -47,15 +47,6 @@ export function shouldUseNativeAgyAgent({ presetId, savedState }) {
 function isDshNativeAgyPreset(presetId) {
   const desc = presetId ? getPresetDescriptor(presetId) : undefined
   return desc?.group === 'dsh-native' && desc.compatibility === true
-}
-
-async function importHostModule(specifier) {
-  try {
-    return await import(specifier)
-  } catch {
-    const hostReq = createRequire(process.argv[1] || import.meta.url)
-    return await import(hostReq.resolve(specifier))
-  }
 }
 
 /**

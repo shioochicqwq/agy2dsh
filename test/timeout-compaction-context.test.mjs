@@ -12,6 +12,7 @@ import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { DEFAULT_CONFIG, normalizeConfig } from '../src/config.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
+import { nodeRuntimeEnv } from '../src/node-runtime.mjs'
 
 function createMockChild() {
   const child = new EventEmitter()
@@ -83,6 +84,51 @@ test('agy-acp.mjs: normal prompt survives >30min silence while ordinary RPCs, ex
   } finally {
     mock.timers.reset()
   }
+})
+
+test('agyEnv keeps the Windows OS baseline needed to spawn and persist native AGY state', () => {
+  const windows = agyEnv({
+    Path: 'C:\\Windows\\System32',
+    HOME: 'C:\\Users\\dev',
+    USERPROFILE: 'C:\\Users\\dev',
+    HOMEDRIVE: 'C:',
+    HOMEPATH: '\\Users\\dev',
+    USERNAME: 'dev',
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    APPDATA: 'C:\\Users\\dev\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local',
+    TEMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    TMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    LANG: 'C.UTF-8',
+    DSH_SECRET: 'do-not-forward',
+    DEEPSEEK_API_KEY: 'do-not-forward',
+  }, 'win32')
+  assert.deepEqual(windows, {
+    Path: 'C:\\Windows\\System32',
+    HOME: 'C:\\Users\\dev',
+    USERPROFILE: 'C:\\Users\\dev',
+    HOMEDRIVE: 'C:',
+    HOMEPATH: '\\Users\\dev',
+    USERNAME: 'dev',
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    APPDATA: 'C:\\Users\\dev\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local',
+    TEMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    TMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    LANG: 'C.UTF-8',
+  })
+})
+
+test('Desktop Electron runs MCP helper scripts as Node instead of opening another app', () => {
+  assert.deepEqual(nodeRuntimeEnv({}), [])
+  assert.deepEqual(nodeRuntimeEnv({ electron: '41.0.0', node: '24.22.3' }),
+    [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }])
 })
 
 test('AGY Native gets the best-effort internal compaction hint; E2 stays frozen', async (t) => {

@@ -64,7 +64,8 @@ test('DSH Native enumerates ALL upstream DSH 0.2.3-alpha.3 presets', () => {
     join(homedir(), '.cache/agy2dsh-dsh-alpha3'),
   ].filter(Boolean)
   const alpha3PresetsDir = candidates
-    .map((dir) => `${dir}/node_modules/@deepseek-ai/dsh-web-app/presets`)
+    .flatMap(dir => [dir, join(dir, 'node_modules/@deepseek-ai/dsh')])
+    .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh-web-app/presets'))
     .find((p) => existsSync(p))
   if (alpha3PresetsDir) {
     const upstreamIds = readdirSync(alpha3PresetsDir)
@@ -119,7 +120,9 @@ test('parsePresetId resolves canonical IDs and shorthands cleanly', () => {
 test('package.json and cordis.patch.yml pin DSH 0.2.3-alpha.3 and declare compatible presets', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.engines.dsh, '0.2.3-alpha.3')
+  assert.equal(pkg.engines.node, '^24.22.3 || >=26.13.1')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
+  assert.ok(pkg.files.includes('docs/*.md'))
 
   const yml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.doesNotMatch(yml, /includeHarnessIdentity/)

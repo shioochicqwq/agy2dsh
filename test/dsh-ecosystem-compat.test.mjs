@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import net from 'node:net'
-import { createRequire } from 'node:module'
+import { importHostModule } from '../src/node-runtime.mjs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -44,8 +44,7 @@ const ALPHA3_ROOT = [
   .find((p) => existsSync(join(p, 'dsh', 'package.json'))) ?? join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app/node_modules/@deepseek-ai')
 
 async function loadAlpha3Modules() {
-  const req = createRequire(join(ALPHA3_ROOT, 'dsh', 'package.json'))
-  const load = (spec) => import(req.resolve(spec))
+  const load = (spec) => importHostModule(spec, join(ALPHA3_ROOT, 'dsh', 'package.json'))
   const [
     cordis,
     dshSession,
@@ -964,8 +963,7 @@ test('pinned DSH alpha.3 marks the actual upstream todo registration, not its na
   const mods = await loadAlpha3Modules()
   const ctx = new mods.Context()
   const anchor = join(ALPHA3_ROOT, 'dsh', 'lib', 'bin.js')
-  const req = createRequire(anchor)
-  const todo = await import(req.resolve('@deepseek-ai/dsh-tool-todo'))
+  const todo = await importHostModule('@deepseek-ai/dsh-tool-todo', anchor)
   try {
     await ctx.plugin(mods.SessionProjectionRegistry)
     await ctx.plugin(mods.SystemPrompt, { includeHarnessIdentity: false })

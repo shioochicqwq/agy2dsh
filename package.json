@@ -1,7 +1,7 @@
 {
   "name": "agy2dsh",
   "version": "0.2.0",
-  "description": "Antigravity ACP provider for DSH 0.2.3-alpha.3 and third-party presets, with AGY Native, AGY Optimized and dsh-Go support.",
+  "description": "Antigravity ACP provider, AGY Native and AGY Optimized for the DSH 0.2.3-alpha.3 Web profile and third-party presets.",
   "type": "module",
   "main": "./src/index.mjs",
   "bin": {
@@ -29,9 +29,9 @@
     "bin",
     "src",
     "scripts",
-    "docs/host-actions.md",
-    "docs/research/dsh-go-local.md",
-    "docs/research/dsh-go-remote.md",
+    "docs/*.md",
+    "docs/research/dsh-go-*.md",
+    "docs/research/native-host-services-audit.md",
     "locale",
     "cordis.patch.yml",
     "README.md",
@@ -58,7 +58,7 @@
     }
   },
   "engines": {
-    "node": ">=22.0.0",
+    "node": "^24.22.3 || >=26.13.1",
     "dsh": "0.2.3-alpha.3"
   },
   "peerDependencies": {

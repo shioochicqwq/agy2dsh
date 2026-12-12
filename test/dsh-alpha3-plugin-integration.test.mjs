@@ -243,7 +243,10 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     standardOperation('npm-pack-directory', () => mkdirSync(packDir, { recursive: true }))
     const packArgs = installerPaths ? ['pack', ROOT, '--pack-destination', packDir, '--offline'] :
       ['pack', '--pack-destination', packDir]
-    const packOut = standardOperation('npm-pack', () => execFileSync('npm', packArgs, {
+    // Windows npm.cmd is not executable via execFileSync without a shell.
+    const npmCli = process.platform === 'win32' && (process.env.npm_execpath ||
+      join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+    const packOut = standardOperation('npm-pack', () => execFileSync(npmCli ? process.execPath : 'npm', npmCli ? [npmCli, ...packArgs] : packArgs, {
       cwd: installerPaths ? workDir : ROOT,
       ...(installerPaths ? { env, stdio: ['ignore', 'pipe', 'pipe'] } : {}),
       encoding: 'utf8',

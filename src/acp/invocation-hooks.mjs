@@ -1,13 +1,22 @@
 import { mkdtemp, rmdir } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-/** One private Unix socket per worker. The hook supplies timing and correlation
- * only. Tool data and permission decisions stay on the original ACP connection. */
+/** A Windows named pipe has no filesystem entry, so it needs no temporary
+ * directory or cleanup. */
+export function invocationPipePath({ pid = process.pid, id = randomUUID() } = {}) {
+  return `\\\\.\\pipe\\agy2dsh-${pid}-${id}`
+}
+
+/** One private local endpoint per worker. Unix uses a mode-0700 temporary
+ * directory and socket; Windows uses a named pipe. The hook supplies timing
+ * and correlation only. Tool data and permission decisions stay on the
+ * original ACP connection. */
 export async function openInvocationHooks() {
-  const dir = await mkdtemp(join(tmpdir(), 'agy2dsh-'))
-  const path = join(dir, 'invocation.sock')
+  const dir = process.platform === 'win32' ? undefined : await mkdtemp(join(tmpdir(), 'agy2dsh-'))
+  const path = dir ? join(dir, 'invocation.sock') : invocationPipePath()
   let active
   const sockets = new Set()
   const server = createServer(socket => {
@@ -33,7 +42,7 @@ export async function openInvocationHooks() {
       server.listen(path, resolve)
     })
   } catch (error) {
-    await rmdir(dir)
+    if (dir) await rmdir(dir).catch(() => {})
     throw error
   }
   let closing
@@ -89,7 +98,7 @@ export async function openInvocationHooks() {
     close() {
       active?.release()
       for (const socket of sockets) socket.destroy()
-      return closing ??= new Promise(resolve => server.close(resolve)).then(() => rmdir(dir))
+      return closing ??= new Promise(resolve => server.close(resolve)).then(() => dir && rmdir(dir))
     },
   }
 }

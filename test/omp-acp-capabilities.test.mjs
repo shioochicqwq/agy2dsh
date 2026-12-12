@@ -93,6 +93,8 @@ test('agy-binary respects pre-installed binaries, verifies SHA-512, and rejects 
     assert.equal(await agyPlatformKey('linux', 'x64', { fileExists: () => false }), 'linux_amd64')
     assert.equal(await agyPlatformKey('linux', 'arm64', { fileExists: () => true }), 'linux_arm64_musl')
     assert.equal(await agyPlatformKey('darwin', 'arm64'), 'darwin_arm64')
+    assert.equal(await agyPlatformKey('win32', 'x64'), 'windows_amd64')
+    assert.equal(await agyPlatformKey('android', 'arm64'), 'android_arm64')
 
     // Missing binary fails with clear guidance when autoInstall is false
     await assert.rejects(
@@ -108,8 +110,7 @@ test('agy-binary respects pre-installed binaries, verifies SHA-512, and rejects 
     )
 
     // Pre-installed executable via explicit config is respected without touching managed dir
-    const localFake = join(dir, 'existing-agy')
-    writeFileSync(localFake, '#!/bin/sh\necho 1.5.25\n', { mode: 0o755 })
+    const localFake = process.execPath
     const inspected = await inspectAgyBinary({
       executable: localFake,
       managedDir: join(dir, 'managed'),
@@ -118,7 +119,21 @@ test('agy-binary respects pre-installed binaries, verifies SHA-512, and rejects 
     assert.equal(inspected.found, true)
     assert.equal(inspected.source, 'config')
     assert.equal(inspected.path, localFake)
-    assert.equal(inspected.version, '1.5.25')
+    assert.equal(inspected.version, process.version)
+
+    // Official Windows installer default, used only when PATH did not resolve agy.
+    const localAppData = join(dir, 'LocalAppData')
+    const officialWindows = join(localAppData, 'agy', 'bin', 'agy.exe')
+    mkdirSync(join(localAppData, 'agy', 'bin'), { recursive: true })
+    writeFileSync(officialWindows, 'fixture', { mode: 0o755 })
+    const windows = await inspectAgyBinary({
+      managedDir: join(dir, 'managed-windows'),
+      env: { PATH: '', LOCALAPPDATA: localAppData },
+      homeDir: join(dir, 'windows-home'),
+      platform: 'win32',
+      readVersion: false,
+    })
+    assert.deepEqual([windows.found, windows.source, windows.path], [true, 'user-local', officialWindows])
 
     // SHA-512 verified managed install from official Google manifest
     const binaryBytes = Buffer.from('#!/bin/sh\necho 1.5.99\n', 'utf8')

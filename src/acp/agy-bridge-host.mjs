@@ -34,6 +34,7 @@ import {
   verifyNativeCheckpointBinary,
 } from './agy-binary.mjs'
 import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-pressure-hint.mjs'
+import { nodeRuntimeEnv } from '../node-runtime.mjs'
 import {
   conversationStorePath,
   deleteConversation,
@@ -479,7 +480,7 @@ export async function startDefaultBridgeTransport({
   } else {
     const hasNc = Boolean(findOnPath('nc'))
     if (initialEager.length > 0 && !hasNc) {
-      throw new Error('Antigravity CLI < 1.5.26 needs `nc` (netcat) on PATH for its --ide-mcp-port tool bridge')
+      throw new Error('Antigravity dual mode needs `nc` (netcat) on PATH for its --ide-mcp-port tool bridge')
     }
     try {
       if (initialEager.length > 0 || (hasAnyTools && hasNc)) {
@@ -509,7 +510,7 @@ export async function startDefaultBridgeTransport({
           name: UNIFIED_MCP_SERVER_NAME,
           command: process.execPath,
           args: [MCP_STDIO_RELAY_SCRIPT, String(unifiedBridge.port)],
-          env: [],
+          env: nodeRuntimeEnv(),
         },
       ]
     : lazyBridge
@@ -518,7 +519,7 @@ export async function startDefaultBridgeTransport({
             name: LAZY_MCP_SERVER_NAME,
             command: process.execPath,
             args: [MCP_STDIO_RELAY_SCRIPT, String(lazyBridge.port)],
-            env: [],
+            env: nodeRuntimeEnv(),
           },
         ]
       : []
