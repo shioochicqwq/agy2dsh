@@ -104,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
         handoff_dir = self.server.handoff_dir
         if handoff_dir and roundtripped:
             (handoff_dir / "old-inference-forwarded").touch()
-        handoff = handoff_dir and any("agy-acp/run_command" in part.get("text", "") or "FIXTURE_NEXT_TURN" in part.get("text", "") for part in parts)
+        handoff = handoff_dir and any(f"agy-acp/{fn}" in part.get("text", "") or "FIXTURE_NEXT_TURN" in part.get("text", "") for part in parts)
         if handoff:
             pending = any('"status":"pending"' in part.get("text", "") for part in parts) and not any('"status":"completed"' in part.get("text", "") for part in parts)
             if pending and not (handoff_dir / "finish-task").exists():
@@ -116,6 +116,10 @@ class Handler(BaseHTTPRequestHandler):
                 (handoff_dir / "candidate-function-response").touch()
             if not roundtripped and any("FIXTURE_NATIVE_OUTPUT" in part.get("text", "") for part in parts):
                 (handoff_dir / "candidate-result").touch()
+            if not roundtripped and any("FIXTURE_SECOND_OUTPUT" in part.get("text", "") for part in parts):
+                (handoff_dir / "second-result").touch()
+            if not roundtripped and any("{}" in part.get("text", "") and "agy-acp/write_file" in part["text"] for part in parts):
+                (handoff_dir / "candidate-json").touch()
         if fn and fn in declared and not roundtripped and not handoff:
             args = self.server.fixture_args if isinstance(self.server.fixture_args, list) else [self.server.fixture_args]
             chunks = [response({"functionCall": {"name": fn, "args": arg}}, i == len(args) - 1) for i, arg in enumerate(args)]

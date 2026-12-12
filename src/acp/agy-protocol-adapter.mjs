@@ -291,6 +291,14 @@ const KIND_TOOL_MAP = {
 	fetch: 'web_fetch',
 };
 
+// Known synchronous result producers. Task launchers, interaction tools and
+// opaque third-party calls stay with their original prompt.
+const nativeResultTools = new Set(['read_file', 'write_file', 'edit_file', 'search_web']);
+
+export function supportsNativeResult(name) {
+	return nativeResultTools.has(name);
+}
+
 function parseInputObject(raw) {
 	if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
 	if (typeof raw === 'string' && raw.trim().startsWith('{')) {
@@ -455,6 +463,7 @@ export function nativeToolResultParts(content, rawOutput) {
 
 export function createToolTracker() {
 	const calls = new Map(); // callId -> record
+	let stableIds = true;
 	const permissionHints = []; // OMP #17950 fallback when permission toolCallId != execution toolCallId
 	const findMatchingHint = (kind, args, locations) => {
 		const key = matchKeyOf(kind, args, locations);
@@ -465,6 +474,7 @@ export function createToolTracker() {
 	};
 	return {
 		size: () => calls.size,
+		hasStableIds: () => stableIds,
 		allSettled: () => [...calls.values()].every((c) => c.settled),
 		get: (callId) => calls.get(callId),
 		recordPermission(toolCall) {
@@ -502,8 +512,15 @@ export function createToolTracker() {
 		},
 		accept(u, now = Date.now()) {
 			const callId = typeof u?.toolCallId === 'string' ? u.toolCallId : '';
+			if (!callId.trim()) stableIds = false;
 			if (!callId) return {};
 			let record = calls.get(callId);
+			// Preserve the ordinary display path for incomplete or ambiguous streams,
+			// but never transfer ownership based on an orphan, alias or repeated id.
+			if (record) {
+				if (record.settled || u.sessionUpdate !== 'tool_call_update' || (u.name != null && u.name !== record.rawName)) stableIds = false;
+			} else if (u.sessionUpdate !== 'tool_call' || !u.name) stableIds = false;
+			if (u.content != null && !Array.isArray(u.content)) stableIds = false;
 			let emitCall;
 			let emitResult;
 			const incomingDiffs = extractDiffsFromContent(u.content);
@@ -547,12 +564,19 @@ export function createToolTracker() {
 				if (typeof u.status === 'string') record.state = u.status;
 			}
 			if (Array.isArray(u.content)) record.content = u.content;
-			if (u.rawOutput !== undefined) record.rawOutput = u.rawOutput;
+			if (u.rawOutput != null) record.rawOutput = u.rawOutput;
 			const terminal = ['completed', 'failed', 'cancelled'].includes(u.status);
 			if (terminal && !record.settled) {
 				record.settled = true;
 				record.finishedAt = now;
-				const parts = nativeToolResultParts(record.content, record.rawOutput);
+				const structured = supportsNativeResult(record.rawName);
+				const parts = nativeToolResultParts(record.content, structured ? undefined : record.rawOutput);
+				// Keep the complete JSON value in replayable history. A display label
+				// or one property (e.g. message) can omit the rest of the result.
+				if (structured && record.rawOutput != null) {
+					const text = typeof record.rawOutput === 'string' ? record.rawOutput : JSON.stringify(record.rawOutput);
+					if (text && !parts.some(part => part.type === 'text' && part.text === text)) parts.push({ type: 'text', text });
+				}
 				// ACP can leave a progress label in content and put the actual
 				// command output only in rawOutput. DSH replays message parts, not meta.
 				const output = record.rawOutput?.output;
@@ -573,6 +597,7 @@ export function createToolTracker() {
 					...(diffs.length ? { diffs } : {}),
 					...(primaryPath ? { path: primaryPath } : {}),
 					agy: {
+						status: u.status,
 						...(record.rawName ? { name: record.rawName } : {}),
 						...(record.argsRaw ? { arguments: record.argsRaw } : {}),
 						...(record.rawOutput !== undefined ? { rawOutput: record.rawOutput } : {}),

@@ -19,7 +19,13 @@ const overlap = process.argv.includes('--tool-overlap')
 const failCandidate = process.argv.includes('--handoff-failure')
 const cancelHandoff = process.argv.includes('--handoff-cancel')
 const multi = process.argv.includes('--handoff-multi')
-const handoff = failCandidate || cancelHandoff || multi || process.argv.includes('--tool-handoff')
+const hookImage = process.argv.includes('--hook-image')
+const hookMulti = process.argv.includes('--hook-multi')
+const hookSkip = process.argv.includes('--hook-skip')
+const hookWrite = process.argv.includes('--hook-write')
+const useHooks = hookWrite || hookImage || hookMulti || hookSkip || process.argv.includes('--hook-read')
+const hookTool = hookWrite ? 'write_file' : 'read_file'
+const handoff = useHooks || failCandidate || cancelHandoff || multi || process.argv.includes('--tool-handoff')
 const toolCancel = process.argv.includes('--tool-cancel')
 const toolGate = handoff || toolCancel || overlap || process.argv.includes('--tool-gate')
 if (!bin || !serverScript || !existsSync(bin) || !existsSync(serverScript) || process.platform !== 'linux') process.exit(2)
@@ -34,9 +40,14 @@ const approvedCommand = overlap || handoff
 const toolSummary = 'Write the isolated native tool fixture marker after a short delay'
 const commands = multi ? [approvedCommand, approvedCommand.replace('FIXTURE_NATIVE_OUTPUT','FIXTURE_NATIVE_OUTPUT_2')] : [approvedCommand]
 const specs = commands.map(CommandLine => ({ CommandLine, toolSummary, WaitMsBeforeAsync: 5 }))
+const workspace = join(scratch, 'agy-native/workspace')
+const sample = join(workspace, hookImage ? 'sample.png' : 'sample.txt')
+const hookArgs = hookWrite ? [{ Path: sample, Content: 'FIXTURE_NATIVE_OUTPUT' }] : hookMulti ? [{ Path: sample }, { Path: sample + '.second' }] : [{ Path: sample }]
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', '12', ...(toolGate ? [
   ...(handoff || overlap ? ['--handoff-dir', scratch] : []), ...(handoff ? [] : ['--hold-dir', scratch]),
-  ...(failCandidate ? ['--fail-candidate'] : []), '--fixture-tool', 'run_command', '--fixture-args', JSON.stringify(multi ? specs : specs[0]),
+  ...(failCandidate ? ['--fail-candidate'] : []), '--fixture-tool', useHooks ? hookTool : 'run_command',
+  '--fixture-args', JSON.stringify(useHooks ? hookArgs : multi ? specs : specs[0]),
 ] : [])], {
   env: {PATH:'/usr/bin:/bin',HOME:scratch}, stdio: ['ignore','pipe','pipe'],
 })
@@ -60,17 +71,26 @@ try {
     const geminiDir=join(home,'.gemini'), cfg=join(geminiDir,'antigravity-cli')
     mkdirSync(cfg,{recursive:true});mkdirSync(cwd)
     writeFileSync(join(cfg,'settings.json'),JSON.stringify({modelProvider:'gemini'}))
+    if (useHooks) {
+      if (!hookWrite) writeFileSync(sample, hookImage ? Buffer.from(png, 'base64') : 'FIXTURE_NATIVE_OUTPUT')
+      if (hookMulti) writeFileSync(hookArgs[1].Path, 'FIXTURE_SECOND_OUTPUT')
+      mkdirSync(join(geminiDir,'config'))
+      const hook = fileURLToPath(new URL('../../bin/agy-invocation-hook.mjs', import.meta.url))
+      const h={command:`${quote(process.execPath)} ${quote(hook)}`,timeout:120}
+      writeFileSync(join(geminiDir,'config/hooks.json'),JSON.stringify({check:{PreInvocation:[h],PostToolUse:[{matcher:'*',hooks:[h]}],Stop:[h]}}))
+    }
     const wrapper=join(root,'fixture-agy')
     const blackhole='http://127.0.0.1:9'
     const env={HOME:home,PATH:'/usr/bin:/bin',ANTIGRAVITY_GEMINI_DIR:join(root,'state'),
-      ...(!handoff ? { GEMINI_API_KEY:'mock-only-not-a-real-account',GOOGLE_GEMINI_BASE_URL:endpoint } : {}),
+      ...(!handoff || useHooks ? { GEMINI_API_KEY:'mock-only-not-a-real-account',GOOGLE_GEMINI_BASE_URL:endpoint } : {}),
       HTTP_PROXY:blackhole,HTTPS_PROXY:blackhole,ALL_PROXY:blackhole,NO_PROXY:'127.0.0.1,localhost',
       http_proxy:blackhole,https_proxy:blackhole,all_proxy:blackhole,no_proxy:'127.0.0.1,localhost'}
     writeFileSync(wrapper,'#!/bin/sh\nexec env -i '+Object.entries(env).map(([k,v])=>k+'='+quote(v)).join(' ')+
-      (handoff ? ' GEMINI_API_KEY="$GEMINI_API_KEY" GOOGLE_GEMINI_BASE_URL="$GOOGLE_GEMINI_BASE_URL"' : '')+' '+quote(bin)+' "$@"\n',{mode:0o700})
+      (useHooks ? ' AGY2DSH_INVOCATION="$AGY2DSH_INVOCATION"' : handoff ? ' GEMINI_API_KEY="$GEMINI_API_KEY" GOOGLE_GEMINI_BASE_URL="$GOOGLE_GEMINI_BASE_URL"' : '')+' '+quote(bin)+' "$@"\n',{mode:0o700})
     const raw={acp:{executable:wrapper,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'},
       compactor:{nativeAutoCompactOverride:''}}
-    if (handoff) raw.acp.nativeStepEndpoint = endpoint
+    if (useHooks) raw.acp.nativeInvocationHooks = true
+    else if (handoff) raw.acp.nativeStepEndpoint = endpoint
     const text='Say MOCK_AGY_BYOK_OK only. Do not use tools.'
     let output=''
     try {
@@ -109,14 +129,15 @@ try {
               assert.equal(existsSync(marker), false)
               sourceCalls++
               yield { type:'block-start', index:0, blockType:'text' }
-              yield { type:'text-delta', index:0, text:'The user needs the already running fixture command result, without repeating it.' }
-              yield { type:'block-end', index:0, block:{ type:'text', text:'The user needs the already running fixture command result, without repeating it.' } }
+              const summary = 'Use the existing fixture tool results without repeating the calls.'
+              yield { type:'text-delta', index:0, text:summary }
+              yield { type:'block-end', index:0, block:{ type:'text', text:summary } }
               yield { type:'finish', reason:{kind:'stop'} }
             }
           }())
           await ctx.plugin(TokenMeter)
           await ctx.plugin(BasicCompactionEngine, { headroomTokens:128, retainTokens:1, summarizationProvider:'fixture-summary', summarizationModel:'digest' })
-          session = Session.create('fixture-handoff')
+          session = Session.create('fixture-handoff', [], {...Session.create('fixture-handoff').header, cwd})
           detach = ctx.sessions.enter(session)
           ctx.sessions.announce(session)
         }
@@ -133,9 +154,9 @@ try {
         const agent=new AgyAcpAgent({ctx:{get:(key)=>toolGate&&key==='approval'?approval:ctx?.get(key)},session,config:normalizeConfig(raw),
           stateStore:new AgyStateStore(join(root,'state.json')),presetId:mode})
         try {
-          agent.send(handoff ? 'Retained fixture input. '.repeat(550)+'Run the fixture command once and report the result.' :
+          agent.send(handoff ? 'Retained fixture input. '.repeat(hookSkip ? 1 : 550)+'Use the fixture tool once and report the result.' :
             toolGate ? 'Run the fixture command once, then answer MOCK_AGY_BYOK_OK.' : text)
-          if (handoff) {
+          if (handoff && !useHooks) {
             for (let i=0;i<200&&!existsSync(join(scratch,'candidate-pending'));i++) await delay(25)
             assert.ok(existsSync(join(scratch,'candidate-pending')),'product candidate must infer while old task is pending')
             assert.ok(existsSync(started))
@@ -238,7 +259,44 @@ try {
             .flatMap(e=>e.data.message.content).filter(block=>block.type==='text').map(b=>b.text).join('')
           if (toolCancel) output='MOCK_AGY_BYOK_OK'
           if (!toolCancel) assert.equal(recorded.findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
-          if (handoff) {
+          if (useHooks) {
+            assert.equal(sourceCalls,hookSkip ? 0 : 1)
+            assert.equal(recorded.filter(e=>e.type==='turn/start').length,1)
+            assert.equal(recorded.filter(e=>e.type==='step/start').length,hookImage || hookSkip ? 1 : 2)
+            const results = recorded.filter(e=>e.type==='tool/result')
+            assert.equal(results.length,hookArgs.length)
+            assert.equal(new Set(results.map(e=>e.data.message.toolCallId)).size,hookArgs.length)
+            assert.ok(results.every(e=>e.data.meta.agy.name===hookTool && e.data.meta.agy.status==='completed'))
+            const notice = recorded.find(e=>e.type==='developer/message' && e.data.message.source?.kind==='agy-native-handoff')
+            if (hookImage || hookSkip) {
+              if (hookImage) assert.deepEqual(results[0].data.message.content,[{type:'text',text:'Showing binary file of type image/png'}])
+              assert.equal(notice,undefined)
+              assert.equal(agent.generation,1)
+              assert.ok(existsSync(join(scratch,'old-inference-forwarded')))
+              console.log(`${hookImage ? 'PNG description only' : 'Below pressure threshold'}, kept the original prompt: PASS`)
+            } else {
+              for (const result of results) {
+                assert.ok(notice.data.message.content.some(p=>p.text?.includes(JSON.stringify(result.data.message.toolCallId))))
+              }
+              assert.equal(agent.generation,2)
+              if (hookWrite) {
+                assert.equal(readFileSync(sample,'utf8'),'FIXTURE_NATIVE_OUTPUT')
+                assert.deepEqual(results[0].data.meta.agy.rawOutput,{})
+                assert.ok(results[0].data.message.content.some(p=>p.text==='{}'))
+                assert.ok(existsSync(join(scratch,'candidate-json')))
+              } else assert.ok(existsSync(join(scratch,'candidate-result')))
+              if (hookMulti) assert.ok(existsSync(join(scratch,'second-result')))
+              assert.equal(existsSync(join(scratch,'old-inference-forwarded')),false)
+              const continuedId = agent.nativeId
+              agent.send('FIXTURE_NEXT_TURN: acknowledge without running tools.')
+              await agent.whenIdle()
+              assert.equal(session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
+              assert.equal(agent.nativeId,continuedId)
+              assert.equal(sourceCalls,1)
+              console.log(`Official invocation hooks, ${hookArgs.length} ${hookTool}, rawOutput=${typeof results[0].data.meta.agy.rawOutput}, DSH checkpoint and continuation: PASS`)
+            }
+            assert.equal(existsSync(join(scratch,'candidate-function-response')),false)
+          } else if (handoff) {
             assert.equal(sourceCalls,1)
             assert.equal(recorded.filter(e=>e.type==='turn/start').length,1)
             assert.equal(recorded.filter(e=>e.type==='step/start').length,2,
@@ -272,7 +330,7 @@ try {
             assert.equal(readFileSync(marker,'utf8'),'x'.repeat(commands.length))
           }
           if (toolGate && !toolCancel) {
-            assert.equal(recorded.filter(e=>e.type==='tool/call').length,commands.length)
+            assert.equal(session.snapshotEvents().filter(e=>e.type==='tool/call').length,useHooks ? hookArgs.length : commands.length)
             // Native jobs may include a completion notice as well as model
             // text. For this mode only the fixed marker is relevant.
             assert.match(output,/MOCK_AGY_BYOK_OK/)

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agyAcpArgs, permissionCatalog } from '../src/acp/agy-sandbox.mjs'
@@ -414,6 +415,138 @@ test('failed candidate drains a finished oversized command without losing its DS
   assert.equal(results.length, 1)
   assert.equal(results[0].data.message.content[0].text.length, output.length)
 })
+
+for (const scenario of ['retained', 'summarized', 'no pressure', 'unknown', 'unsettled', 'different id', 'duplicate', 'oversized',
+  'orphan', 'unsupported block', 'rejected', 'cancelled tool', 'cancel during summary', 'unconfirmed stop']) {
+  test(`official invocation handoff: ${scenario}`, { timeout: 5000 }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-hooks-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const session = makeFakeSession('hooks', dir)
+    session.surface = { replaceGeneration: 0 }
+    session.deriveMessages = () => session.events.filter(e => e.surfaceOp &&
+      !(scenario === 'summarized' && session.surface.replaceGeneration && ['tool/result', 'assistant/message'].includes(e.type)))
+      .map(e => e.data.message ?? e.data)
+    const original = Promise.withResolvers()
+    const id = 'bbf0c60a-2e1c-4bd5-9467-33c587981926'
+    const name = scenario === 'unknown' ? 'other_tool' : 'read_file'
+    const tools = [{ id: scenario === 'different id' ? 'other' : 'read', name }]
+    const success = ['retained', 'summarized'].includes(scenario)
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const raw = { message: 'short', nested: [false, 0, { count: 17 }] }
+    let pressure = 0, terminated = 0, approvals = 0
+    const services = {
+      sessions: { flush() {} },
+      approval: { request() { approvals++; return 'rejected' } },
+      agentPresets: { serviceFor: (_, key) => key === 'compaction' ? engine : undefined },
+      attachments: {
+        saveImage({ mediaType }) { return { attachmentId: 'saved', mediaType } },
+        readImage(ref) { return { ref, data: Buffer.from(png, 'base64') } },
+      },
+    }
+    if (success && process.env.AGY2DSH_DSH_ALPHA3_DIR) {
+      const req = createRequire(join(process.env.AGY2DSH_DSH_ALPHA3_DIR,'node_modules/@deepseek-ai/dsh/package.json'))
+      const { Context } = await import(req.resolve('@deepseek-ai/cordis'))
+      const { LocalAttachmentStore } = await import(req.resolve('@deepseek-ai/dsh-attachment-local'))
+      const ctx = new Context()
+      t.after(() => ctx.fiber.dispose())
+      await ctx.plugin(LocalAttachmentStore, { dshHome: dir })
+      services.attachments = ctx.attachments
+    }
+    const engine = {
+      config: { summarizationProvider: 'fixture', summarizationModel: 'digest' },
+      compactIfNeeded(owner, trigger) {
+        if (!owner._activeTurn.acceptingUpdates) return null // post-turn check
+        pressure++
+        assert.equal(trigger, 'pressure')
+        if (scenario === 'no pressure') return null
+        if (scenario === 'cancel during summary') { owner.cancel(); return null }
+        session.surface.replaceGeneration++
+        return null
+      },
+    }
+    const { connect, launches } = createFakeAcpConnector({ nativeId: id,
+      modelOptions: [{ type: 'select', id: 'model', category: 'model', currentValue: 'gemini-4-neon',
+        options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] }],
+      async onPrompt({ opts, params }) {
+        if (params.sessionId !== id) return { stopReason: 'end_turn' }
+        const update = data => opts.onUpdate({ sessionId: id, update: data })
+        const call = { sessionUpdate: 'tool_call', toolCallId: 'read', name, status: 'in_progress' }
+        if (scenario !== 'orphan') update(call)
+        if (scenario === 'duplicate') update(call)
+        if (scenario === 'rejected') {
+          await agent._handlePermissionRequest({ id: 9, params: { sessionId: id, toolCall: call,
+            options: [{ kind: 'reject_once', optionId: 'deny' }] } })
+        }
+        if (success) {
+          const other = scenario === 'retained' ? 'search_web' : 'edit_file'
+          tools.push({ id: 'other', name: other })
+          update({ sessionUpdate: 'tool_call', toolCallId: 'other', name: other })
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'other', rawOutput: raw })
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'other', status: 'failed', rawOutput: null })
+        }
+        const content = [{ type: 'content', content: { type: 'text', text: scenario === 'oversized' ? 'x'.repeat(150_001) : 'full text' } }]
+        if (success) content.push({ type: 'content', content: { type: 'image', data: png, mimeType: 'image/png' } })
+        if (scenario === 'unsupported block') content.push({ type: 'terminal', terminalId: 'unresolved' })
+        if (scenario !== 'unsettled') update({ sessionUpdate: 'tool_call_update', toolCallId: 'read', name, content,
+          status: scenario === 'rejected' ? 'failed' : scenario === 'cancelled tool' ? 'cancelled' : 'completed' })
+        return original.promise
+      },
+    })
+    const agent = new AgyAcpAgent({ ctx: { get: k => services[k] }, session, presetId: 'agy-native',
+      stateStore: new AgyStateStore(join(dir, 'state')), config: normalizeConfig({ acp: { executable: '/nonexistent', geminiDir: dir } }),
+      connect(opts) {
+        const conn = connect(opts)
+        const request = conn.request.bind(conn)
+        conn.request = async (method, params) => {
+          const value = await request(method, params)
+          if (method === 'session/new' && agent.nativeId) value.sessionId = 'new-session'
+          return value
+        }
+        return conn
+      },
+      stepBarrier: () => ({
+        reached: new Promise(resolve => setImmediate(() => resolve({ tools }))),
+        terminate() { terminated++; original.resolve({ stopReason: 'end_turn' }) },
+        retire: () => scenario !== 'unconfirmed stop',
+        release() { original.resolve({ stopReason: 'end_turn' }) },
+      }),
+    })
+    t.after(() => agent.dispose())
+    agent.send('use the tools')
+    await agent.whenIdle()
+    const prompts = launches[0].requests.filter(r => r.method === 'session/prompt')
+    const results = session.events.filter(e => e.type === 'tool/result')
+    assert.equal(session.events.at(-1).data.reason.kind, scenario === 'unconfirmed stop' ? 'error' : scenario === 'cancel during summary' ? 'aborted' : 'completed', JSON.stringify(session.events.at(-1).data.reason))
+    assert.equal(pressure, Number(success || ['unconfirmed stop', 'cancel during summary', 'no pressure'].includes(scenario)))
+    assert.equal(terminated, Number(success || scenario === 'unconfirmed stop'))
+    assert.equal(approvals, Number(scenario === 'rejected'))
+    assert.equal(prompts.length, success ? 2 : 1)
+    assert.equal(agent.generation, prompts.length)
+    assert.equal(results.length, success ? 2 : 1)
+    if (scenario === 'oversized') assert.equal(results[0].data.message.content[0].text.length, 150_001)
+    if (scenario === 'unconfirmed stop') {
+      assert.equal(agent.nativeContextDirty, true)
+      assert.equal(session.events.filter(e => e.type === 'developer/message').length, 1)
+    }
+    if (scenario === 'rejected') assert.equal(launches[0].responses[0].result.outcome.optionId, 'deny')
+    if (!success) return
+    assert.equal(session.events.filter(e => e.type === 'turn/start').length, 1)
+    assert.equal(session.events.filter(e => e.type === 'tool/call').length, 2)
+    assert.equal(results[0].data.message.isError, true)
+    assert.deepEqual(results[0].data.meta.agy.rawOutput, raw)
+    const ref = results[1].data.message.content[1].attachment
+    assert.ok(ref.attachmentId)
+    const stored = await services.attachments.readImage(ref)
+    const replay = prompts[1].params.prompt
+    assert.equal(prompts[1].params.sessionId, 'new-session')
+    assert.deepEqual(replay.filter(p => p.type === 'image'), [{ type: 'image', mimeType: ref.mediaType,
+      data: Buffer.from(stored.data).toString('base64') }])
+    assert.equal(replay.filter(p => p.text === 'full text').length, 1)
+    assert.equal(replay.filter(p => p.text === JSON.stringify(raw)).length, 1)
+    assert.ok(replay.some(p => p.text?.includes('"taskId":"other","status":"failed"')))
+    assert.ok(replay.every(p => ['text', 'image'].includes(p.type)))
+  })
+}
 
 test('native ACP turn publishes the user-facing artifact and returns the real plan consent', { timeout: 5000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-native-artifact-'))

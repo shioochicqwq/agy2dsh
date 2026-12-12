@@ -17,13 +17,17 @@ import { splitSystemAndConversation, transcriptDigest } from '../acp/reconcile.m
 import { presentNativeArtifact } from './artifact-present.mjs'
 import { isNativePlanPermission, reviewNativePlan } from './plan-review.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
+import { openInvocationHooks } from '../acp/invocation-hooks.mjs'
 import { LOCAL_GEMINI_MARKER, openStepLoopback } from '../acp/step-loopback.mjs'
 import { defaultGeminiDir, resolveAgyBinary, verifyNativeCheckpointBinary } from '../acp/agy-binary.mjs'
 import { formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
 import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
-import { latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeCommandResult, nativeTaskHandoffMessage, nativeReplayPrompt } from './native-checkpoint.mjs'
+import {
+  latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeCommandResult,
+  nativeSettledResults, nativeSettledNotice, nativeTaskHandoffMessage, nativeReplayPrompt,
+} from './native-checkpoint.mjs'
 import { compactionFailure, nativeFailure } from './compaction-errors.mjs'
 import {
   buildElicitationResponse,
@@ -524,8 +528,13 @@ export class AgyAcpAgent {
         ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: this.policy.compactor.nativeAutoCompactOverride } : {}),
       ...(patched ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}),
     }
-    let relay
-    if (this.policy.compactor.enabled && this.config.acp.nativeStepEndpoint) {
+    let relay, hooks
+    if (this.policy.compactor.enabled && this.config.acp.nativeInvocationHooks) {
+      if (this.config.acp.nativeStepEndpoint) throw new Error('Choose only one AGY step handoff mechanism')
+      hooks = await openInvocationHooks()
+      this.invocationHooks = hooks
+      extraEnv.AGY2DSH_INVOCATION = hooks.path
+    } else if (this.policy.compactor.enabled && this.config.acp.nativeStepEndpoint) {
       const { geminiDir, appDataDir } = this.config.acp
       if (!geminiDir || !isAbsolute(geminiDir) || resolve(geminiDir) === defaultGeminiDir() || appDataDir !== 'antigravity-cli') {
         throw new Error('Native step handoff requires a dedicated Gemini profile')
@@ -552,11 +561,15 @@ export class AgyAcpAgent {
         onClose: () => {
           if (this.conn === conn) this.conn = null
           if (this.stepLoopback === relay) this.stepLoopback = null
+          if (this.invocationHooks === hooks) this.invocationHooks = null
+          void hooks?.close().catch(() => {})
           void relay?.close().catch(() => {})
         },
       })
     } catch (error) {
       this.stepLoopback = null
+      this.invocationHooks = null
+      await hooks?.close()
       await relay?.close()
       throw error
     }
@@ -734,8 +747,9 @@ export class AgyAcpAgent {
 
   async _closeAcp() {
     const conn = this.conn
-    const relay = this.stepLoopback
+    const relay = this.stepLoopback ?? this.invocationHooks
     this.stepLoopback = null
+    this.invocationHooks = null
     this.conn = null
     if (!conn) { await relay?.close(); return }
     try {
@@ -874,7 +888,8 @@ export class AgyAcpAgent {
       turnState.acceptingUpdates = true
       stopTrackingArtifacts = this._trackNativeArtifacts(turnState, conn)
       const mySeq = ++this.promptSeq
-      const stepBarrier = this.stepBarrier ?? (this.stepLoopback && (({ match }) => this.stepLoopback.holdNextGeneration({ match })))
+      const stepBarrier = this.stepBarrier ?? this.invocationHooks?.arm ??
+        (this.stepLoopback && (({ match }) => this.stepLoopback.holdNextGeneration({ match })))
       const eventOffset = stepBarrier ? this.session.snapshotEvents().length : 0
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
       const prompt = conn.request('session/prompt', {
@@ -972,9 +987,8 @@ export class AgyAcpAgent {
 
   }
 
-  /** One attempt per DSH turn, for the verified native command receipt shape.
-   * The transport owns the generation gate; the session log owns the result.
-   */
+  /** One attempt per DSH turn. Only the existing local command path can
+   * overlap running tasks. Official invocation hooks require settled results. */
   async _continueAtGeneration({ conn, turnState: ts, prompt, stepBarrier, eventOffset: after, ownerSeq, signal, promptTimeout }) {
     const engine = this._compactionEngine()
     // The owner must attest an independent existing summary route. Stock
@@ -984,14 +998,17 @@ export class AgyAcpAgent {
     const summaryProvider = side?.summarizationProvider ?? engine?.config?.summarizationProvider
     const summaryModel = side?.summarizationModel ?? engine?.config?.summarizationModel
     if (!summaryProvider || summaryProvider === AGY_PROVIDER_ID || !summaryModel || engine.config?.auto === false ||
+        typeof engine.compactIfNeeded !== 'function' ||
         !this.session.deriveMessages || !this._service('sessions')?.flush ||
         typeof this.session.surface?.replaceGeneration !== 'number') return await prompt
     const oldId = this.nativeId
     const oldGeneration = this.generation
+    let admittedUpdates
     const calls = () => this.session.snapshotEvents().slice(after).filter(event => event.type === 'tool/call')
     const owns = () => this.conn === conn && this.nativeId === oldId && this.generation === oldGeneration && this._activeTurn === ts && this.promptSeq === ownerSeq &&
       ts.steerPrompts.size === 0 && this.pendingPermissions.size === 0 && this.pendingQuestions.size === 0 &&
-      !this.historyIncomplete && !ts.nativeCompacted && !ts.error
+      !this.historyIncomplete && !ts.nativeCompacted && !ts.error &&
+      (!admittedUpdates || ts.updateTail === admittedUpdates)
     // A transport that cannot arm is a normal, non-handoff turn, not a failure.
     let gate
     try { gate = stepBarrier({ conn, nativeId: oldId, turn: ts.turn, signal, match: async (ids, requestSignal) => {
@@ -1011,6 +1028,11 @@ export class AgyAcpAgent {
       return false
     } }) } catch { return await prompt }
     if (!gate) return await prompt
+    const resumeOriginal = () => {
+      ts.handoff = false
+      gate.release()
+      return prompt
+    }
     let committed = false
     let retiring = false
     let gateRetired = false
@@ -1029,11 +1051,25 @@ export class AgyAcpAgent {
       if ('error' in result) { gate.release(); throw result.error }
       if (!result.reached) { gate.release(); return 'value' in result ? result.value : await prompt }
       ts.handoff = true
-      if (!owns()) { gate.release(); return await prompt }
+      await ts.updateTail
+      if (!owns()) return await resumeOriginal()
       let receipts
+      const tools = result.reached.tools
       const overlapped = Array.isArray(result.reached) && this.stepLoopback
       const commandsAtGate = calls().filter(e => e.data.name === 'bash')
-      if (calls().some(e => e.data.name !== 'bash') || !commandsAtGate.length || commandsAtGate.length > 32) { gate.release(); return await prompt }
+      if (tools) {
+        receipts = nativeSettledResults(this.session.snapshotEvents(), after, ts.toolTracker, tools,
+          this.acpCaps?.promptCapabilities?.image === true)
+        if (!receipts || originalStopped || this._nativeHasRunningTasks()) return await resumeOriginal()
+        admittedUpdates = ts.updateTail
+        // Make sure the batch itself fits replay, including stored attachments,
+        // before asking the preset to mutate the retained history.
+        await nativeReplayPrompt([], nativeSettledNotice(receipts, [], makeMessageId()), this._imageResolver(signal))
+        signal.throwIfAborted()
+        if (!owns() || originalStopped) return await resumeOriginal()
+      } else if (calls().some(e => e.data.name !== 'bash') || !commandsAtGate.length || commandsAtGate.length > 32) {
+        return await resumeOriginal()
+      }
       const prepareCandidate = async () => {
         const binding = this.launchPolicy
         const overlay = this._buildOverlay(binding.cwd)
@@ -1055,7 +1091,7 @@ export class AgyAcpAgent {
         before = this.session.surface.replaceGeneration
         const checkpoint = await engine.compactIfNeeded(this, 'pressure', signal)
         committed = this.session.surface.replaceGeneration !== before
-        if (!checkpoint && !committed) { gate.release(); return await prompt }
+        if (!checkpoint && !committed) return await resumeOriginal()
         ts.handoffCommitted = true
         await this._service('sessions').flush(this.session)
         signal.throwIfAborted()
@@ -1089,7 +1125,7 @@ export class AgyAcpAgent {
       // No synthetic deadline here: the held generation and the configured ACP
       // prompt timeout are the bound. A real task may run longer than 15s, and
       // cancelling it early terminates the command (verified with real AGY).
-      while (!signal.aborted) {
+      while (!tools && !signal.aborted) {
         await ts.updateTail
         const events = this.session.snapshotEvents()
         const commands = calls().filter(e => e.data.name === 'bash')
@@ -1110,51 +1146,69 @@ export class AgyAcpAgent {
         // Always disarm the transport gate, otherwise it would hold a later turn.
         if (originalStopped) {
           if (committed) throw new Error('AGY original prompt stopped before proving all task results')
-          gate.release(); return await prompt
+          return await resumeOriginal()
         }
       }
       signal.throwIfAborted()
       if (!receipts || !owns()) {
         if (committed) throw new Error('AGY could not verify the original task results for the continuation')
-        gate.release(); return await prompt
+        return await resumeOriginal()
       }
-      if (!candidateId) await prepareCandidate()
+      if (!tools && !candidateId) await prepareCandidate()
       signal.throwIfAborted()
       if (!owns() || this._nativeHasRunningTasks()) {
         if (committed) throw new Error('AGY original task ownership changed after compaction')
-        gate.release(); return await prompt
+        return await resumeOriginal()
       }
       if (!overlapped) {
         before = this.session.surface.replaceGeneration
         const result = await engine.compactIfNeeded(this, 'pressure', signal)
         committed = this.session.surface.replaceGeneration !== before
-        if (!result && !committed) { gate.release(); return await prompt }
+        if (!result && !committed) return await resumeOriginal()
       }
       const checkpoint = latestNativeCheckpoint(this.session)
       ts.handoffCommitted = true
-      const continuation = nativeTaskHandoffMessage(receipts, makeMessageId())
-      const replay = overlapped ? continuation.content : await nativeReplayPrompt(this.session.deriveMessages(), continuation, this._imageResolver(signal))
+      const retained = overlapped ? null : this.session.deriveMessages()
+      const continuation = tools ? nativeSettledNotice(receipts, retained, makeMessageId()) : nativeTaskHandoffMessage(receipts, makeMessageId())
+      const recordContinuation = () => this.session.append('developer/message', { turn: ts.turn, step: ts.step,
+        message: { ...continuation, role: 'developer', source: { kind: 'agy-native-handoff' } } }, { surfaceOp: 'append' })
+      // A failed Stop, rebind or replay still needs to recover any results
+      // that the just-committed checkpoint no longer retains verbatim.
+      if (tools) recordContinuation()
+      const replay = overlapped ? continuation.content : await nativeReplayPrompt(retained, continuation, this._imageResolver(signal))
       await this._service('sessions').flush(this.session)
       signal.throwIfAborted()
-      if (!owns() || this._nativeHasRunningTasks()) throw new Error('AGY changed while preparing a compacted continuation')
+      if (!owns() || this._nativeHasRunningTasks() || (tools && originalStopped)) throw new Error('AGY changed while preparing a compacted continuation')
 
-      // The command has finished and its actual result is durable. Only now
-      // cancel the old ACP prompt, without releasing it to inference.
+      // Require the official Stop acknowledgement as well as end_turn. A
+      // normal end_turn alone cannot prove that PreInvocation terminated.
       retiring = true
-      conn.notify('session/cancel', { sessionId: oldId })
+      if (tools) gate.terminate()
+      else conn.notify('session/cancel', { sessionId: oldId })
       const old = await waitForHandoff(settled, 3_000, signal)
-      if (old?.value?.stopReason !== 'cancelled') throw new Error('AGY did not acknowledge retirement of the held prompt')
+      if (old?.value?.stopReason !== (tools ? 'end_turn' : 'cancelled') || (tools && !gate.retire())) {
+        throw new Error('AGY did not acknowledge retirement of the held prompt')
+      }
       const retireWait = AbortSignal.any([signal, AbortSignal.timeout(5_000)])
       while (!gate.retire()) {
         retireWait.throwIfAborted()
         await delay(25, undefined, { signal: retireWait })
       }
       gateRetired = true
-      // The old prompt has already acknowledged cancellation. A close error
+      if (tools) {
+        gate.release()
+        signal.throwIfAborted()
+        if (!owns()) throw new Error('AGY changed during invocation termination')
+        await prepareCandidate()
+        signal.throwIfAborted()
+        if (!owns() || this._nativeHasRunningTasks()) throw new Error('AGY changed after stopping the previous invocation')
+      }
+      // The old prompt has already acknowledged retirement. A close error
       // leaves an inert, persistable conversation but must not undo the switch.
       try { await conn.request('session/close', { sessionId: oldId }, 3_000) } catch { /* inert historic session */ }
       signal.throwIfAborted()
       await ts.updateTail
+      if (tools && !owns()) throw new Error('AGY changed during continuation binding')
       this._finalizeStep(ts)
       this.session.append('step/end', { turn: ts.turn, step: ts.step })
       ts.step++
@@ -1170,8 +1224,7 @@ export class AgyAcpAgent {
           message: { id: makeMessageId(), role: 'assistant', source: { kind: 'model', provider: ts.selectedModel.provider, model: ts.selectedModel.model },
             content: [{ type: 'text', text: candidateAckText }] }, stream: [] }, { surfaceOp: 'append' })
       }
-      this.session.append('developer/message', { turn: ts.turn, step: ts.step,
-        message: { ...continuation, role: 'developer', source: { kind: 'agy-native-handoff' } } }, { surfaceOp: 'append' })
+      if (!tools) recordContinuation()
       await this._service('sessions').flush(this.session)
       signal.throwIfAborted()
       this.stateStore.set(this.id, { nativeId: candidateId, generation: this.generation + 1,
@@ -1192,7 +1245,16 @@ export class AgyAcpAgent {
     } catch (error) {
       committed ||= before !== undefined && this.session.surface.replaceGeneration !== before
       ts.handoffCommitted ||= committed
-      if (!committed && !retiring && !signal.aborted) { gate.release(); return await prompt }
+      if (!committed && !retiring && !signal.aborted) return await resumeOriginal()
+      if (gate.terminate) {
+        if (!switched && !gateRetired && this.conn === conn) {
+          if (!retiring && !signal.aborted) {
+            try { gate.terminate() } catch { conn.notify('session/cancel', { sessionId: oldId }) }
+          }
+          if (!await waitForHandoff(settled, 3_000)) conn.close?.()
+        }
+        throw error
+      }
       if (!retiring && this.conn === conn && !signal.aborted) {
         // A failed candidate must not kill still-running native tools. Keep
         // the original generation parked while the known tools finish.
@@ -1218,6 +1280,7 @@ export class AgyAcpAgent {
       }
       throw error
     } finally {
+      if (gate.terminate) gate.release()
       ts.candidateWaiting = undefined
       if (!switched && candidateId && this.conn === conn) {
         try { await conn.request('session/close', { sessionId: candidateId }, 3_000) } catch { /* preserve the original failure */ }

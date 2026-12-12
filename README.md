@@ -125,6 +125,34 @@ fixture 已收到这些 HTTP 请求，和 relay 测试验证的「未发往上�
 
 **限制：**当前受验证的重叠范围是会发布真实终态 `rawOutput.output` / `exit_code` 的原生 `run_command`；预先发现其它工具类型或无法配对的 wire ID 时保留原 prompt。任务状态不可读、终态不完整、超大输出或布局不符不能当作已完成；提交前可恢复原请求，提交后的失败保留 checkpoint、报告错误，绝不发送旧的未压缩请求。相同 ACP worker 的重叠场景未在其它 AGY 版本、Cloud Code 或线上模型验证。产品不修改原生 SQLite，也没有绕过 AGY 进程锁。
 
+### 官方 `agy acp` 命令钩子与已结算工具的同轮续接
+
+[Google ACP 文档](https://antigravity.google/docs/ide/extensions/acp#hooks)明确覆盖自定义 `agy acp` 客户端。[命令钩子](https://antigravity.google/docs/hooks)提供 `PostToolUse`、`PreInvocation` 和 `Stop`。AGY 1.5.28 在空白 HOME 的 `initialize` 返回 ACP v1、`loadSession`、`resume`、`fork`、`close` 和图片输入能力。握手没有公布生成前暂停、替换模型历史、导入 DSH checkpoint 或恢复在途工具的 RPC。`session/resume` 和 `session/load` 恢复原生会话，`session/fork` 继承原历史。[Python SDK 生命周期](https://antigravity.google/docs/sdk/lifecycle/)由 `LocalAgentConfig` 注册，未发现将 SDK 钩子挂入现有 CLI 会话的公开接口。
+
+**Cloud Code 的支持范围**限于官方 CLI 的客户端生命周期。AGY Native / Preview 可选择 `acp.nativeInvocationHooks: true`，默认关闭，与 `nativeStepEndpoint` 互斥，无需修改模型端点。宿主还需在 AGY 支持的 `hooks.json` 中注册以下整组命令，将示例路径换为可信的 Node 和插件绝对路径。插件不会安装钩子或写入 AGY 配置。每个 worker 通过自己的临时 Unix 套接字接收会话、调用标识和生命周期信号。[命令入口](bin/agy-invocation-hook.mjs)不记录或转发工具参数、输出、提示词及 transcript。未设置该 worker 的环境变量时命令返回 `{}`。
+
+```json
+{
+  "agy2dsh": {
+    "PostToolUse": [{"matcher":"*","hooks":[{"command":"/path/to/node /path/to/agy2dsh/bin/agy-invocation-hook.mjs","timeout":120}]}],
+    "PreInvocation": [{"command":"/path/to/node /path/to/agy2dsh/bin/agy-invocation-hook.mjs","timeout":120}],
+    "Stop": [{"command":"/path/to/node /path/to/agy2dsh/bin/agy-invocation-hook.mjs","timeout":120}]
+  }
+}
+```
+
+1. 每轮只尝试第一批工具后的生成边界（`invocationNum` 从 0 到 1，最多 32 个调用）。按 [ACP v1 工具更新](https://agentclientprotocol.com/protocol/v1/tool-calls)核对当前会话、唯一 `toolCallId`、原始名称、`completed` 或 `failed`、DSH 同一步的调用与结果，以及 `PostToolUse` 对应的 ID 和名称。拒绝、取消、待审批、追问、后台任务、孤立更新、冲突 ID、未知工具和不支持的结果块都不触发交接。`run_command` 另需原有终态回执，异步启动回执不能证明命令完成。
+2. 先验证结果可回放，再调用当前 preset 的 `compactIfNeeded('pressure')`。需要独立的非 AGY 摘要模型和 DSH 持久化服务。未触发压缩或裁剪时直接放行。提交后将历史说明和缺失的结果写入 DSH，`PreInvocation` 返回 `terminationBehavior: terminate`，同时要求 `Stop` 报告 `TERMINAL_CUSTOM_HOOK`、`fullyIdle: true` 且原 prompt 返回 `end_turn`。
+3. 用 `session/new`、模型校验和既有 replay 开始同一轮的下一步。旧调用不再派发，不构造原生 `functionResponse`。钩子等待上限 90 秒。提交后未获确认或候选失败时结束本轮，下一条输入沿用 DSH 恢复逻辑。不要与强制续写的 Stop 钩子混用。
+
+| 验证条件 | 已验证的结果 |
+|---|---|
+| Linux、原版 AGY 1.5.28、DSH alpha.3、[本地模型 fixture](test/fixtures/real-agy-loopback-smoke.mjs) | `--hook-read`、`--hook-multi` 分别验证单次和双次 `read_file` 文本。`--hook-write` 验证 `write_file` 文件落盘和对象输出 `{}`。三者均在同轮续接，下一轮沿用新绑定。 |
+| 同一 fixture 的回退场景 | `--hook-skip` 验证低压力放行。`--hook-image` 验证此版本读 PNG 时仅给 ACP 文本 `Showing binary file of type image/png`，保留原会话，不根据输出路径另读文件。 |
+| [离线 ACP 事件](test/acp-and-permissions.test.mjs) | `edit_file`、`search_web` 的失败状态与嵌套 JSON，`read_file` 文本及显式图片块。图片须可由 DSH 附件服务保存和读回，且 ACP 声明图片输入。只发送附件库存储的版本。 |
+
+音频、资源链接、终端引用、任意 MCP 工具及未结算任务不交接。未验证线上 Cloud Code、账号策略、其它 CLI 版本和进程崩溃后的恰好一次执行。
+
 ### 工具渐进披露与回退策略（AGY 1.5.26 原生单通道 + 1.5.25 回退）
 - **默认模式（`acp.progressiveDisclosure: 'native'`, `acp.mcpChannelMode: 'auto'`）**：
   - **DSH 决定急切/延迟，AGY 执行原生渐进披露，DSH 执行工具并保留宿主权限**：
