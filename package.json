@@ -1,7 +1,7 @@
 {
   "name": "agy2dsh",
   "version": "0.2.0",
-  "description": "Thin DSH 0.2.3-alpha.3 adapter plugin integrating Google Antigravity ACP as both a full DSH LlmAdapter (for DSH Native, stock, and third-party presets/tools/compactors) and native AGY baseline/E2 presets, with unmodified dsh-Go compatibility.",
+  "description": "Antigravity ACP provider for DSH 0.2.3-alpha.3 and third-party presets, with AGY Native, AGY Optimized and dsh-Go support.",
   "type": "module",
   "main": "./src/index.mjs",
   "bin": {

@@ -12,7 +12,7 @@ import { createRequire } from 'node:module'
 import { createHostActionHandler, HOST_ACTION_PATH } from './webui/host-actions.mjs'
 import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
-import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, parsePresetId, isAgyManagedPresetId } from './harness-groups.mjs'
+import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId } from './harness-groups.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
 import { inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
 import { inspectAgyAuth, runNativeAgyLogin, formatLoginGuidance } from './acp/agy-auth.mjs'
@@ -32,8 +32,28 @@ function loadHostSchema() {
 const schema = loadHostSchema()
 export const Config = schema && settingsSchema(schema)
 
+// alpha.3 has no visibility flag. Scope the picker view to Cordis's public
+// member accessors. Keep the full host registry and its resume path intact.
+function installPresetRoster(ctx) {
+  ctx.accessor('agentPresets.remoteExportList', {
+    get(registry) {
+      const list = Reflect.get(Object.getPrototypeOf(registry), 'remoteExportList', registry)
+      return async () => {
+        const roster = await list.call(registry)
+        return { ...roster, presets: roster.presets.filter(({ id }) => newSessionPresetId(id) === id) }
+      }
+    },
+  })
+  ctx.accessor('agentPresets.defaultId', {
+    get(registry) {
+      return newSessionPresetId(Reflect.get(Object.getPrototypeOf(registry), 'defaultId', registry))
+    },
+  })
+}
+
 export function apply(ctx, rawConfig = {}) {
   if (typeof ctx?.accessor === 'function' && typeof ctx?.plugin === 'function') {
+    ctx.plugin(installPresetRoster)
     ctx.plugin((scope) => installStandardToolOrigins(scope))
   }
   const current = () => normalizeConfig(readSettings(rawConfig))

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AGY2DSH（Antigravity ACP 插件）",
-    "description": "以 DeepSeek Harness 0.2.3-alpha.3 作为 Antigravity ACP 交互前端，提供三组 Harness（AGY Native、DSH Native、实验性 Frozen E2）、正交权限与外部压缩器，并原生兼容未魔改上游 dsh-Go 远程连接。"
+    "description": "为 DeepSeek Harness 0.2.3-alpha.3 提供 AGY Native 和 AGY Optimized。DSH 原生模式与第三方预设可通过模型提供商选择 Antigravity ACP，支持 dsh-Go 远程连接。"
   }
 }

@@ -52,7 +52,7 @@
                   headChars: 4096
                   tailChars: 1024
 
-    # ── Group 3: AGY Optimized (Experimental · Frozen E2 placeholder) ────────
+    # Keep the frozen E2 declaration for existing sessions only.
     - id: preset-agy-optimized-e2
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -66,8 +66,8 @@
       config:
         id: agy-optimized-preview
         order: 21
-        name: 'AGY Optimized · Preview'
-        description: 'Experimental candidate with richer evidence, editing and verification guidance. Same tool roster as E2 for a controlled comparison.'
+        name: 'AGY Optimized'
+        description: 'AGY loop with additional guidance for editing and verification.'
         plugins:
           - id: compaction
             name: cordis:group

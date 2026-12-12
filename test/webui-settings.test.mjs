@@ -11,12 +11,20 @@ test('native bundle page registers only while served; stages a version-fenced mo
   vm.runInNewContext(readFileSync(new URL('../src/webui/client.js',import.meta.url),'utf8'),{window:{__ModuleLoader__:{load:m=>{manifest=m}}}})
   assert.equal(manifest.id,'agy2dsh')
   const mod=manifest.factory(id=>id==='react'?react:id==='@deepseek-ai/dsh-client-ui-primitives/client'?components:assert.fail(id))
-  const form={getSnapshot:()=>({status:'ready',value:{},writable:true,revision:11}),mutate:async(...args)=>{ops.push(args);return true}}
+  const value={defaultPreset:'agy-optimized-e2'}
+  const form={getSnapshot:()=>({status:'ready',value,writable:true,revision:11}),mutate:async(...args)=>{ops.push(args);return true}}
   const ctx={locale:{register:()=>()=>{}},remote:{session:{},settings:{}},configForms:{get:()=>form,whileServed:(ids,fn)=>{assert.equal(ids.join(), 'agy2dsh');return fn()}},slots:{inject:(_n,fn)=>fn(),register:(s,p)=>{assert.equal(s.key,'agy2dsh');assert.equal(s.name,'plugins.bundle.config');page=p;props=s.inject();return()=>{page=null}}},effect:fn=>disposers.push(fn())}
   mod.apply(ctx)
   const render=()=>{index=0;return page({...props,t:key=>key})}
   const first=render()
   assert.equal(first.type,'SettingsForm')
+  const fallback=view=>view.children.find(x=>x?.props?.label==='mode').props
+  assert.equal(fallback(first).value,'agy-optimized-preview')
+  assert.deepEqual(Array.from(fallback(first).options.slice(1),item=>item.label),
+    ['DSH Standard','PTC','Minimal','Creator','AGY Native','AGY Optimized'])
+  value.defaultPreset='agy-dsh-cordis'
+  assert.equal(fallback(render()).value,'cordis')
+  assert.equal(render().props.state.dirty,false)
   const checkpointSwitch=first.children.flatMap(x=>x?.children??[]).find(x=>x?.props?.label==='nativeCheckpoint')
   assert.equal(checkpointSwitch.props.checked,false)
   checkpointSwitch.props.onChange(true)

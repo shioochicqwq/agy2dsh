@@ -8,6 +8,7 @@ import {
   ALL_PRESETS,
   DSH_NATIVE_MODES,
   HARNESS_GROUPS,
+  newSessionPresetId,
   parsePresetId,
 } from '../src/harness-groups.mjs'
 import {
@@ -23,11 +24,25 @@ import {
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
-test('defines exactly 3 harness groups with seven selectable presets and Experimental Frozen E2', () => {
+test('offers six product modes, preserving exact historical identities outside the picker', () => {
   assert.deepEqual(HARNESS_GROUPS.map((g) => g.id), ['agy-native', 'dsh-native', 'agy-optimized'])
   assert.equal(HARNESS_GROUPS[0].experimental, false)
   assert.equal(HARNESS_GROUPS[1].experimental, false)
-  assert.equal(HARNESS_GROUPS[2].experimental, true)
+  assert.equal(HARNESS_GROUPS[2].experimental, false)
+  assert.equal(parsePresetId('agy-optimized-preview').name, 'AGY Optimized')
+  assert.equal(parsePresetId('agy-optimized').presetId, 'agy-optimized-preview')
+  assert.equal(parsePresetId('agy-optimized-e2').experimental, true)
+  assert.equal(newSessionPresetId('agy-optimized-e2'), 'agy-optimized-preview')
+  const cfg = normalizeConfig({ defaultPreset: 'agy-optimized-e2' })
+  assert.equal(cfg.defaultPreset, 'agy-optimized-preview')
+  assert.equal(resolveEffectiveSessionPolicy(cfg, { presetId: 'agy-optimized-e2' }).presetId, 'agy-optimized-e2')
+  for (const mode of DSH_NATIVE_MODES) {
+    assert.equal(parsePresetId(mode.legacyPresetId).presetId, mode.legacyPresetId)
+    assert.equal(newSessionPresetId(mode.legacyPresetId), mode.id)
+  }
+  for (const id of [undefined, 'agy-dsh-custom', 'agy-optimized-extra', 'acme']) {
+    assert.equal(newSessionPresetId(id), id)
+  }
 
   assert.deepEqual(
     ALL_PRESETS.map((p) => p.presetId),
@@ -37,7 +52,6 @@ test('defines exactly 3 harness groups with seven selectable presets and Experim
       'ptc',
       'minimal',
       'cordis',
-      'agy-optimized-e2',
       'agy-optimized-preview',
     ],
   )

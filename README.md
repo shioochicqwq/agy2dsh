@@ -16,7 +16,13 @@
 | AGY Optimized | `agy-optimized-preview` | AGY 循环加候选提示词和工具；不宣称优于原版 | 同 AGY Native |
 | 实验对照 | `agy-optimized-e2` 等 | 不作为正式产品模式；E2 实验源码冻结 | 不以产品策略改写对照条件 |
 
-**升级与第三方插件。** 新会话用原生四个 ID（继续使用 DSH 自带本地化与模型默认值）。旧 `agy-dsh-*` 会话通过带有 Legacy 标识的兼容项续用，不迁移、不改写会话或现场桥接白名单。部署时，如独立桥接白名单需创建原生模式会话，再由管理员加入对应原生 ID。本分支未改任何现场配置。Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。同作用域已有同名 `edit` 时，在设置选择 **第三方 edit**，重载配置后由该插件独立注册；也可选 Pi 或 DSH 原生。三种模式均保留 stock `apply_patch`，Minimal 与独立第三方预设不变。alpha.3 的公开工具接口不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
+**新建会话。** 正式目录提供 Standard、PTC、Minimal、Creator（`cordis`）、AGY Native 和 AGY Optimized。前四项沿用 DSH 本地化和模型默认值，在模型选择器中选 `antigravity-acp` 即可接入 AGY。Web 开启“编码工具”时可选六项，关闭时 DSH 会隐藏 PTC 和 Minimal。第三方预设照常追加。DSH 设置页仍按上游规则把四个原生预设归为内置，两个 AGY 预设归为自定义。
+
+**历史兼容。** alpha.3 的预设声明没有 `hidden` 或别名字段。[插件入口](src/index.mjs)使用 Cordis `ctx.accessor` 在 `agentPresets/list` 返回前排除 `agy-dsh-standard`、`agy-dsh-ptc`、`agy-dsh-minimal`、`agy-dsh-cordis` 和 `agy-optimized-e2`。若旧默认值指向这些 ID，仅在读取默认值时映射到对应原生模式或 `agy-optimized-preview`，不写回配置。完整注册表、显式 ID 解析和挂载仍可用，按原会话的预设投影恢复。旧会话可回显原始 ID。显式指定兼容 ID 的客户端仍可调用它们，目录过滤不承担访问控制。
+
+**RCM 目录。** 独立的 `rcm-dev-agent-bridge` 读取宿主 `agentPresets.list()` 全表并与 `config.presets` 取交集，RCM 服务端再按自己的 `bridge.presets` 过滤。同步正式新建目录需在 RCM 侧单独核对两处配置，保留获准的第三方项和已有会话绑定。此 bundle 不会修改这些配置。
+
+**第三方插件。** Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。同作用域已有同名 `edit` 时，在设置选择 **第三方 edit**，重载配置后由该插件独立注册；也可选 Pi 或 DSH 原生。三种模式均保留 stock `apply_patch`，Minimal 与独立第三方预设不变。alpha.3 的公开工具接口不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
 
 **模型身份。** DSH 经 `antigravity-acp` 调用任何模型（包括 Gemini、Claude）时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider；没有默认 persona 的辅助调用保持原样，AGY Native 保留原生身份；可在统一插件配置的 `prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
 
@@ -91,7 +97,7 @@ dsh web --host 127.0.0.1 --port 3080
 
 - **第三方工具**：只要插件通过标准 `ctx.tools.register(...)` 注册并启用，`agy2dsh` 会从 DSH `GenerateOptions.tools` 及 `ctx.tools` 动态发现并桥接（AGY `>= 1.5.26` 默认通过单通道 `dsh-tools` + per-tool `_meta["antigravity/alwaysLoad"]` 分流急切与延迟工具，零 `--ide-mcp-port` 与零 `nc` 依赖；AGY `< 1.5.26` 自动回退双通道 `--ide-mcp-port` + `dsh-deferred`）；工具执行、审批、权限、超时、多模态结果完全由 DSH 自身负责，运行时动态注册、schema 变更与卸载通过 MCP `notifications/tools/list_changed` 在**同一 ACP 进程 PID** 内热刷新。
 - **第三方预设**：用户在 DSH 预设选择器选中该第三方预设，再将模型选为 `Antigravity (ACP)` 下任意模型即可；完整继承该预设解析后的系统提示词、工具和隔离组件。
-- **压缩**：DSH Native 保留各自作用域的 `ctx.compaction`。AGY Native 和 Preview 使用当前预设生效的 `CompactionEngine` 服务；第三方引擎可按 DSH 原生预设合成机制替换 `compaction-basic` 行，不需要 agy2dsh 专用适配器。默认包装器在作用域已有压缩服务时不再挂载 Basic。压缩后以 DSH 可见历史与附件引用重建 ACP 会话，主模型选择不由摘要模型替换。`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 只是阈值提示，不能作为关闭开关。
+- **压缩**：DSH Native 保留各自作用域的 `ctx.compaction`。AGY Native 和 Optimized 使用当前预设生效的 `CompactionEngine` 服务；第三方引擎可按 DSH 原生预设合成机制替换 `compaction-basic` 行，不需要 agy2dsh 专用适配器。默认包装器在作用域已有压缩服务时不再挂载 Basic。压缩后以 DSH 可见历史与附件引用重建 ACP 会话，主模型选择不由摘要模型替换。`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 只是阈值提示，不能作为关闭开关。
 
 ### 可选：使用独立补丁副本拦截 AGY 自动 checkpoint
 
@@ -111,7 +117,7 @@ compactor:
 ### 轮内压缩：交接执行器，不改写模型请求
 
 - **DSH Native（包括 Standard）**：由 alpha.3 的 `BasicCompactionEngine` 监听 `agent/pre-step`，在 DSH 已提交工具结果、准备下一步时压缩。[同轮回归](test/dsh-ecosystem-compat.test.mjs)用真实 DSH 引擎和 token meter、隔离的摘要 fixture 路由及 ACP/MCP 测试 worker，验证主 ACP prompt 仍停在工具挂起点时只调用一次摘要；主桥接根据改写后的 DSH 历史旋转 ACP 会话，保留工具结果并继续**同一个 DSH turn**。它没有改写 AGY 的 HTTP 请求，也不证明同 profile 的第二个 AGY 进程能绕开 presence lock。
-- **AGY Native / Preview（默认关闭）**：宿主管理员可设置 `acp.nativeStepEndpoint: http://127.0.0.1:<port>`，并为 `acp.geminiDir` 指定独立的绝对路径，预先在该 profile 的 `antigravity-cli/settings.json` 选定 `modelProvider: "gemini"`。端点须是宿主明确提供的、无需客户端凭据的 Gemini 兼容本地网关；不是任意 URL、OAuth 或云端 Google API。插件只向专用 worker 传入自建回环地址和固定非密钥占位符，relay 不转发占位符，不读取真实凭据。为 preset 配置现有、独立的非 AGY 摘要 provider/model；未配置时不启动轮内压缩。关闭或移除 `nativeStepEndpoint` 并重载即可恢复原路径。冻结 E2 不读取该设置。
+- **AGY Native / Optimized（默认关闭）**：宿主管理员可设置 `acp.nativeStepEndpoint: http://127.0.0.1:<port>`，并为 `acp.geminiDir` 指定独立的绝对路径，预先在该 profile 的 `antigravity-cli/settings.json` 选定 `modelProvider: "gemini"`。端点须是宿主明确提供的、无需客户端凭据的 Gemini 兼容本地网关；不是任意 URL、OAuth 或云端 Google API。插件只向专用 worker 传入自建回环地址和固定非密钥占位符，relay 不转发占位符，不读取真实凭据。为 preset 配置现有、独立的非 AGY 摘要 provider/model；未配置时不启动轮内压缩。关闭或移除 `nativeStepEndpoint` 并重载即可恢复原路径。冻结 E2 不读取该设置。
 
 **交接顺序：**[`openStepLoopback`](src/acp/step-loopback.mjs) 比对生成请求末尾 `functionResponse` 的 `run_command` ID 与当前 ACP prompt 已登记的 `toolCallId`；标题、目录、计量和其它不匹配请求不触发压缩。不按请求次数触发、不改写 `contents`。匹配后由目前 preset 的 `compactIfNeeded('pressure')` 决定是否压缩；未达到阈值时原样释放。达到阈值时，旧会话继续持有原生工具；新的 ACP 会话使用压缩后历史和待完成任务 ID 先做一次确认，旧请求始终不转发。等所有已登记命令从旧 ACP 会话获得带 `exit_code` 的真实终态，检查后台状态，再取消并关闭旧 prompt，向新会话交付明确标注的结果并完成同一个 DSH turn。状态消息属于历史/上下文，不会伪造跨会话 `functionResponse`，也不重新提交命令。候选 prompt 使用受支持的 ACP 输入携带一次性标记，以便共享 worker 的 relay 只放行该候选请求；标记不是授权凭据。
 
@@ -129,7 +135,7 @@ fixture 已收到这些 HTTP 请求，和 relay 测试验证的「未发往上�
 
 [Google ACP 文档](https://antigravity.google/docs/ide/extensions/acp#hooks)明确覆盖自定义 `agy acp` 客户端。[命令钩子](https://antigravity.google/docs/hooks)提供 `PostToolUse`、`PreInvocation` 和 `Stop`。AGY 1.5.28 在空白 HOME 的 `initialize` 返回 ACP v1、`loadSession`、`resume`、`fork`、`close` 和图片输入能力。握手没有公布生成前暂停、替换模型历史、导入 DSH checkpoint 或恢复在途工具的 RPC。`session/resume` 和 `session/load` 恢复原生会话，`session/fork` 继承原历史。[Python SDK 生命周期](https://antigravity.google/docs/sdk/lifecycle/)由 `LocalAgentConfig` 注册，未发现将 SDK 钩子挂入现有 CLI 会话的公开接口。
 
-**Cloud Code 的支持范围**限于官方 CLI 的客户端生命周期。AGY Native / Preview 可选择 `acp.nativeInvocationHooks: true`，默认关闭，与 `nativeStepEndpoint` 互斥，无需修改模型端点。宿主还需在 AGY 支持的 `hooks.json` 中注册以下整组命令，将示例路径换为可信的 Node 和插件绝对路径。插件不会安装钩子或写入 AGY 配置。每个 worker 通过自己的临时 Unix 套接字接收会话、调用标识和生命周期信号。[命令入口](bin/agy-invocation-hook.mjs)不记录或转发工具参数、输出、提示词及 transcript。未设置该 worker 的环境变量时命令返回 `{}`。
+**Cloud Code 的支持范围**限于官方 CLI 的客户端生命周期。AGY Native / Optimized 可选择 `acp.nativeInvocationHooks: true`，默认关闭，与 `nativeStepEndpoint` 互斥，无需修改模型端点。宿主还需在 AGY 支持的 `hooks.json` 中注册以下整组命令，将示例路径换为可信的 Node 和插件绝对路径。插件不会安装钩子或写入 AGY 配置。每个 worker 通过自己的临时 Unix 套接字接收会话、调用标识和生命周期信号。[命令入口](bin/agy-invocation-hook.mjs)不记录或转发工具参数、输出、提示词及 transcript。未设置该 worker 的环境变量时命令返回 `{}`。
 
 ```json
 {
@@ -171,7 +177,7 @@ fixture 已收到这些 HTTP 请求，和 relay 测试验证的「未发往上�
 三组模式的实际调用链、原生预设与实验边界见 [第二轮核心审计](docs/research/native-host-services-audit.md)。
 
 - DSH Native 工具仍在 DSH ToolRegistry、权限和审批链内运行。
-- AGY Native 与 Preview 通过 DSH 判断可映射的 ACP 权限请求。**只有实际发来的请求能被映射**，不等于对所有原生工具的操作系统级隔离；没有可验证的安全选项时不静默同意。
+- AGY Native 与 Optimized 通过 DSH 判断可映射的 ACP 权限请求。**只有实际发来的请求能被映射**，不等于对所有原生工具的操作系统级隔离；没有可验证的安全选项时不静默同意。
 - DSH WebUI、[DSH Go Remote](docs/research/dsh-go-remote.md) 和 [Android PRoot Local](docs/research/dsh-go-local.md) 有不同能力和验收标准。官方 Remote 的图片附件链路不能证明 Markdown artifact 展示。
 
 ### 卸载与回退
@@ -184,7 +190,7 @@ dsh plugin --profile web remove agy2dsh
 ## 已知限制与不适用边界（诚实标注）
 
 1. **版本锁定**：目标及离线测试为 `@deepseek-ai/dsh@0.2.3-alpha.3`；不承诺兼容 `0.2.3-alpha.2` 或未来版本。
-2. **原版 AGY 内部压缩不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Preview 由 DSH 计量可见历史并决定压缩，候选会话准备成功后持久化待重放状态，在下一次真实用户请求中重放保留历史与图片，不额外发起 bootstrap 推理，不把旧工具结果提升成系统指令。收到 ACP 原生压缩通知时标记执行上下文失同步，而不是覆盖 DSH 历史；上述 A/B 计数不证明 ACP 通知或历史对账。旧 Native 会话及其私有状态在确认完整迁移前保留。
+2. **原版 AGY 内部压缩不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Optimized 由 DSH 计量可见历史并决定压缩，候选会话准备成功后持久化待重放状态，在下一次真实用户请求中重放保留历史与图片，不额外发起 bootstrap 推理，不把旧工具结果提升成系统指令。收到 ACP 原生压缩通知时标记执行上下文失同步，而不是覆盖 DSH 历史；上述 A/B 计数不证明 ACP 通知或历史对账。旧 Native 会话及其私有状态在确认完整迁移前保留。
    - 传输限制：1.5.28 的隔离回环实测中，240,080 字节分为三个 ACP 文本块仍发生主模型出站截断（第三块仅剩 31,929 个填充字符，末尾标记丢失），PNG 完整转发；因此保留 150,000 字节保守传输拒绝保护，不截断 DSH 持久化历史，也不保证该保护阈值对所有版本/模型都充分。
 3. **低版本回退才需 `nc`（netcat）**：AGY `>= 1.5.26` 走单通道 `dsh-tools` stdio 桥，**不再需要 `nc` 或 `--ide-mcp-port`**；仅 AGY `< 1.5.26` 或显式 `acp.mcpChannelMode: 'dual'` 时才依赖 `PATH` 中的 `nc`。
 4. **不能通用兼容的插件类型（DSH alpha.3 / ACP 边界）**：

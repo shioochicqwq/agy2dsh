@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AGY2DSH (Antigravity ACP for DSH)",
-    "description": "Use DeepSeek Harness 0.2.3-alpha.3 as the interactive frontend for Antigravity ACP with 3 harness groups (AGY Native, DSH Native, Experimental Frozen E2), orthogonal permissions/compactor, and unmodified dsh-Go remote support."
+    "description": "Adds AGY Native and AGY Optimized to DeepSeek Harness 0.2.3-alpha.3. Use Antigravity ACP as a model provider in native DSH modes and third-party presets, with dsh-Go remote support."
   }
 }

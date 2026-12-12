@@ -2,7 +2,7 @@
  * Centralized orthogonal configuration for agy2dsh.
  *
  * Orthogonal dimensions:
- *   1. Harness selection (3 groups: agy-native, dsh-native:<mode>, agy-optimized-e2,
+ *   1. Harness selection (3 groups: agy-native, dsh-native:<mode>, agy-optimized-preview,
  *      PLUS any third-party / stock DSH preset using the `antigravity-acp` provider)
  *   2. Permission preset & optional OS sandbox (read-only / workspace-write / danger-full-access)
  *   3. Compactor mode (native vs external; DSH Native & third-party presets use DSH `ctx.compaction`)
@@ -17,7 +17,7 @@ import {
   isValidAutoCompactOverride,
 } from './acp/agy-pressure-hint.mjs'
 import { DEFAULT_APP_DATA_DIR } from './acp/agy-auth.mjs'
-import { DSH_NATIVE_MODES, isValidPresetId, parsePresetId } from './harness-groups.mjs'
+import { DSH_NATIVE_MODES, isValidPresetId, newSessionPresetId, parsePresetId } from './harness-groups.mjs'
 
 export const DSH_PINNED_VERSION = '0.2.3-alpha.3'
 export const AGY_PROVIDER_ID = 'antigravity-acp'
@@ -80,7 +80,7 @@ function clampInt(value, fallback, min, max) {
 export function normalizeConfig(raw = {}) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const defaultPreset = isValidPresetId(input.defaultPreset)
-    ? input.defaultPreset
+    ? newSessionPresetId(input.defaultPreset)
     : DEFAULT_CONFIG.defaultPreset
 
   const rawAcp = input.acp && typeof input.acp === 'object' ? input.acp : {}

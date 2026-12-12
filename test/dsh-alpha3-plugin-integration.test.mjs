@@ -332,6 +332,9 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
+    const formal = ['standard', 'ptc', 'minimal', 'cordis', 'agy-native', 'agy-optimized-preview']
+    const historical = ['agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']
+    const history = new Map()
     const launchUrl = await waitForWebLaunch(child, standardProductProbe ?
       { diagnosticPort: port, timeoutMs: 55_000 } : undefined)
     if (standardProductProbe) console.log('DSH Standard startup: authenticated launch entry published')
@@ -344,6 +347,35 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         (official ? 'STD_AUTH=configured-official-default-native-in-memory' : 'STD_AUTH=configured-loopback-native-in-memory'))
     }
 
+    function webRpc(base, authCookie) {
+      let rpcSeq = 0
+      return async (endpoint, args = {}, timeout) => {
+        const rpcId = `dshgo-test-${++rpcSeq}`
+        const res = await httpRequest(`${base}/api/${endpoint}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: authCookie, host: new URL(base).host },
+          body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
+          timeout,
+        })
+        const envelope = JSON.parse(res.body)
+        return { status: res.status, rpcId, envelope, result: envelope?.result }
+      }
+    }
+    async function verifyPicker(rpc, extra = [], defaultId = 'standard') {
+      const { result } = await rpc('agentPresets/list')
+      assert.equal(result?.ok, true, JSON.stringify(result))
+      const rows = result.value.presets
+      assert.deepEqual(rows.map(row => row.id), [...formal, ...extra])
+      assert.deepEqual(rows.filter(row => row.broken !== undefined), [])
+      assert.deepEqual(rows.filter(row => row.isDefault).map(row => row.id), [defaultId])
+      assert.deepEqual(rows.slice(0, 4).map(row => row.name), Array(4).fill(undefined))
+      assert.deepEqual(rows.slice(4, 6).map(row => row.name), ['AGY Native', 'AGY Optimized'])
+    }
+    async function records(rpc, sessionId) {
+      const { result } = await rpc('session/events', { request: { address: { kind: 'session', sessionId } } })
+      assert.equal(result?.ok, true, JSON.stringify(result))
+      return result.value.records
+    }
     try {
       // Exact ccch1mneyyy/dsh-Go DshHttpCarrier launch-token login -> signed cookie
       const loginRes = await httpRequest(launchUrl)
@@ -353,27 +385,8 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       assert.ok(authCookie, 'expected dsh-auth-* cookie')
 
       const base = `http://127.0.0.1:${port}`
-      let rpcSeq = 0
-      const rpc = async (endpoint, args = {}, timeout) => {
-        const rpcId = `dshgo-test-${++rpcSeq}`
-        const res = await httpRequest(`${base}/api/${endpoint}`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            cookie: authCookie,
-            host: `127.0.0.1:${port}`,
-          },
-          body: JSON.stringify({
-            type: 'client-request',
-            rpcId,
-            method: endpoint,
-            payload: { args },
-          }),
-          timeout,
-        })
-        const envelope = JSON.parse(res.body)
-        return { status: res.status, rpcId, envelope, result: envelope?.result }
-      }
+      const rpc = webRpc(base, authCookie)
+      if (!productProbe) await verifyPicker(rpc)
 
       if (standardProductProbe) {
         // Do not run generic host/auth diagnostics on an explicitly reused AGY root.
@@ -435,8 +448,8 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       // Verify creating sessions across all 3 Harness Groups over unmodified dsh-Go Typert Remote!
       const createdIds = []
       const sessionsForProbe = new Map()
-      const presetsToCreate = productProbe?.existingLoginNativeOnly ? ['agy-native'] :
-        ['agy-native', 'standard', 'ptc', 'minimal', 'cordis', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2', 'agy-optimized-preview']
+      // Seed historical IDs explicitly. The picker must never offer them.
+      const presetsToCreate = productProbe?.existingLoginNativeOnly ? ['agy-native'] : [...formal, ...historical]
       for (const presetId of presetsToCreate) {
         const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: presetId } })
         assert.equal(created.status, 200, `session/create ${presetId}: ${JSON.stringify(created.envelope)}`)
@@ -445,6 +458,23 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         assert.equal(created.result.value.agentPreset, presetId)
         createdIds.push(created.result.value.sessionId)
         sessionsForProbe.set(presetId, created.result.value.sessionId)
+        if (productProbe) continue
+        if (!presetId.startsWith('agy-')) {
+          const { sessionId } = created.result.value
+          const selected = await rpc('session/selectModel', { request: {
+            sessionId, provider: agyGroup.id, model: agyGroup.models[0].id,
+          } })
+          assert.equal(selected.result?.value?.selected.provider, 'antigravity-acp', presetId)
+          const projection = await rpc('session/projections', { request: { sessionId } })
+          assert.equal(projection.result?.value?.values.agentPreset, presetId)
+        } else {
+          const { sessionId } = created.result.value
+          const title = `Before restart ${presetId}`
+          assert.equal((await rpc('session/rename', { request: { sessionId, title } })).result?.ok, true)
+          const before = await records(rpc, sessionId)
+          assert.ok(before.length > 0)
+          history.set(sessionId, { presetId, before })
+        }
       }
 
       if (productProbe) await runProductModelProbe(rpc, { config: productProbe, sessions: sessionsForProbe })
@@ -457,6 +487,10 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
         const row = items.find((s) => s.sessionId === id)
         assert.ok(row, `expected created session ${id} in session/list items`)
         assert.equal(row.agentAvailable, true, `expected agentAvailable=true for ${id}`)
+      }
+      if (!productProbe) {
+        const saved = await rpc('settings/update', { ns: 'agent-preset-registry', patch: { selectedDefault: 'agy-dsh-ptc' } })
+        assert.equal(saved.result?.ok, true, JSON.stringify(saved.result))
       }
     } finally {
       await stopWeb(child)
@@ -485,20 +519,29 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       const login2 = await httpRequest(launchUrl2)
       const cookie2 = (login2.headers['set-cookie'] || []).map((c) => c.split(';')[0]).find((c) => c.startsWith('dsh-auth-'))
       assert.ok(cookie2)
-      const res3p = await httpRequest(`http://127.0.0.1:${port2}/api/session/create`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: cookie2, host: `127.0.0.1:${port2}` },
-        body: JSON.stringify({
-          type: 'client-request',
-          rpcId: 'dshgo-3p-1',
-          method: 'session/create',
-          payload: { args: { request: { cwd: workDir, agentPreset: 'acme-custom-harness' } } },
-        }),
-      })
-      const env3p = JSON.parse(res3p.body)
-      assert.equal(res3p.status, 200)
-      assert.equal(env3p.result?.ok, true, `third-party preset session/create failed: ${res3p.body}`)
-      assert.equal(env3p.result.value.agentPreset, 'acme-custom-harness')
+      const rpc = webRpc(`http://127.0.0.1:${port2}`, cookie2)
+      if (!productProbe) {
+        await verifyPicker(rpc, ['acme-custom-harness'], 'ptc')
+        const implicit = await rpc('session/create', { request: { cwd: workDir } })
+        assert.equal(implicit.result?.value?.agentPreset, 'ptc')
+      }
+      const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: 'acme-custom-harness' } })
+      assert.equal(created.status, 200)
+      assert.equal(created.result?.ok, true, JSON.stringify(created.result))
+      assert.equal(created.result.value.agentPreset, 'acme-custom-harness')
+      for (const [sessionId, { presetId, before }] of history) {
+        // rename resumes by persisted projection, without supplying a preset or prompting a model.
+        assert.deepEqual(await records(rpc, sessionId), before)
+        const resumed = await rpc('session/rename', { request: { sessionId, title: `Resumed ${presetId}` } })
+        assert.equal(resumed.result?.ok, true, `${presetId}: ${JSON.stringify(resumed.result)}`)
+        const projection = await rpc('session/projections', { request: { sessionId } })
+        assert.equal(projection.result?.value?.values.agentPreset, presetId)
+        const after = await records(rpc, sessionId)
+        assert.deepEqual(after.slice(0, before.length), before)
+        const appended = after.slice(before.length).map(row => row.event.type)
+        assert.deepEqual(appended, ['session/end-seed', 'session/title'], presetId)
+        assert.equal(after.at(-1).event.seq, resumed.result.value.seq)
+      }
     } finally {
       await stopWeb(child2)
     }

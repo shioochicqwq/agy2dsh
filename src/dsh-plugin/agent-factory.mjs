@@ -145,43 +145,35 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
       try { await stored?.handle?.close?.() } catch { /* ignore */ }
     }
 
-    if (stored?.handle) {
-      const syncNewEvents = () => {
-        try {
-          if (typeof session.snapshotEvents !== 'function') return
-          const all = session.snapshotEvents()
-          if (all.length > stored.storedCount) {
-            const delta = all.slice(stored.storedCount)
-            stored.storedCount = all.length
-            void stored.handle.append(delta).catch(() => {})
-          }
-        } catch { /* ignore */ }
+    try {
+      // alpha.3 routes live events to the owning write handle. Only the
+      // unpublished seed suffix (including session/end-seed) needs appending.
+      if (stored) {
+        const suffix = session.snapshotEvents(stored.storedCount)
+        if (suffix.length) await stored.handle.append(suffix)
       }
-      if (typeof ctx?.on === 'function') {
-        ctx.on('session/event', (ev) => {
-          if (ev?.session?.id === session.id) syncNewEvents()
-        })
+
+      if (typeof ctx.sessions?.enter === 'function') {
+        detachSession = ctx.sessions.enter(session)
+        ctx.sessions.announce?.(session)
       }
-      syncNewEvents()
-    }
 
-    if (typeof ctx.sessions?.enter === 'function') {
-      detachSession = ctx.sessions.enter(session)
-      ctx.sessions.announce?.(session)
-    }
+      if (typeof setup === 'function') {
+        const commit = await setup(agentCtx, agent)
+        commit?.commit?.()
+      }
 
-    if (typeof setup === 'function') {
-      const commit = await setup(agentCtx, agent)
-      commit?.commit?.()
-    }
+      if (typeof ctx.agents?.enter === 'function') {
+        detachAgent = ctx.agents.enter(agent)
+        await ctx.agents.announce?.(agent, source)
+      }
 
-    if (typeof ctx.agents?.enter === 'function') {
-      detachAgent = ctx.agents.enter(agent)
-      await ctx.agents.announce?.(agent, source)
+      liveAgyAgents.set(agent.id, { agent, dispose })
+      return { agent, dispose }
+    } catch (error) {
+      await dispose()
+      throw error
     }
-
-    liveAgyAgents.set(agent.id, { agent, dispose })
-    return { agent, dispose }
   }
 
   return {
@@ -244,11 +236,12 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
       const savedState = store.get(sessionId)
 
       let presetId = savedState?.presetId
-      if (!presetId && persistence) {
+      if (persistence) {
         try {
           const observed = await ctx.get?.('sessionQuery')?.observeSession?.(sessionId)
-          presetId = observed?.header?.agentPreset
-          observed?.[Symbol.dispose]?.()
+          try {
+            presetId = observed?.projections?.values?.agentPreset ?? observed?.header?.agentPreset ?? presetId
+          } finally { observed?.[Symbol.dispose]?.() }
         } catch { /* fall through */ }
       }
 
@@ -263,13 +256,23 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
       let session
       let stored
       if (persistence) {
-        const loaded = await persistence.load(sessionId)
-        session = ctx.sessions.prepare(sessionId, {
-          meta: loaded.header,
-          seed: loaded.events,
-          inheritedEventCount: loaded.inheritedEventCount,
-        })
-        stored = { handle: loaded.handle, storedCount: loaded.events?.length ?? 0 }
+        const { interruptedTurnClosers } = await importHostModule('@deepseek-ai/dsh-session')
+        const { signal } = options
+        const handle = await persistence.open(sessionId, 'write', { signal })
+        try {
+          const { events, eventState } = await handle.read(0, undefined, { signal })
+          signal?.throwIfAborted()
+          session = ctx.sessions.prepare(sessionId, {
+            meta: structuredClone(handle.header),
+            seed: [...events, ...interruptedTurnClosers(events)],
+            inheritedEventCount: handle.inheritedEventCount,
+            eventState,
+          })
+          stored = { handle, storedCount: events.length }
+        } catch (error) {
+          await handle.close().catch(() => {})
+          throw error
+        }
       } else {
         session = ctx.sessions.prepare(sessionId, {
           meta: {
@@ -285,7 +288,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
         agentOptions: options.agentOptions ?? {},
         setup: options.setup,
         source: 'resume',
-        presetId: savedState?.presetId || session.header?.agentPreset,
+        presetId,
       })
     },
 
