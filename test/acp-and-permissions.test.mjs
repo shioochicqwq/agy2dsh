@@ -208,6 +208,9 @@ test('AgyAcpAgent streams deltas, projects tool calls/diffs, and routes approval
     assert.ok(types.includes('assistant/message'))
     assert.ok(types.includes('turn/end'))
     const toolResult = session.events.find((e) => e.type === 'tool/result')
+    const callId = session.events.find(e => e.type === 'tool/call').data.callId
+    assert.deepEqual(toolResult.data.message.source, { kind: 'tool', callId })
+    assert.equal(toolResult.data.message.toolCallId, callId)
     assert.equal(toolResult.data.meta.diffs[0].path, 'a.txt')
 
     await agent.dispose()
@@ -417,7 +420,7 @@ test('failed candidate drains a finished oversized command without losing its DS
 })
 
 for (const scenario of ['retained', 'summarized', 'no pressure', 'unknown', 'unsettled', 'different id', 'duplicate', 'oversized',
-  'orphan', 'unsupported block', 'rejected', 'cancelled tool', 'cancel during summary', 'unconfirmed stop']) {
+  'orphan', 'unsupported block', 'rejected', 'cancelled tool', 'cancel during summary', 'summary failure', 'summary overflow', 'unconfirmed stop']) {
   test(`official invocation handoff: ${scenario}`, { timeout: 5000 }, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-hooks-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -455,6 +458,11 @@ for (const scenario of ['retained', 'summarized', 'no pressure', 'unknown', 'uns
     const engine = {
       config: { summarizationProvider: 'fixture', summarizationModel: 'digest' },
       compactIfNeeded(owner, trigger) {
+        if (scenario === 'summary failure' || scenario === 'summary overflow') {
+          pressure++
+          if (scenario === 'summary overflow') throw Object.assign(new Error('summary too long'), { code: 'CONTEXT_OVERFLOW' })
+          throw Object.assign(new Error('summary unavailable'), { status: 402 })
+        }
         if (!owner._activeTurn.acceptingUpdates) return null // post-turn check
         pressure++
         assert.equal(trigger, 'pressure')
@@ -516,6 +524,18 @@ for (const scenario of ['retained', 'summarized', 'no pressure', 'unknown', 'uns
     await agent.whenIdle()
     const prompts = launches[0].requests.filter(r => r.method === 'session/prompt')
     const results = session.events.filter(e => e.type === 'tool/result')
+    if (scenario === 'summary failure' || scenario === 'summary overflow') {
+      assert.equal(pressure, 1, 'do not retry a failed summary at turn end')
+      assert.equal(terminated, 1)
+      const { error } = session.events.at(-1).data.reason
+      if (scenario === 'summary overflow') assert.equal(error.code, 'CONTEXT_OVERFLOW')
+      else assert.equal(error.status, 402)
+      assert.match(error.message, /fixture\/digest/)
+      assert.equal(prompts.length, 1)
+      assert.equal(results.length, 1)
+      assert.equal(agent.generation, 1)
+      return
+    }
     assert.equal(session.events.at(-1).data.reason.kind, scenario === 'unconfirmed stop' ? 'error' : scenario === 'cancel during summary' ? 'aborted' : 'completed', JSON.stringify(session.events.at(-1).data.reason))
     assert.equal(pressure, Number(success || ['unconfirmed stop', 'cancel during summary', 'no pressure'].includes(scenario)))
     assert.equal(terminated, Number(success || scenario === 'unconfirmed stop'))

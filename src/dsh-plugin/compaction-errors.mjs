@@ -28,13 +28,16 @@ export async function compactorRoute(engine, agent) {
   return provider && model ? { provider, model } : target;
 }
 
+export class CompactionFailure extends Error {}
+
 export async function compactionFailure(error, engine, agent, detail = 'Compaction failed') {
+  if (error instanceof CompactionFailure) return error;
   const facts = nativeFailure(error);
   const route = await compactorRoute(engine, agent);
   const suffix = route?.provider && route?.model ? route.provider + '/' + route.model : 'unknown compactor model';
   const status = facts.status ? ' (HTTP ' + facts.status + ')' : '';
   const message = detail + ' [' + facts.code + status + ']: ' + facts.message + '. Please retry. — ' + suffix;
-  const result = new Error(message, { cause: error });
+  const result = new CompactionFailure(message, { cause: error });
   result.failure = { ...facts, message };
   return result;
 }

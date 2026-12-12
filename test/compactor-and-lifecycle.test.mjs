@@ -427,6 +427,18 @@ test('manual compact error displays the actual provider status and summary model
   }
 })
 
+test('manual compact reports a failed native binding once, without relabeling it as a summary failure', async () => {
+  const { executeCompact } = await import('../src/dsh-plugin/compact-command.mjs')
+  const { compactionFailure } = await import('../src/dsh-plugin/compaction-errors.mjs')
+  const agent = { session: {} }
+  const compaction = { config: { summarizationProvider: 'fixture', summarizationModel: 'digest' } }
+  const error = Object.assign(new Error('write denied'), { code: 'EACCES' })
+  const failure = await compactionFailure(error, compaction, agent, 'Compacted history could not be restored')
+  agent.retryPendingCompaction = async () => { throw failure }
+  const result = await executeCompact({ compaction }, { rawInput: '', signal: new AbortController().signal, agent })
+  assert.deepEqual(result, { kind: 'error', text: failure.message })
+})
+
 test('native checkpoint replay preserves retained images and labels history before the new input', async () => {
   const { nativeReplayPrompt } = await import('../src/dsh-plugin/native-checkpoint.mjs')
   const ref = { attachmentId: 'sha256:fixture', mediaType: 'image/png', bytes: 4, width: 1, height: 1 }

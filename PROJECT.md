@@ -21,3 +21,13 @@
 - Web 目录六项，加入独立 Acme 预设后七项。四个原生模式都能切换到 `antigravity-acp` 且预设 ID 不变。旧默认 `agy-dsh-ptc` 隐式新建为 `ptc`。另用安装包的 `AgentPresetSeatController` 读取隔离 Web，验证中英文标签和逐项选择。原生编码工具开关关闭时隐藏 PTC 与 Minimal。统一 Chromium 链接目标缺失，未验证浏览器渲染。
 - 隔离 HOME、离线 pnpm、关闭在线探测，`npm test` 共 112 项，110 通过，0 失败，两项真实 AGY 探测跳过。预设生成一致性、Web 模块语法、`git diff --check` 通过。未调用线上模型，未操作现网服务、配置、认证或安全设置。
 - RCM 的桥接插件读取完整 `list()`。现场桥接白名单含四个历史 ID 和 E2，缺少 `agy-optimized-preview`。RCM 服务端还会与 `bridge.presets` 取交集，需跨仓库独立同步并保留第三方授权和历史绑定。本次只读核对，未查询现网 RPC。
+
+## 2026-12-12 · 从 588aed0 验收官方 Sonnet 5.5 与 DSH 压缩
+
+- 在隔离 Web profile 复用 DSH 0.2.3-alpha.3 的 `agy-native`、BasicCompactionEngine、原生 pruner 和 `/compact`，原版 AGY 1.5.28 使用公开 ACP 和 `PreInvocation`、`PostToolUse`、`Stop`。对话选 `antigravity-acp/claude-sonnet-5-5`，摘要选 `deepseek-official/deepseek-flash`。原生客户端及 provider 使用已有登录，写入限于临时层。实测窗口 1,000,000，临时压力阈值 3,000 tokens，保留尾部预算 1 token，`compactionRetries=0`。引擎仍保留完整末条消息及成对工具记录。以下 ID 为隔离会话的 checkpoint 前缀，次数按 DSH 事件计算。
+- 修复前，AGY 工具结果缺 `source.kind=tool` 和与 `toolCallId` 一致的 `source.callId`，实测手动压缩在格式校验时报 `format v4 tool/result at seq 12 requires toolCallId matching its tool source`。步级失败曾被放行，轮末又启动压缩。补齐来源，区分压缩错误和主模型溢出，已结算的钩子遇摘要错误时停止并保留原错误。绑定错误经命令层时只包装一次。
+- 同轮实测 `8e193eb4-f79` 覆盖 seq 7，估算 4,628 tokens。一个 turn、两步、一次摘要，第一步 `read_file` 后保留读取结果，第二步 `edit_file`，两个不同调用 ID 各结算一次。generation 1 → 2，应用的 ID 与摘要一致，最终文件逐字节为 `{"phase":"stage-one","ref":"cove-317"}` 加换行。Sonnet 回复 `DONE cove-317`，下一轮无工具回复 `RETAINED cove-317`。另一次保留预算 100 时压缩出现在轮末，未计作步级成功。
+- 正常手动 `/compact` 返回 `sourceEventSeq=22`，`894be35c-869` 覆盖 5 项、约 1,863 tokens。下一次手动压缩将临时绑定目录设为只读，`7f3cd81e-19d` 已覆盖 3 项、约 1,931 tokens，保存绑定报 `EACCES`，旧 ID 和 generation 2 保留。恢复临时目录权限后重试 `/compact`，只恢复同一 checkpoint，新增摘要 0 次。下一轮 generation 3，回放标记清空，模型仍为 Sonnet，回复 `RETAINED cove-317`。
+- 另一独立会话的短历史摘要约 488 tokens，超过待替换的 352，原生引擎拒绝提交，旧绑定仍能正确回答。追加历史后手动生成 `c877db31-dea`，通过绑定恢复。第 4 轮 `step/end` 后自动压缩生成 `74546b07-ca2`，覆盖 5 项、约 5,190 tokens。第 5 轮应用同一 ID，generation 2 → 3，回复 `RETAINED cove-317`。五轮合计 3 次摘要尝试、2 次提交，读写始终各一次。
+- 单独将测试阈值降到 140 tokens，复测步级摘要大于原文（489 对 117）。仅 1 次读取、1 次摘要尝试、0 个新 checkpoint，turn 报错，文件保持原状。未观察到真实 429/402。状态码和摘要上下文溢出使用离线用例覆盖，未测生产默认压力水位、服务端内部重试或计费次数。未推送、部署、重启或修改现网配置。
+- 含排障在内共 8 个真实测试会话、15 次用户提示，记录 9 个 DeepSeek `delivery-accepted` 事件和 6 个成功摘要。首次按相对路径提示时出现 1 次失败读取后重读，此后显式给出临时文件绝对路径。独立全量回归 `npm test` 共 115 项，113 通过、0 失败、2 项本机 AGY 探测跳过。预设生成一致性和 `git diff --check` 通过。临时验收参数已撤回，未新增验收框架。

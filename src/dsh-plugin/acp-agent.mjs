@@ -28,7 +28,7 @@ import {
   latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeCommandResult,
   nativeSettledResults, nativeSettledNotice, nativeTaskHandoffMessage, nativeReplayPrompt,
 } from './native-checkpoint.mjs'
-import { compactionFailure, nativeFailure } from './compaction-errors.mjs'
+import { CompactionFailure, compactionFailure, nativeFailure } from './compaction-errors.mjs'
 import {
   buildElicitationResponse,
   createQuotaErrorFilter,
@@ -969,6 +969,7 @@ export class AgyAcpAgent {
         catch (error) { turnState.error = error; stopReason = 'error' }
       }
       if (stopReason === 'error' && stepOpen && !turnState.handoffCommitted && !abort.signal.aborted &&
+          !(turnState.error instanceof CompactionFailure) &&
           ['CONTEXT_OVERFLOW', 'CONTEXT_LENGTH_EXCEEDED'].includes(nativeFailure(turnState.error).code)) {
         try { await this._considerDshCompaction(abort.signal, { trigger: 'context-overflow' }) }
         catch (error) { turnState.error = error }
@@ -1162,7 +1163,15 @@ export class AgyAcpAgent {
       }
       if (!overlapped) {
         before = this.session.surface.replaceGeneration
-        const result = await engine.compactIfNeeded(this, 'pressure', signal)
+        let result
+        try {
+          result = await engine.compactIfNeeded(this, 'pressure', signal)
+        } catch (error) {
+          // With settled tools the hook can end this invocation safely. Releasing
+          // it here would hide the provider failure and retry at turn end.
+          if (!tools || signal.aborted) throw error
+          throw await compactionFailure(error, engine, this)
+        }
         committed = this.session.surface.replaceGeneration !== before
         if (!result && !committed) return await resumeOriginal()
       }
@@ -1245,7 +1254,7 @@ export class AgyAcpAgent {
     } catch (error) {
       committed ||= before !== undefined && this.session.surface.replaceGeneration !== before
       ts.handoffCommitted ||= committed
-      if (!committed && !retiring && !signal.aborted) return await resumeOriginal()
+      if (!(error instanceof CompactionFailure) && !committed && !retiring && !signal.aborted) return await resumeOriginal()
       if (gate.terminate) {
         if (!switched && !gateRetired && this.conn === conn) {
           if (!retiring && !signal.aborted) {
@@ -1433,6 +1442,7 @@ export class AgyAcpAgent {
       message: {
         id: makeMessageId(),
         role: 'tool',
+        source: { kind: 'tool', callId: toolEvent.callId },
         toolCallId: toolEvent.callId,
         toolName: toolEvent.name,
         content,
