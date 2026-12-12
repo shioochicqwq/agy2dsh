@@ -647,7 +647,7 @@ test('alpha.3 Basic compacts between DSH tool steps and continues the same turn 
   const oldText = 'Bulk context that should be shadowed. '.repeat(200)
   const summaryText = 'DSH_CHECKPOINT_FROM_SIDE_ROUTE'
   const toolMarker = 'TOOL_STEP_THEN_CONTINUE'
-  let preCompactId, continuingId, sideCalls = 0
+  let preCompactId, continuingId, sideCalls = 0, toolCalls = 0
   const { startTransport } = createRealMcpScriptedTransport(async ({ sessionId, blocks, mcpClient, emitUpdate }) => {
     const prompt = blocks.map(b => b.text ?? '').join('\n')
     if (prompt.includes(summaryText)) {
@@ -658,6 +658,7 @@ test('alpha.3 Basic compacts between DSH tool steps and continues the same turn 
     } else {
       assert.match(prompt, new RegExp(toolMarker))
       preCompactId = sessionId
+      toolCalls++
       emitUpdate({ sessionUpdate: 'tool_call', title: 'mcp_ide-tools_acme_calc' })
       await mcpClient.rpc('tools/call', { name: 'acme_calc', arguments: { op: 'add', a: 7, b: 5 },
         _meta: { 'antigravity.google/conversation_id': sessionId } })
@@ -699,8 +700,16 @@ test('alpha.3 Basic compacts between DSH tool steps and continues the same turn 
     const committed = events.filter(e => e.type === 'compaction/end' && !e.data.error)
     assert.equal(sideCalls, 1, JSON.stringify(events.filter(e => e.type === 'compaction/end' || e.type === 'turn/end')))
     assert.equal(committed.length, 1)
+    assert.equal(toolCalls, 1)
+    assert.ok(preCompactId && continuingId)
     assert.notEqual(continuingId, preCompactId)
-    assert.ok(events.some(e => e.type === 'tool/result' && e.seq < committed[0].seq))
+    const calls = events.filter(e => e.type === 'tool/call')
+    const results = events.filter(e => e.type === 'tool/result')
+    assert.equal(calls.length, 1)
+    assert.equal(results.length, 1)
+    assert.equal(results[0].data.message.toolCallId, calls[0].data.callId)
+    assert.ok(calls[0].seq < results[0].seq && results[0].seq < committed[0].seq)
+    assert.equal(agent.session.deriveMessages().filter(m => m.role === 'tool' && m.toolCallId === calls[0].data.callId).length, 1)
     assert.ok(events.some(e => e.type === 'step/start' && e.data.turn === committed[0].data.turn && e.seq > committed[0].seq))
     assert.equal(events.filter(e => e.type === 'turn/start').length, 1)
     assert.equal(events.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')

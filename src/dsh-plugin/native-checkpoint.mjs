@@ -16,7 +16,7 @@ export function latestNativeCheckpoint(session) {
 /** Match a real terminal run_command receipt against the old, admitted ACP call.
  * Launch receipts, synthetic settleOpen records and other native tools are not
  * an output contract. Never follow a path mentioned by an output payload. */
-export function nativeCommandReceipt(events, after, toolCallId) {
+export function nativeCommandResult(events, after, toolCallId) {
   const own = events.slice(after)
   const calls = own.filter(event => event.type === 'tool/call')
   if (!toolCallId || calls.filter(call => call.data.callId === toolCallId && call.data.name === 'bash').length !== 1) return undefined
@@ -25,8 +25,15 @@ export function nativeCommandReceipt(events, after, toolCallId) {
   const { meta } = results[0].data
   const receipt = meta?.agy?.rawOutput
   if (meta?.agy?.name !== 'run_command' || !Number.isSafeInteger(receipt?.exit_code) ||
-      typeof receipt.output !== 'string' || Buffer.byteLength(receipt.output) > 32_768) return undefined
+      typeof receipt.output !== 'string') return undefined
   return { id: toolCallId, exitCode: receipt.exit_code, output: receipt.output }
+}
+
+// A terminal result can prove the command stopped even when it is too large
+// for a continuation notice. The full result stays in the session log.
+export function nativeCommandReceipt(events, after, toolCallId) {
+  const result = nativeCommandResult(events, after, toolCallId)
+  return result && Buffer.byteLength(result.output) <= 32_768 ? result : undefined
 }
 
 export function nativeContinuationMessage(receipt, id) {

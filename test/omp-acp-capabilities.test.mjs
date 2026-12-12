@@ -667,6 +667,7 @@ test('AgyBridgeHost covers streaming, tool parking, hold-limit detach, model/eff
   const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-bridge-host-'))
   try {
     let promptCalls = 0
+    let rejectCandidate = false
     const configSets = []
     const loadedIds = []
     const newSessionMetas = []
@@ -698,6 +699,7 @@ test('AgyBridgeHost covers streaming, tool parking, hold-limit detach, model/eff
         },
         async newSession(params) {
           newSessionMetas.push(params._meta)
+          if (rejectCandidate) throw new Error('fixture candidate creation failed')
           currentSid = randomUUID()
           createFakeAgySqliteDb(dir, currentSid, { steps: 2, generations: 1, executions: 1 })
           return {
@@ -925,6 +927,44 @@ test('AgyBridgeHost covers streaming, tool parking, hold-limit detach, model/eff
     const authFail = classifyDshFailure(new Error('Authentication required'), { geminiDir: dir })
     assert.equal(authFail.code, 'AUTH')
     assert.match(authFail.message, /agy acp --login/)
+
+    // Cancel a live continuation while the attachment service still owns the
+    // image read. A late resolution must never produce another ACP prompt.
+    const reading = Promise.withResolvers()
+    const image = Promise.withResolvers()
+    const abort = new AbortController()
+    const beforeCancel = promptCalls
+    const pending = collect(host.stream({
+      provider: 'antigravity-acp', model: 'gemini-4-hydrogen', reasoningEffort: 'high',
+      system: 'Custom DSH system prompt', tools, signal: abort.signal,
+      messages: [u1, a1, tr1, a2, u2, { role: 'assistant', content: [s3.find(c => c.type === 'block-end').block] },
+        { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'fixture' } }] }],
+    }, { resolveImage() { reading.resolve(); return image.promise } }))
+    await reading.promise
+    abort.abort()
+    await new Promise(resolve => setImmediate(resolve))
+    const busy = host.hasPendingTurn
+    image.resolve({ data: 'AQIDBA==', mimeType: 'image/png' })
+    assert.equal((await pending).at(-1).reason.kind, 'aborted')
+    assert.equal(busy, false, 'aborting a live resume must release the DSH step before the image read settles')
+    assert.equal(promptCalls, beforeCancel)
+
+    // After a tool step the DSH surface is authoritative even when creating
+    // the replacement fails. Repeating the same history must only replay data.
+    const base = { provider: 'antigravity-acp', model: 'gemini-4-neon', tools }
+    const parked = await collect(host.stream({ ...base, messages: [u1] }))
+    const call = parked.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+    const compressed = { ...base, messages: [
+      { role: 'user', content: [{ type: 'text', text: 'DSH summary' }] },
+      { role: 'assistant', content: [call] }, { ...tr1, toolCallId: call.id },
+    ] }
+    const beforeFailure = promptCalls
+    rejectCandidate = true
+    assert.equal((await collect(host.stream(compressed))).at(-1).reason.kind, 'error')
+    assert.equal(promptCalls, beforeFailure)
+    rejectCandidate = false
+    assert.equal((await collect(host.stream(compressed))).at(-1).reason.kind, 'stop')
+    assert.equal(promptCalls, beforeFailure + 1)
 
     assert.ok(transportCount >= 2)
     await host.dispose({ deleteOwned: true })

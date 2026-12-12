@@ -64,7 +64,14 @@ test('the installed upstream preset sources regenerate the checked-in patch exac
     assert.doesNotMatch(canonical, /applyPatch: false/)
     assert.equal((canonical.match(/agy2dsh\/profile-fs/g) ?? []).length, 1)
   }
-  assert.doesNotMatch(yml, /^- id: preset-minimal$/m)
+  // Minimal shares the compact command presentation, while retaining its
+  // entire upstream tool roster and preset-scoped compaction engine.
+  const minimal = yml.slice(yml.indexOf('\n- id: preset-minimal\n') + 1).split('\n- ')[0]
+  const upstream = readFileSync(join(web, 'presets/minimal.patch.yml'), 'utf8').replaceAll('\r\n', '\n')
+    .split('- insert:\n')[1].replace(/^ {4}/gm, '').trimEnd()
+  assert.match(minimal, /name: '@deepseek-ai\/dsh-compaction-basic'/)
+  assert.match(minimal, /name: 'agy2dsh\/compact-command'/)
+  assert.equal(minimal.replace("name: 'agy2dsh/compact-command'", "name: '@deepseek-ai/dsh-command-compact'"), upstream)
   assert.match(yml, /State is persistent across command calls/)
   assert.equal(shouldUseNativeAgyAgent({ presetId: 'third-party', savedState: { presetId: 'agy-native' } }), false)
 })

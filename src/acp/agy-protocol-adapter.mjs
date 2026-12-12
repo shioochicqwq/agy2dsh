@@ -553,6 +553,13 @@ export function createToolTracker() {
 				record.settled = true;
 				record.finishedAt = now;
 				const parts = nativeToolResultParts(record.content, record.rawOutput);
+				// ACP can leave a progress label in content and put the actual
+				// command output only in rawOutput. DSH replays message parts, not meta.
+				const output = record.rawOutput?.output;
+				if (record.rawName === 'run_command' && Number.isSafeInteger(record.rawOutput?.exit_code) &&
+					typeof output === 'string' && output && !parts.some(part => part.type === 'text' && part.text.includes(output))) {
+					parts.push({ type: 'text', text: output });
+				}
 				if (record.argsRaw && record.argsRaw !== record.emittedArgsRaw) {
 					parts.unshift({ type: 'text', text: 'Final ACP tool arguments: ' + record.argsRaw });
 				}

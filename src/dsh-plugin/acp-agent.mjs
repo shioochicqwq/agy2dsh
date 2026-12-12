@@ -23,7 +23,7 @@ import { formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
 import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
-import { latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeTaskHandoffMessage, nativeReplayPrompt } from './native-checkpoint.mjs'
+import { latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeCommandResult, nativeTaskHandoffMessage, nativeReplayPrompt } from './native-checkpoint.mjs'
 import { compactionFailure, nativeFailure } from './compaction-errors.mjs'
 import {
   buildElicitationResponse,
@@ -95,6 +95,18 @@ function makeMessageId() {
 
 function makeAttemptId() {
   return `att_${randomUUID()}`
+}
+
+// Bound only the local wait. Timing out an ACP RPC itself closes the shared
+// worker, which may still own running commands in the original session.
+async function waitForHandoff(operation, ms, signal) {
+  const timer = new AbortController()
+  const stop = signal ? AbortSignal.any([signal, timer.signal]) : timer.signal
+  try {
+    return await Promise.race([operation, delay(ms, null, { signal: stop }).catch(() => null)])
+  } finally {
+    timer.abort()
+  }
 }
 
 /**
@@ -338,7 +350,7 @@ export class AgyAcpAgent {
       source: message?.source || { kind: 'user' },
     }
     if (target === 'next-step' && this.status === 'running' && this.conn && this.nativeId &&
-        (!this.policy.compactor.enabled || (this._activeTurn?.acceptingUpdates && !this._activeTurn.primarySettled && !this._activeTurn.handoff))) {
+        this._activeTurn?.acceptingUpdates && !this._activeTurn.primarySettled && !this._activeTurn.handoff) {
       // Native AGY ACP steering: concurrent session/prompt supersedes in-flight prompt.
       this._nextStep.push(normalized)
       void this._deliverSteer(normalized)
@@ -766,26 +778,28 @@ export class AgyAcpAgent {
     const conn = this.conn
     const nativeId = this.nativeId
     const owner = this._activeTurn
-    this.promptSeq += 1
-    const seq = this.promptSeq
-    this.session.append('user/message', message, { surfaceOp: 'append' })
+    const signal = this.activeAbort.signal
+    let admitted = false
     try {
-      const blocks = await toAcpPromptBlocks(message, this._service('attachments'), this.activeAbort?.signal)
-      if (blocks.length === 0) return
-      if (this.policy.compactor.enabled &&
-          (this.conn !== conn || this.nativeId !== nativeId || this._activeTurn !== owner ||
-            !owner.acceptingUpdates || owner.primarySettled)) return
+      const blocks = await toAcpPromptBlocks(message, this._service('attachments'), signal)
+      // Until dispatch the inbox owns this input. It may have been cancelled,
+      // edited, or picked up by the next turn while an attachment was loading.
+      const index = this._nextStep.indexOf(message)
+      if (index < 0 || signal.aborted || !blocks.length || this.conn !== conn || this.nativeId !== nativeId ||
+          this._activeTurn !== owner || !owner.acceptingUpdates || owner.primarySettled || owner.handoff) return
+      this._nextStep.splice(index, 1)
+      admitted = true
+      this.promptSeq++
+      this.session.append('user/message', message, { surfaceOp: 'append' })
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
-      const prompt = this.conn.request('session/prompt', {
-        sessionId: this.nativeId,
+      const prompt = conn.request('session/prompt', {
+        sessionId: nativeId,
         prompt: blocks,
       }, promptTimeout, { resetOnActivity: promptTimeout !== null })
-      if (this.policy.compactor.enabled) owner.steerPrompts.add(prompt)
-      try { await prompt } finally { owner.steerPrompts.delete(prompt) }
+      owner.steerPrompts.add(prompt)
+      await prompt
     } catch (err) {
-      if (this._activeTurn && seq === this.promptSeq) {
-        this._activeTurn.error = err
-      }
+      if (admitted && this._activeTurn === owner && !signal.aborted) owner.error ??= err
     }
   }
 
@@ -834,7 +848,7 @@ export class AgyAcpAgent {
       const committed = this.policy.compactor.enabled ? latestNativeCheckpoint(this.session) : null
       // A checkpoint already committed by DSH must hand off first. Retrying
       // a failed rebind must not rerun the summary on that same history.
-      if (this.session.requestHeader?.() && (!committed || committed.id === this.appliedCompactionId)) {
+      if (!this.nativeReplayPending && this.session.requestHeader?.() && (!committed || committed.id === this.appliedCompactionId)) {
         await this._considerDshCompaction(abort.signal, { beforeTurn: true })
       }
       await this._rebindCompactedSession(conn, abort.signal)
@@ -847,6 +861,7 @@ export class AgyAcpAgent {
       const blocks = replaying
         ? await nativeReplayPrompt(this.session.deriveMessages(), userMessage, this._imageResolver(abort.signal))
         : await toAcpPromptBlocks(userMessage, this._service('attachments'), abort.signal)
+      abort.signal.throwIfAborted()
       this.session.append('user/message', userMessage, { surfaceOp: 'append' })
       admitted = true
       if (this.policy.compactor.enabled) {
@@ -870,22 +885,10 @@ export class AgyAcpAgent {
         ? await this._continueAtGeneration({ conn, turnState, prompt, stepBarrier, eventOffset, ownerSeq: mySeq, signal: abort.signal, promptTimeout })
         : await prompt
 
-      await turnState.updateTail
-      if (turnState.error) throw turnState.error
-      // Flush any trailing filtered text
-      const tailText = quotaFilter.flush()
-      if (tailText) {
-        this._emitTextDelta(turnState, tailText)
-      }
       if (res?.usage) {
         turnState.usage = normalizeAcpUsage(res.usage)
       }
       stopReason = res?.stopReason || 'end_turn'
-
-      // If superseded by a concurrent steer prompt, wait is handled by the newer prompt.
-      if (mySeq !== this.promptSeq && turnState.error) {
-        throw turnState.error
-      }
     } catch (err) {
       if (!admitted) this.session.append('user/message', userMessage, { surfaceOp: 'append' })
       stopReason = abort.signal.aborted ? 'cancelled' : 'error'
@@ -894,18 +897,24 @@ export class AgyAcpAgent {
       turnState.primarySettled = true
       // A prompt's end_turn is not proof that a separately admitted ACP
       // steer prompt has also stopped. Do not rebind while it can still run.
-      if (this.policy.compactor.enabled && turnState.steerPrompts.size) {
+      if (turnState.steerPrompts.size) {
         const results = await Promise.allSettled(turnState.steerPrompts)
-        if (results.some(r => r.status === 'rejected')) {
-          turnState.error ??= results.find(r => r.status === 'rejected').reason
-          if (stopReason !== 'cancelled') stopReason = 'error'
-        } else if (results.some(r => r.value?.stopReason !== 'end_turn') && stopReason === 'end_turn') {
-          stopReason = 'blocked'
+        const failed = results.find(r => r.status === 'rejected')
+        if (failed) turnState.error ??= failed.reason
+        // Superseded ACP prompts can report cancelled. The last admitted
+        // prompt owns the outcome unless the host cancelled or a request failed.
+        if (!turnState.error && !abort.signal.aborted && ['end_turn', 'cancelled'].includes(stopReason)) {
+          const last = results.at(-1).value
+          stopReason = last?.stopReason ?? 'blocked'
+          if (last?.usage) turnState.usage = normalizeAcpUsage(last.usage)
         }
       }
       turnState.acceptingUpdates = false
       await turnState.updateTail
+      if (!turnState.error && !abort.signal.aborted) this._emitTextDelta(turnState, quotaFilter.flush())
       await stopTrackingArtifacts?.()
+      if (abort.signal.aborted) stopReason = 'cancelled'
+      else if (turnState.error) stopReason = 'error'
       clearTimeout(this._cancelTimer)
       this._cancelTimer = null
       if (stepOpen) {
@@ -915,7 +924,15 @@ export class AgyAcpAgent {
         }
         this.session.append('step/end', { turn, step: turnState.step })
       }
-      if (turnState.error && stopReason !== 'cancelled') stopReason = 'error'
+      if (turnState.handoffCommitted && stopReason !== 'end_turn') {
+        // Results can arrive after the checkpoint flush, even when candidate
+        // creation failed. Include them in the durable recovery history.
+        try { await this._service('sessions').flush(this.session) }
+        catch (error) {
+          turnState.error = new Error('DSH could not flush the continuation history', { cause: error })
+          if (stopReason !== 'cancelled') stopReason = 'error'
+        }
+      }
       if (stopReason === 'end_turn' && this.policy.compactor.enabled) {
         this.nativeReplayPending = false
         this.nativeContextDirty = turnState.nativeCompacted === true
@@ -1004,7 +1021,9 @@ export class AgyAcpAgent {
     let options
     let marker
     let candidateAckText = ''
+    let originalStopped = false
     const settled = prompt.then(value => ({ value }), error => ({ error }))
+    void settled.then(() => { originalStopped = true })
     try {
       const result = await Promise.race([settled, gate.reached.then(reached => ({ reached }))])
       if ('error' in result) { gate.release(); throw result.error }
@@ -1019,14 +1038,15 @@ export class AgyAcpAgent {
         const binding = this.launchPolicy
         const overlay = this._buildOverlay(binding.cwd)
         const create = conn.request('session/new', { cwd: binding.cwd, mcpServers: overlay?.acpMcpServers ?? [] }, overlapped ? null : 3_000)
-        const candidate = overlapped ? await Promise.race([create, delay(3_000, { signal }).then(() => null, () => null)]) : await create
-        if (!candidate?.sessionId || candidate.sessionId === oldId) throw new Error('AGY did not create a distinct continuation session')
+        const candidate = overlapped ? await waitForHandoff(create, 3_000, signal) : await create
+        if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) throw new Error('AGY did not create a distinct continuation session')
         candidateId = candidate.sessionId
+        signal.throwIfAborted()
         options = normalizeConfigOptions(candidate.configOptions, candidate.modes)
         const configure = this._syncModelToLiveAcp(conn, candidateId, options, { strict: true,
           ...(overlapped ? { requestTimeout: null } : {}) })
         if (!overlapped) await configure
-        else if (!(await Promise.race([configure.then(() => true), delay(3_000, { signal }).then(() => false, () => false)]))) {
+        else if (!(await waitForHandoff(configure.then(() => true), 3_000, signal))) {
           candidateId = undefined
           throw new Error('AGY candidate did not confirm its model in time')
         }
@@ -1038,22 +1058,25 @@ export class AgyAcpAgent {
         if (!checkpoint && !committed) { gate.release(); return await prompt }
         ts.handoffCommitted = true
         await this._service('sessions').flush(this.session)
+        signal.throwIfAborted()
         if (!owns()) throw new Error('AGY changed while preparing a compacted continuation')
         await prepareCandidate()
         signal.throwIfAborted()
         marker = `agy2dsh-handoff-${randomUUID()}`
         pendingNotice = nativeTaskHandoffMessage(commandsAtGate.map(e => ({ id: e.data.callId })), makeMessageId(), { marker, pending: true })
         const pendingReplay = await nativeReplayPrompt(this.session.deriveMessages(), pendingNotice, this._imageResolver(signal))
+        signal.throwIfAborted()
+        if (!owns()) throw new Error('AGY changed while preparing candidate history')
         gate.routeCandidate(marker)
         ts.candidateWaiting = candidateId
         ts.candidateTool = false
         ts.candidateText = ''
         const early = conn.request('session/prompt', { sessionId: candidateId, prompt: pendingReplay }, null)
-        const ack = await Promise.race([early, delay(10_000, { signal }).then(() => null, () => null)])
+        const ack = await waitForHandoff(early, 10_000, signal)
         if (!ack) {
           gate.blockCandidate()
           if (!signal.aborted && this.conn === conn) conn.notify('session/cancel', { sessionId: candidateId })
-          const done = await Promise.race([early.then(() => true, () => true), delay(3_000).then(() => false)])
+          const done = await waitForHandoff(early.then(() => true, () => true), 3_000)
           if (!done) candidateId = undefined // Leave an unconfirmed handle alone while the original tasks drain.
         }
         ts.candidateWaiting = undefined
@@ -1077,12 +1100,15 @@ export class AgyAcpAgent {
           break
         }
         if (ts.toolTracker.allSettled() && receipts.some((r, i) => !r && events.slice(after).some(e =>
-          e.type === 'tool/result' && e.data.message.toolCallId === commands[i].data.callId))) break
+          e.type === 'tool/result' && e.data.message.toolCallId === commands[i].data.callId))) {
+          receipts = undefined
+          break
+        }
         receipts = undefined
-        const race = await Promise.race([settled, delay(25, { signal }).then(() => null, () => null)])
+        await delay(25, undefined, { signal })
         // The prompt ended before a terminal receipt: this turn has no handoff.
         // Always disarm the transport gate, otherwise it would hold a later turn.
-        if (race) {
+        if (originalStopped) {
           if (committed) throw new Error('AGY original prompt stopped before proving all task results')
           gate.release(); return await prompt
         }
@@ -1116,12 +1142,12 @@ export class AgyAcpAgent {
       // cancel the old ACP prompt, without releasing it to inference.
       retiring = true
       conn.notify('session/cancel', { sessionId: oldId })
-      const old = await Promise.race([settled, delay(3_000, { signal }).then(() => null, () => null)])
+      const old = await waitForHandoff(settled, 3_000, signal)
       if (old?.value?.stopReason !== 'cancelled') throw new Error('AGY did not acknowledge retirement of the held prompt')
       const retireWait = AbortSignal.any([signal, AbortSignal.timeout(5_000)])
       while (!gate.retire()) {
         retireWait.throwIfAborted()
-        await delay(25, { signal: retireWait })
+        await delay(25, undefined, { signal: retireWait })
       }
       gateRetired = true
       // The old prompt has already acknowledged cancellation. A close error
@@ -1174,15 +1200,16 @@ export class AgyAcpAgent {
           await ts.updateTail
           const events = this.session.snapshotEvents()
           const commands = calls().filter(e => e.data.name === 'bash')
-          if (commands.length && commands.every(e => nativeCommandReceipt(events, after, e.data.callId)) &&
+          if (commands.length && commands.every(e => nativeCommandResult(events, after, e.data.callId)) &&
               ts.toolTracker.allSettled() && !this._nativeHasRunningTasks()) break
-          if (await Promise.race([settled, delay(25, { signal }).then(() => null, () => null)])) break
+          if (originalStopped) break
+          await delay(25)
         }
         if (!signal.aborted && this.conn === conn) conn.notify('session/cancel', { sessionId: oldId })
       }
       // Never release a stale generation after durable surface mutation.
       if (!switched && !gateRetired && this.conn === conn) {
-        const stopped = await Promise.race([settled, delay(3_000).then(() => null)])
+        const stopped = await waitForHandoff(settled, 3_000)
         if (stopped?.value?.stopReason === 'cancelled') {
           const drained = AbortSignal.timeout(3000)
           while (!gate.retire() && !drained.aborted) await delay(25)

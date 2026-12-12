@@ -212,12 +212,23 @@ try {
             assert.equal(agent.generation,1)
             assert.equal(existsSync(marker),!cancelHandoff)
             assert.equal(existsSync(join(scratch,'old-inference-forwarded')),false)
+            assert.equal(recorded.filter(e=>e.type==='tool/call').length,1)
+            const results = recorded.filter(e=>e.type==='tool/result')
+            assert.equal(results.length,1)
+            assert.equal(results[0].data.message.toolCallId,recorded.find(e=>e.type==='tool/call').data.callId)
+            assert.equal(results[0].data.message.isError,cancelHandoff)
             if (failCandidate) {
+              assert.equal(existsSync(join(scratch,'candidate-rejected')),true)
+              assert.equal(existsSync(join(scratch,'candidate-result')),false)
+              assert.ok(session.deriveMessages().some(m=>m.role==='tool' && m.content.some(b=>b.text?.includes('FIXTURE_NATIVE_OUTPUT'))),
+                'the retained DSH tool result must contain the terminal output')
               agent.send('FIXTURE_NEXT_TURN: recover from the saved checkpoint without running tools.')
               await agent.whenIdle()
               assert.equal(session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
               assert.equal(agent.generation,2)
               assert.equal(sourceCalls,1,'recovery must not summarize the committed checkpoint again')
+              assert.ok(existsSync(join(scratch,'candidate-result')),'recovery must deliver the original terminal output')
+              assert.equal(readFileSync(started,'utf8'),'s')
               assert.equal(readFileSync(marker,'utf8'),'x','recovery must not rerun the original command')
             }
             console.log(`${cancelHandoff?'User cancellation':'Candidate failure'} kept both inference and task ownership consistent: PASS`)

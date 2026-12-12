@@ -1150,18 +1150,24 @@ export class AgyBridgeHost {
       if (plan.kind === 'resume') {
         const pending = this.#pending
         if (pending?.drain) await this.#setup(pending.drain)
-        if (plan.toolResult && pending?.state === 'detached') {
+        const detached = plan.toolResult && pending?.state === 'detached'
+        pending?.expiry.cancel()
+        // Image resolution may outlive cancellation. Race only the read, never
+        // the side effect that dispatches the continuation or settles MCP.
+        const resultOptions = { allMessages: messages, resolveImage }
+        const delivery = plan.toolResult ? await Promise.race([
+          detached ? lateToolResultPrompt(plan.toolResult, resultOptions) : toolResultDelivery(plan.toolResult, resultOptions),
+          step.interrupted.promise,
+        ]) : undefined
+        const tailBlocks = await Promise.race([
+          Promise.all(plan.input.map(m => inputBlocks(m, resolveImage))), step.interrupted.promise,
+        ])
+        step.controller.signal.throwIfAborted()
+        if (detached) {
           this.#releasePending()
-          const late = await lateToolResultPrompt(plan.toolResult, { allMessages: messages, resolveImage })
-          const tailBlocks = (await Promise.all(plan.input.map((m) => inputBlocks(m, resolveImage)))).flat()
-          this.#prompt([...late, ...tailBlocks])
+          this.#prompt([...delivery, ...tailBlocks.flat()])
         } else {
-          pending?.expiry.cancel()
-          const delivery = plan.toolResult
-            ? await toolResultDelivery(plan.toolResult, { allMessages: messages, resolveImage })
-            : undefined
-          const tailBlocks = (await Promise.all(plan.input.map((m) => inputBlocks(m, resolveImage)))).flat()
-          const steer = [...(delivery?.prompt ?? []), ...tailBlocks]
+          const steer = [...(delivery?.prompt ?? []), ...tailBlocks.flat()]
           if (steer.length > 0) {
             const previous = this.#turn
             this.#prompt(steer)

@@ -301,6 +301,120 @@ test('cancel aborts in-flight turn, notifies ACP session/cancel, and closes unse
   }
 })
 
+test('a live steer supersedes its primary prompt once, without a queued second execution', { timeout: 3000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-steer-'))
+  const session = makeFakeSession('steer', dir)
+  const started = Promise.withResolvers()
+  const primary = Promise.withResolvers()
+  const prompts = []
+  const { connect } = createFakeAcpConnector({
+    onPrompt({ params }) {
+      prompts.push(params.prompt[0].text)
+      if (prompts.length === 1) { started.resolve(); return primary.promise }
+      primary.resolve({ stopReason: 'cancelled' })
+      return { stopReason: 'end_turn' }
+    },
+  })
+  const agent = new AgyAcpAgent({ session, connect, config: normalizeConfig({ acp: { executable: '/nonexistent', geminiDir: dir } }),
+    stateStore: new AgyStateStore(join(dir, 'state')), presetId: 'agy-native' })
+  t.after(async () => { await agent.dispose(); rmSync(dir, { recursive: true, force: true }) })
+  agent.send('first')
+  await started.promise
+  agent.steer('change course')
+  await agent.whenIdle()
+  assert.deepEqual(session.events.filter(e => e.type === 'user/message').map(e => e.data.content[0].text), ['first', 'change course'])
+  assert.deepEqual(prompts, ['first', 'change course'])
+  assert.deepEqual(session.events.filter(e => e.type === 'turn/end').map(e => e.data.reason.kind), ['completed'])
+})
+
+for (const phase of ['primary', 'steer']) {
+  test(`cancel during ${phase} image resolution prevents late prompt dispatch`, { timeout: 3000 }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-image-cancel-'))
+    const session = makeFakeSession('image-cancel', dir)
+    const reading = Promise.withResolvers()
+    const image = Promise.withResolvers()
+    const primary = Promise.withResolvers()
+    const { connect, launches } = createFakeAcpConnector({
+      onPrompt({ params }) {
+        if (params.prompt[0].type === 'text') { agent.steer(input); return primary.promise }
+        return { stopReason: 'end_turn' }
+      },
+    })
+    const input = { content: [{ type: 'image', attachment: { mediaType: 'image/png' } }] }
+    const ctx = { get: key => key === 'attachments' ? { readImage() { reading.resolve(); return image.promise } } : undefined }
+    const agent = new AgyAcpAgent({ ctx, session, connect, config: normalizeConfig({ acp: { executable: '/nonexistent', geminiDir: dir } }),
+      stateStore: new AgyStateStore(join(dir, 'state')), presetId: 'agy-native' })
+    t.after(async () => { await agent.dispose(); rmSync(dir, { recursive: true, force: true }) })
+    agent.send(phase === 'primary' ? input : 'first')
+    await reading.promise
+    agent.cancel()
+    image.resolve({ data: Buffer.from('fixture') })
+    await new Promise(resolve => setImmediate(resolve))
+    primary.resolve({ stopReason: 'end_turn' })
+    await agent.whenIdle()
+    assert.equal(launches[0].requests.filter(r => r.method === 'session/prompt').length, phase === 'primary' ? 0 : 1)
+    assert.equal(session.events.at(-1).data.reason.kind, 'aborted')
+    assert.equal(agent.nativeContextDirty, phase === 'steer')
+  })
+}
+
+test('failed candidate drains a finished oversized command without losing its DSH result', { timeout: 3000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-drain-'))
+  const session = makeFakeSession('drain', dir)
+  session.surface = { replaceGeneration: 0 }
+  session.deriveMessages = () => session.events.filter(e => e.surfaceOp).map(e => e.data.message ?? e.data)
+  const original = Promise.withResolvers()
+  const failed = Promise.withResolvers()
+  const output = 'x'.repeat(32_769)
+  const flushes = []
+  const services = {
+    sessions: { flush() { flushes.push(session.snapshotEvents()) } },
+    compaction: {
+      config: { summarizationProvider: 'fixture', summarizationModel: 'summary' },
+      compactIfNeeded() { session.surface.replaceGeneration++; return null },
+    },
+  }
+  const { connect, launches } = createFakeAcpConnector({
+    onPrompt({ opts, params }) {
+      opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'task', name: 'run_command' } })
+      return original.promise
+    },
+  })
+  let released = false
+  const agent = new AgyAcpAgent({
+    ctx: { get: key => services[key] }, session, stateStore: new AgyStateStore(join(dir, 'state')), presetId: 'agy-native',
+    config: normalizeConfig({ acp: { executable: '/nonexistent', geminiDir: dir } }),
+    connect(opts) {
+      const conn = connect(opts)
+      const request = conn.request.bind(conn)
+      conn.request = async (method, params) => {
+        if (method === 'session/new' && agent.nativeId) { failed.resolve(); throw new Error('candidate failed') }
+        return request(method, params)
+      }
+      conn.notify = method => { if (method === 'session/cancel') original.resolve({ stopReason: 'cancelled' }) }
+      return conn
+    },
+    stepBarrier: ({ match, signal }) => ({ reached: match(['task'], signal).then(ok => ok && ['task']),
+      release() { released = true }, retire: () => true }),
+  })
+  agent.stepLoopback = { async close() {} }
+  t.after(async () => { await agent.dispose(); rmSync(dir, { recursive: true, force: true }) })
+  agent.send('start')
+  await failed.promise
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(session.events.some(e => e.type === 'turn/end'), false)
+  launches[0].onUpdate({ sessionId: agent.nativeId, update: { sessionUpdate: 'tool_call_update', toolCallId: 'task',
+    status: 'completed', rawOutput: { exit_code: 0, output } } })
+  await agent.whenIdle()
+  assert.equal(session.events.at(-1).data.reason.kind, 'error')
+  assert.equal(released, false)
+  assert.equal(agent.generation, 1)
+  assert.equal(launches[0].requests.filter(r => r.method === 'session/prompt').length, 1)
+  const results = flushes.at(-1).filter(e => e.type === 'tool/result')
+  assert.equal(results.length, 1)
+  assert.equal(results[0].data.message.content[0].text.length, output.length)
+})
+
 test('native ACP turn publishes the user-facing artifact and returns the real plan consent', { timeout: 5000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-native-artifact-'))
   const nativeId = 'a4d26831-02b1-411a-be11-234005b12072'

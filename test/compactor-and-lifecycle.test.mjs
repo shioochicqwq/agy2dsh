@@ -252,7 +252,7 @@ test('native handoff selects each uniquely identified terminal run_command recei
   assert.match(note.content[0].text, /"taskId":"call-1"/)
 })
 
-for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-only', 'task-during-rebind']) {
+for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-only', 'task-during-rebind', 'replay-failed']) {
   test(`DSH pressure delegation and native checkpoint rebind: ${outcome}`, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-compact-'))
     const store = new AgyStateStore(join(dir, 'state'))
@@ -296,7 +296,11 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-onl
       },
     }
     const agent = new AgyAcpAgent({
-      ctx: { get: (key) => key === 'compaction' ? engine : undefined },
+      ctx: { get: key => key === 'agentPresets' ? { serviceFor: (owner, name) => {
+        assert.equal(owner, agent)
+        assert.equal(name, 'compaction')
+        return engine
+      } } : key === 'compaction' ? assert.fail('unexpected root compactor') : undefined },
       session, stateStore: store, presetId: 'agy-native',
       config: normalizeConfig({ acp: { executable: '/nonexistent', geminiDir: dir } }),
       connect: () => ({
@@ -307,7 +311,7 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-onl
             agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: outcome !== 'no-system-append' } } } },
           }
           if (method === 'session/new') {
-            const sessionId = creates++ === 0 ? 'original' : 'candidate'
+            const sessionId = ['original', 'candidate', 'recovered'][creates++]
             if (sessionId === 'candidate' && outcome === 'task-during-rebind') {
               mkdirSync(jobs, { recursive: true })
               writeFileSync(join(jobs, 'task.json'), '{') // Native writer has not finished publishing status.
@@ -316,6 +320,9 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-onl
               configOptions: [{ type: 'select', category: 'model', id: 'model', currentValue: 'gemini-4-carbon',
                 options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-carbon' }] }],
             }
+          }
+          if (method === 'session/prompt' && params.sessionId === 'candidate' && outcome === 'replay-failed') {
+            throw new Error('failed after replay dispatch')
           }
           return method === 'session/prompt' ? { stopReason: 'end_turn' } : {}
         },
@@ -334,7 +341,8 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-onl
     await agent.whenIdle()
 
     const failed = ['save-failed', 'task-during-rebind'].includes(outcome)
-    assert.equal(engineCalls, failed ? 1 : outcome === 'pruning-only' ? 3 : 2)
+    const replayFailed = outcome === 'replay-failed'
+    assert.equal(engineCalls, failed || replayFailed ? 1 : outcome === 'pruning-only' ? 3 : 2)
     const starts = requests.filter(({ method }) => method === 'session/new')
     const prompts = requests.filter(({ method }) => method === 'session/prompt')
     const closes = requests.filter(({ method }) => method === 'session/close').map(({ params }) => params.sessionId)
@@ -361,6 +369,25 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-onl
       assert.ok(requests.some(({ method, params }) => method === 'session/set_config_option' &&
         params.sessionId === 'candidate' && params.value === 'gemini-4-neon'))
     }
+    if (failed || replayFailed) {
+      assert.equal(events.at(-1).data.reason.kind, 'error')
+      const saved = new AgyStateStore(join(dir, 'state')).get('dsh')
+      assert.equal(saved.nativeId, expected)
+      assert.equal(saved.nativeContextDirty, true)
+      store.save = save
+      if (outcome === 'task-during-rebind') writeFileSync(join(jobs, 'task.json'), JSON.stringify({ status: 'completed' }))
+      agent.send('Retry after repair')
+      await agent.whenIdle()
+      assert.equal(events.at(-1).data.reason.kind, 'completed')
+      const recovered = requests.filter(r => r.method === 'session/prompt')
+      assert.equal(recovered.length, replayFailed ? 3 : 2)
+      assert.equal(recovered.at(-1).params.sessionId, 'recovered')
+      const replay = recovered.at(-1).params.prompt.map(block => block.text)
+      assert.equal(replay.filter(text => text === 'Actual next request').length, 1)
+      assert.equal(replay.filter(text => text === 'DSH summary').length, 1)
+      assert.equal(replay.at(-1), 'Retry after repair')
+      assert.equal(engineCalls, 2, 'only the post-turn check runs on recovery')
+    }
   })
 }
 
@@ -372,6 +399,17 @@ test('full ACP tool text and arguments enter the mirror without UI clipping', as
   assert.equal(JSON.parse(emitCall.arguments).content, content)
   const { emitResult } = tracker.accept({ toolCallId: 'long', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: content } }] })
   assert.equal(emitResult.text, content)
+})
+
+test('terminal command output survives progress text and repeated terminal updates', async () => {
+  const { createToolTracker } = await import('../src/acp/agy-protocol-adapter.mjs')
+  const tracker = createToolTracker()
+  tracker.accept({ toolCallId: 'one', name: 'run_command', status: 'in_progress', content: [{ type: 'text', text: 'started' }] })
+  const update = { toolCallId: 'one', status: 'completed', rawOutput: { output: 'terminal stdout', exit_code: 7 } }
+  const { emitResult } = tracker.accept(update)
+  assert.match(emitResult.text, /terminal stdout/)
+  assert.equal(emitResult.meta.agy.rawOutput.exit_code, 7)
+  assert.equal(tracker.accept(update).emitResult, undefined)
 })
 
 test('manual compact error displays the actual provider status and summary model', async () => {
