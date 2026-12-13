@@ -43,9 +43,9 @@ Windows 使用同一 profile 的 `dsh.cmd`。安装后应看到 `agy2dsh/agent-f
 | 组合加载 | 同一 profile `--dump-config` | factory、provider、四个编码预设、`chat`、AGY Native、Optimized 与历史行齐全 |
 | 启动 | 同一 profile 启动 `dsh web --no-open` | 输出启动地址，无加载错误 |
 | SDK 同版 | 检查 profile 依赖树与宿主清单 | 宿主 `0.3.0-rc.1`，profile 内无第二份 `@deepseek-ai/dsh` |
-| Linux 回归 | 隔离 HOME/`DSH_HOME` 全量测试 | 121 项：119 通过、0 失败、2 项本机 AGY 认证探测跳过 |
-| Windows 回归 | dj-pc 8 个测试文件，PowerShell 作父进程 | 64 项：64 通过、0 失败、0 跳过 |
-| 默认权限 | Windows `workspace-write` 下 `pwsh` 读写、退出码、取消、后台任务 | 通过；`read-only` 拒绝执行 |
+| Linux 回归 | 隔离 HOME/`DSH_HOME` 全量测试（交付提交） | 121 项：119 通过、0 失败、2 项本机 AGY 认证探测跳过 |
+| Windows 回归 | dj-pc 8 个测试文件，PowerShell 作父进程（`800e60f`；0.2.1 仅版本字符串变化，未重跑） | 64 项：64 通过、0 失败、0 跳过 |
+| 默认权限 | Windows `workspace-write` 下 `pwsh` 读写、退出码、取消、后台任务（同上提交） | 通过；`read-only` 拒绝执行 |
 | 会话恢复/压缩/权限 | 既有 Web 集成与 Cordis 生态测试 | 通过（见 `test/dsh-plugin-integration.test.mjs`、`test/dsh-ecosystem-compat.test.mjs`） |
 
 ## 仍未验收

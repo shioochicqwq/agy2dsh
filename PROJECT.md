@@ -81,3 +81,8 @@
 - 使用隔离 `DSH_HOME` 与独立 pnpm store，从交付 tarball 真实安装为 `agy2dsh@0.2.1`；`--dump-config` 含 factory、provider、四个编码预设、上游 `chat`、AGY Native、Optimized 与历史兼容行；同一 profile 启动 `dsh web --no-open` 正常输出地址。宿主清单为 `0.3.0-rc.1`，profile 内无第二份 `@deepseek-ai/dsh`。
 - 复用既有回归：Linux 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；Windows 选跑 8 个文件 64 项，64 通过、0 失败、0 跳过。覆盖真实安装/卸载、组合、会话创建与恢复、压缩、权限、工具和 Windows 默认 `workspace-write` 下的 PowerShell 执行。未调用模型、未读取凭据、未部署或推送。
 - 交付说明见 `docs/rc1-delivery.md`，包含适用宿主、安装/回滚步骤、配置与会话迁移边界及未验收项。Desktop GUI、登录后真实推理、macOS/Android/Go 真机仍未验收。
+
+### 交付物校验
+
+- 最终产物：`delivery/agy2dsh-0.2.1.tgz`，67 个文件，SHA-256 `ede93374a539f983d1a96ab5e659412bfb1740b05b508f8f0cf24087755d304b`。旁文件 `delivery/agy2dsh-0.2.1.tgz.sha256`。
+- 解包后的每个打包文件与 `9750bbe` 对应文件逐一 SHA-256 相同；在独立 profile 再次安装为 0.2.1，`--dump-config` 仍含 factory、provider、`chat`、AGY Native 与 Optimized。包内 `docs/rc1-delivery.md` 记录适用宿主、安装/回滚与验证范围。
