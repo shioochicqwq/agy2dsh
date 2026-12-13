@@ -61,7 +61,7 @@ export function apply(ctx, rawConfig = {}) {
   const observedContextWindows = new Map()
 
   const api = {
-    version: '0.2.0',
+    version: '0.2.1',
     dshPinnedVersion: DSH_PINNED_VERSION,
     providerId: AGY_PROVIDER_ID,
     get config() { return current() },
@@ -80,7 +80,7 @@ export function apply(ctx, rawConfig = {}) {
     status() {
       const config = current()
       return {
-        version: '0.2.0',
+        version: '0.2.1',
         dshPinnedVersion: DSH_PINNED_VERSION,
         defaultPreset: config.defaultPreset,
         permission: config.permission,

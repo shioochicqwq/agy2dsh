@@ -36,7 +36,7 @@ const CATALOG_TTL_MS = 5 * 60_000
 const INIT_PARAMS = {
   protocolVersion: 1,
   clientCapabilities: { elicitation: { form: {} } },
-  clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+  clientInfo: { name: 'agy2dsh', version: '0.2.1' },
 }
 
 export const FALLBACK_AGY_MODELS = Object.freeze([

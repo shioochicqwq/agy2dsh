@@ -73,3 +73,11 @@
 - 执行：`pwsh` 仍组合上游 `dsh-pwsh-sandbox`（含 `dsh-pwsh-local`、`dsh-sandbox-policy`）并优先使用宿主可执行文件；`AGY2DSH_PWSH` 保留为显式覆盖。Unix 的 Bash 路径行为不变，只把硬编码的 `/bin/bash` 改为宿主 `program.executable`（缺省时仍为 `/bin/bash`）。冻结 E2 的模式、提示词、工具面和 “requires /bin/bash” 错误保持不变。`read-only`、沙箱、取消、后台任务语义未变。
 - 未复制上游工具描述或执行框架：上游没有导出描述，完整复用需要挂载 tools、systemPrompt、shellEnv、workingDirectory、jobs、approval 等宿主服务并把会话上下文搬进 MCP worker，风险高于收益；因此保留薄描述与 `job_*` 桥接，并在文档中标注边界。
 - 回归：Linux x64 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；Windows x64 选跑 8 个测试文件 64 项，64 通过、0 失败、0 跳过，PowerShell 作为父进程。真实默认 `workspace-write` 下 `pwsh` 读写含空格与中文路径、退出码、输出、取消和后台任务均通过。未做线上调用，未使用真实凭证，未改认证、网络、配额或生产配置，未部署或发布。
+
+## 2026-12-13 · 交付 0.2.1 rc.1 兼容包
+
+- 应 Infra 的 dev-sg 升级阻塞，复核并交付已有适配成果，不新增功能。目标宿主为官方 DSH `0.3.0-rc.1`；`engines.dsh` 与可选 peer 均为精确 `0.3.0-rc.1`，未放宽范围，也未混装 SDK。
+- 包版本提升为 `0.2.1`，用于区分现网仍接受 `0.2.3-alpha.3` 的 `0.2.0`，避免同版本不同 engines 造成安装歧义。运行时 ACP clientInfo/serverInfo 和 CLI 横幅同步更新；预设 ID、设置命名空间、状态文件布局未变。
+- 使用隔离 `DSH_HOME` 与独立 pnpm store，从交付 tarball 真实安装为 `agy2dsh@0.2.1`；`--dump-config` 含 factory、provider、四个编码预设、上游 `chat`、AGY Native、Optimized 与历史兼容行；同一 profile 启动 `dsh web --no-open` 正常输出地址。宿主清单为 `0.3.0-rc.1`，profile 内无第二份 `@deepseek-ai/dsh`。
+- 复用既有回归：Linux 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；Windows 选跑 8 个文件 64 项，64 通过、0 失败、0 跳过。覆盖真实安装/卸载、组合、会话创建与恢复、压缩、权限、工具和 Windows 默认 `workspace-write` 下的 PowerShell 执行。未调用模型、未读取凭据、未部署或推送。
+- 交付说明见 `docs/rc1-delivery.md`，包含适用宿主、安装/回滚步骤、配置与会话迁移边界及未验收项。Desktop GUI、登录后真实推理、macOS/Android/Go 真机仍未验收。

@@ -1354,7 +1354,7 @@ export class AgyBridgeHost {
       agy.connection.initialize({
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { compaction: {} } },
-        clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+        clientInfo: { name: 'agy2dsh', version: '0.2.1' },
       }),
     )
   }

@@ -4,7 +4,7 @@
 
 ## 候选包
 
-- [ ] 记录 Git 提交、包版本、系统和架构、Node、DSH、pnpm、AGY 版本。当前包仍为 `0.2.0`。正式发版前确认目标仓库的可用版本号和变更说明。
+- [ ] 记录 Git 提交、包版本、系统和架构、Node、DSH、pnpm、AGY 版本。当前包为 `0.2.1`。正式发版前确认目标仓库的可用版本号和变更说明。
 - [ ] 使用目标安装的 `@deepseek-ai/dsh-web-app` 运行 `node scripts/generate-presets.mjs <包目录> --check`，核对四个预设、上游工具、压缩和权限配置。不要用版本豁免代替验收。
 - [ ] 在独立空白用户目录，设置 `AGY2DSH_DSH_DIR` 指向包含 `node_modules/@deepseek-ai/dsh` 的父目录（目标 `0.3.0-rc.1`），设 `AGY_BIN` 为不存在的测试路径，`AGY2DSH_DISABLE_LIVE_PROBE=1`。运行 `npm test`，逐条记录失败和跳过。现有 Web 测试会短暂启动回环进程。Linux 运维脚本和 POSIX 文件权限测试不作为 Windows 验收依据。
 - [ ] `git diff --check`、`npm pack --dry-run --json` 和实际打包。检查包中有入口、补丁、客户端、语言包、脚本、使用文档和许可声明，排除本机状态、测试数据及构建产物。

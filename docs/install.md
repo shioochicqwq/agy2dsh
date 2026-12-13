@@ -38,7 +38,7 @@ agy --version
 
 ```sh
 npm pack
-dsh plugin --profile web add "/absolute/path/agy2dsh-0.2.0.tgz"
+dsh plugin --profile web add "/absolute/path/agy2dsh-0.2.1.tgz"
 dsh --profile web --dump-config
 ```
 
@@ -46,7 +46,7 @@ Windows PowerShell 使用原生 npm 启动器并传入完整路径。若当前�
 
 ```powershell
 npm.cmd pack
-$pkg = (Resolve-Path .\agy2dsh-0.2.0.tgz).Path
+$pkg = (Resolve-Path .\agy2dsh-0.2.1.tgz).Path
 & "$env:APPDATA\npm\dsh.cmd" plugin --profile web add $pkg
 & "$env:APPDATA\npm\dsh.cmd" --profile web --dump-config
 ```

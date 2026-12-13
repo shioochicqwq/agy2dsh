@@ -190,7 +190,7 @@ Option B — DSH Remote (Noise_IK E2EE Relay / WebRTC via ds-harness-remote):
 }
 
 function cmdHelp() {
-  console.log(`agy2dsh v0.2.0 (pinned to DSH ${DSH_PINNED_VERSION})
+  console.log(`agy2dsh v0.2.1 (pinned to DSH ${DSH_PINNED_VERSION})
 
 Usage:
   agy2dsh groups                        List the 3 Harness Groups, 6 selectable presets, and third-party preset support

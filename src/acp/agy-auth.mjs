@@ -119,7 +119,7 @@ export async function probeAgyAuthMethods({ executable, geminiDir, connect = ope
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+        clientInfo: { name: 'agy2dsh', version: '0.2.1' },
       },
       15_000,
     )
@@ -161,7 +161,7 @@ export async function logoutAgy({ executable, geminiDir, connect = openAgyAcp } 
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+        clientInfo: { name: 'agy2dsh', version: '0.2.1' },
       },
       15_000,
     )

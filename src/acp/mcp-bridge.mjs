@@ -262,7 +262,7 @@ export class McpBridge {
               tools: { listChanged: true },
               ...(this.#exposeResources ? { resources: { listChanged: true } } : {}),
             },
-            serverInfo: { name: this.#serverName, version: '0.2.0' },
+            serverInfo: { name: this.#serverName, version: '0.2.1' },
           },
         })
         return
