@@ -44,7 +44,7 @@ test('private DSH child receives only the native env key and no secret is report
   const native = join(dir, 'node_modules', '@deepseek-ai', 'dsh-credentials-local')
   mkdirSync(native, { recursive: true })
   writeFileSync(join(native, 'package.json'), JSON.stringify({
-    type: 'module', version: '0.2.3-alpha.3', exports: { '.': './main.mjs', './package.json': './package.json' },
+    type: 'module', version: '0.3.0-rc.1', exports: { '.': './main.mjs', './package.json': './package.json' },
   }))
   writeFileSync(join(native, 'main.mjs'), 'export const renderFlatLayoutMigration=' + mockParser.renderFlatLayoutMigration.toString().replace(/^renderFlatLayoutMigration/, 'function') +
     '\nexport const parseCredentialsDocument=' + mockParser.parseCredentialsDocument.toString().replace(/^parseCredentialsDocument/, 'function'))

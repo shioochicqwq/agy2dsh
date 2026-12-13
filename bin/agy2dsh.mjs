@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Practical CLI helper for agy2dsh (wraps real DSH 0.2.3-alpha.3 commands,
+ * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.1 commands,
  * official `agy` binary inspection/managed installation, native Google OAuth
  * status/login, and orthogonal profile configuration snippets).
  */
@@ -174,7 +174,8 @@ function cmdPatchSnippet(flags) {
 
 function cmdRemoteGuide() {
   console.log(`Upstream dsh-Go Remote Compatibility (${UPSTREAM_DSH_GO.repo} ${UPSTREAM_DSH_GO.verifiedRelease})
-No custom protocol is required. Unmodified dsh-Go connects to DSH 0.2.3-alpha.3 directly:
+No custom protocol is required. DSH 0.3.0-rc.1 serves the catalog as models/catalog;
+update any client that still calls session/modelCatalog:
 
 Option A — SSH Tunnel to dsh web:
   1. Start DSH Web on this host:
@@ -193,7 +194,7 @@ function cmdHelp() {
 
 Usage:
   agy2dsh groups                        List the 3 Harness Groups, 6 selectable presets, and third-party preset support
-  agy2dsh check [--dsh-bin ...]         Check DSH 0.2.3-alpha.3 pin, agy CLI, Google auth status, nc, and bubblewrap
+  agy2dsh check [--dsh-bin ...]         Check DSH 0.3.0-rc.1 pin, agy CLI, Google auth status, nc, and bubblewrap
   agy2dsh install-agy [--dir ...]       Install official SHA-512-verified agy binary into isolated managed directory
   agy2dsh auth status|login|logout      Inspect native AGY auth metadata or launch official \`agy acp --login\`
   agy2dsh patch-snippet [options]       Print orthogonal cordis.patch.yml override snippet

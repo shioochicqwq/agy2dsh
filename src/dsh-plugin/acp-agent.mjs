@@ -1,5 +1,5 @@
 /**
- * DSH 0.2.3-alpha.3 Agent implementation backed by official Antigravity ACP v1.
+ * DSH Agent implementation backed by official Antigravity ACP v1.
  *
  * Bridges all 3 harness groups (AGY Native, DSH Native [Standard/PTC/Minimal/Creator],
  * AGY Optimized [Experimental · Frozen E2]) onto DSH's native Session, Agent,
@@ -114,7 +114,7 @@ async function waitForHandoff(operation, ms, signal) {
 }
 
 /**
- * Create an Agent-compatible object matching DSH 0.2.3-alpha.3's `Agent` contract.
+ * Create an Agent-compatible object matching DSH's `Agent` contract.
  */
 export class AgyAcpAgent {
   constructor({
@@ -320,18 +320,26 @@ export class AgyAcpAgent {
   }
 
   runMaintenance(task) {
+    return this.runExclusive(async (signal) => {
+      if (this.historyIncomplete) throw new Error('AGY history is incomplete; repair the mirror before compacting. Please retry.')
+      const result = await task(signal)
+      if (this.policy.compactor.enabled && (result?.compactionId || (latestNativeCheckpoint(this.session)?.id ?? null) !== this.appliedCompactionId)) {
+        await this._rebindCompactedSession(await this._ensureConnected(), signal)
+      }
+      return result
+    }, { wakeOnFailure: true })
+  }
+
+  // Publication also parks waking input, without starting compaction or opening ACP.
+  runExclusive(task, { wakeOnFailure = false } = {}) {
     if (this.status === 'running' || this.activeTurnPromise || this.maintenancePromise || this.disposed) {
       throw new Error('agy2dsh: agent is busy')
     }
     const abort = new AbortController()
     this.activeAbort = abort
-    const promise = Promise.resolve().then(async () => {
-      if (this.historyIncomplete) throw new Error('AGY history is incomplete; repair the mirror before compacting. Please retry.')
-      const result = await task(abort.signal)
-      if (this.policy.compactor.enabled && (result?.compactionId || (latestNativeCheckpoint(this.session)?.id ?? null) !== this.appliedCompactionId)) {
-        await this._rebindCompactedSession(await this._ensureConnected(), abort.signal)
-      }
-      return result
+    const promise = Promise.resolve().then(() => task(abort.signal)).catch(error => {
+      if (!wakeOnFailure) this.wakeAfterMaintenance = false
+      throw error
     }).finally(() => {
       this.maintenancePromise = null
       if (this.activeAbort === abort) this.activeAbort = null
@@ -550,6 +558,7 @@ export class AgyAcpAgent {
     }
     let conn
     try {
+      if (this.disposed) throw new Error('agy2dsh: agent disposed during connection setup')
       conn = this.connect({
         executable,
         cwd: launch.cwd,
@@ -1846,8 +1855,11 @@ export class AgyAcpAgent {
     if (this.disposed) return
     this.disposed = true
     this.cancel({ kind: 'disposed' }, { keepInbox: true })
-    await this._closeAcp()
-    this._setStatus('idle')
-    this._flushIdleWaiters()
+    try {
+      await this._closeAcp()
+    } finally {
+      // Closing turns and maintenance can still write to the Session until idle.
+      await this.whenIdle()
+    }
   }
 }

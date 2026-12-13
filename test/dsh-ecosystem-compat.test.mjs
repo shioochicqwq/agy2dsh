@@ -1,7 +1,7 @@
 /**
- * REAL @deepseek-ai/dsh@0.2.3-alpha.3 Ecosystem Compatibility Test Suite.
+ * REAL @deepseek-ai/dsh@0.3.0-rc.1 Ecosystem Compatibility Test Suite.
  *
- * Mounts REAL DSH 0.2.3-alpha.3 Cordis services (`SessionStore`, `LlmRuntime`,
+ * Mounts REAL DSH 0.3.0-rc.1 Cordis services (`PersistedSessionDataService`, `SessionStore`, `LlmRuntime`,
  * `SystemPrompt`, `ToolService`, `NativeToolRegistry`, `AgentRegistry`,
  * `AgentPresetRegistry`, `AgentLoop`/`ReactLoopAgent`) together with `agy2dsh`
  * and THREE independent standard-DSH third-party test plugins that have ZERO
@@ -17,11 +17,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import net from 'node:net'
-import { importHostModule } from '../src/node-runtime.mjs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { normalizeConfig } from '../src/config.mjs'
 import { McpBridge, mcpSchemaResourceUri } from '../src/acp/mcp-bridge.mjs'
@@ -34,19 +35,23 @@ import * as thirdPartyToolsPlugin from './fixtures/acme-third-party-tools/index.
 import * as thirdPartyPresetToolPlugin from './fixtures/acme-third-party-preset/tool.mjs'
 import { createAcmeCompactionEngine } from './fixtures/acme-third-party-compactor/index.mjs'
 
-const ALPHA3_ROOT = [
-  process.env.AGY2DSH_DSH_ALPHA3_DIR,
-  join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
-  join(homedir(), '.cache/agy2dsh-dsh-alpha3'),
-]
-  .filter(Boolean)
-  .map((dir) => join(dir, 'node_modules', '@deepseek-ai'))
-  .find((p) => existsSync(join(p, 'dsh', 'package.json'))) ?? join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app/node_modules/@deepseek-ai')
+const DSH_ROOT = process.env.AGY2DSH_DSH_DIR
+  ? resolve(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh')
+  : [join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app'), join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.1')]
+      .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh'))
+      .find(dir => existsSync(join(dir, 'package.json')))
 
-async function loadAlpha3Modules() {
-  const load = (spec) => importHostModule(spec, join(ALPHA3_ROOT, 'dsh', 'package.json'))
+async function loadDshModules() {
+  const manifest = join(DSH_ROOT, 'package.json')
+  assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '0.3.0-rc.1')
+  // Resolve from the pinned CLI even when the workspace has its own DSH peer.
+  const host = createRequire(manifest)
+  const load = spec => import(pathToFileURL(host.resolve(spec)).href)
   const [
     cordis,
+    loader,
+    dshAgentPresetRegistry,
+    dshSessionData,
     dshSession,
     dshSessionProjection,
     dshLlm,
@@ -61,7 +66,10 @@ async function loadAlpha3Modules() {
     dshSessionFork,
   ] = await Promise.all([
     load('@deepseek-ai/cordis'),
-    load('@deepseek-ai/dsh-session'),
+    load('@deepseek-ai/cordis-plugin-loader'),
+    load('@deepseek-ai/dsh-agent-preset-registry'),
+    load('@deepseek-ai/dsh-session-data-persisted'),
+    load('@deepseek-ai/dsh-session-store'),
     load('@deepseek-ai/dsh-session-projection'),
     load('@deepseek-ai/dsh-llm'),
     load('@deepseek-ai/dsh-system-prompt'),
@@ -72,10 +80,14 @@ async function loadAlpha3Modules() {
     load('@deepseek-ai/dsh-compaction'),
     load('@deepseek-ai/dsh-compaction-basic'),
     load('@deepseek-ai/dsh-token-meter'),
-    load('@deepseek-ai/dsh-session/fork'),
+    load('@deepseek-ai/dsh-session'),
   ])
   return {
+    load,
     Context: cordis.Context,
+    Loader: loader.Loader,
+    AgentPresetRegistry: dshAgentPresetRegistry.AgentPresetRegistry,
+    PersistedSessionDataService: dshSessionData.PersistedSessionDataService,
     SessionStore: dshSession.SessionStore || dshSession.default,
     SessionProjectionRegistry: dshSessionProjection.SessionProjectionRegistry || dshSessionProjection.default,
     LlmRuntime: dshLlm.LlmRuntime || dshLlm.default,
@@ -322,19 +334,18 @@ function createRealMcpScriptedTransport(scriptFn) {
   return { startTransport, observed }
 }
 
-async function bootRealAlpha3Context(mods, { startTransport, presetForSession, adapterConfig = {} }) {
+async function bootRealDshContext(mods, { startTransport, adapterConfig = {} }) {
   const ctx = new mods.Context()
+  await ctx.plugin(mods.Loader)
   await ctx.plugin(mods.SessionStore)
+  await ctx.plugin(mods.PersistedSessionDataService)
   await ctx.plugin(mods.SessionProjectionRegistry)
   await ctx.plugin(mods.LlmRuntime)
   await ctx.plugin(mods.SystemPrompt, { includeHarnessIdentity: false })
   await ctx.plugin(mods.ToolService)
   await ctx.plugin(mods.NativeToolRegistryPlugin)
   await ctx.plugin(mods.AgentRegistry)
-
-  if (typeof presetForSession === 'function') {
-    ctx.provide('agentPresets', { presetForSession })
-  }
+  await ctx.plugin(mods.AgentPresetRegistry, { default: 'standard' })
 
   // Mount stock AgentLoop captured by agy2dsh routing factory
   let nativeFactory
@@ -351,7 +362,7 @@ async function bootRealAlpha3Context(mods, { startTransport, presetForSession, a
     },
   })
   const shadowCtx = Object.create(ctx, { agents: { value: capturedAgents, enumerable: true } })
-  await shadowCtx.plugin(mods.AgentLoop, { agents: [], maxParallelToolCalls: 4 })
+  await shadowCtx.plugin(mods.AgentLoop, { maxParallelToolCalls: 4 })
 
   const workDir = mkdtempSync(join(tmpdir(), 'agy2dsh-eco-'))
   const adapter = createAgyLlmAdapter(
@@ -365,15 +376,12 @@ async function bootRealAlpha3Context(mods, { startTransport, presetForSession, a
   })
   ctx.agents.setFactory(factory)
 
-  return { ctx, adapter, factory, workDir }
+  return { ctx, adapter, workDir, factory }
 }
 
-test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+test('DSH 0.3.0-rc.1 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
     async ({ sessionId, blocks, mcpClient, emitUpdate, recordMcpReply }) => {
@@ -470,7 +478,7 @@ test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, d
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, { startTransport })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
   let disposeAgent
   try {
     // Install independent third-party tool plugin (ZERO agy2dsh code)
@@ -478,7 +486,7 @@ test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, d
 
     // Create a normal stock-DSH session using antigravity-acp provider -> runs on ReactLoopAgent!
     assert.equal(shouldUseNativeAgyAgent({ presetId: 'standard' }), false)
-    const { agent, dispose } = await factory.createAgent(ctx, {
+    const { agent, dispose } = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
       meta: { cwd: workDir, agentPreset: 'standard' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
@@ -532,12 +540,9 @@ test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, d
   }
 })
 
-test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+test('DSH 0.3.0-rc.1 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
     async ({ sessionId, blocks, mcpClient, emitUpdate }) => {
@@ -571,10 +576,7 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, {
-    startTransport,
-    presetForSession: (s) => s?.header?.agentPreset ?? null,
-  })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
   let disposeAgent
   try {
     // Register custom third-party preset's prompt section & preset tool (ZERO agy2dsh code)
@@ -597,7 +599,7 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
 
     // Create session under third-party preset `acme-custom-harness` + `antigravity-acp` provider
     assert.equal(shouldUseNativeAgyAgent({ presetId: 'acme-custom-harness' }), false)
-    const { agent, dispose } = await factory.createAgent(ctx, {
+    const { agent, dispose } = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
       meta: { cwd: workDir, agentPreset: 'acme-custom-harness' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
@@ -632,6 +634,25 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
     const boundary = events.at(-1).seq
     const seed = mods.buildForkSeed(events, boundary)
     assert.ok(seed.length >= events.length)
+    const childId = `sess_${randomUUID()}`
+    const childData = await agent.session.readonlyView().fork(childId, {
+      at: boundary, meta: { agentPreset: 'acme-custom-harness' },
+    })
+    const child = await ctx.agents.createFromData(childData, {
+      mode: 'create', agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    try {
+      const childSession = ctx.sessions.get(childId)
+      assert.equal(childSession, child.agent.session)
+      assert.equal(ctx.agentPresets.presetForSession(childSession), 'acme-custom-harness')
+      assert.equal(childSession.inheritedEventCount, events.length)
+      assert.deepEqual(await childSession.readonlyView().readEvents(0, seed.length), seed)
+      assert.deepEqual(childSession.deriveMessages(), agent.session.deriveMessages())
+    } finally {
+      await child.dispose()
+    }
+    assert.equal(ctx.sessions.get(childId), undefined)
+    assert.equal(ctx.agents.get(childId), undefined)
   } finally {
     await disposeAgent?.().catch(() => {})
     await adapter.disposeAll().catch(() => {})
@@ -640,9 +661,9 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
   }
 })
 
-test('alpha.3 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) return t.skip('DSH 0.2.3-alpha.3 cache not available')
-  const mods = await loadAlpha3Modules()
+test('DSH 0.3.0-rc.1 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  const mods = await loadDshModules()
   const oldText = 'Bulk context that should be shadowed. '.repeat(200)
   const summaryText = 'DSH_CHECKPOINT_FROM_SIDE_ROUTE'
   const toolMarker = 'TOOL_STEP_THEN_CONTINUE'
@@ -664,7 +685,7 @@ test('alpha.3 Basic compacts between DSH tool steps and continues the same turn 
     }
     return { stopReason: 'end_turn' }
   })
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, { startTransport })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
   let disposeAgent
   try {
     thirdPartyToolsPlugin.apply(ctx)
@@ -688,7 +709,7 @@ test('alpha.3 Basic compacts between DSH tool steps and continues the same turn 
     await ctx.plugin(mods.TokenMeter)
     await ctx.plugin(mods.BasicCompactionEngine, { headroomTokens: 128, retainTokens: 1,
       summarizationProvider: 'fixture-summary', summarizationModel: 'digest' })
-    const { agent, dispose } = await factory.createAgent(ctx, {
+    const { agent, dispose } = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`, meta: { cwd: workDir, agentPreset: 'standard' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
@@ -722,11 +743,8 @@ test('alpha.3 Basic compacts between DSH tool steps and continues the same turn 
 })
 
 test('Standard-only native AGY progressive disclosure routes deferred tools to dsh-deferred (zero discover_tools, zero restarts) while respecting explicit third-party deferLoading', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  const mods = await loadDshModules()
   const executedTools = []
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
@@ -775,10 +793,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, {
-    startTransport,
-    presetForSession: (s) => s?.header?.agentPreset ?? null,
-  })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
   let disposeStd
   let disposePtc
   try {
@@ -824,7 +839,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
       },
     })
 
-    const stdCreated = await factory.createAgent(ctx, {
+    const stdCreated = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
       meta: { cwd: workDir, agentPreset: 'standard' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
@@ -859,7 +874,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('acme_deferred_lookup'), 'opt-out does not override explicit third-party deferral')
 
 
-    const ptcCreated = await factory.createAgent(ctx, {
+    const ptcCreated = await ctx.agents.create({
       sessionId: `sess_ptc_${randomUUID()}`,
       meta: { cwd: workDir, agentPreset: 'ptc' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
@@ -882,11 +897,8 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
 })
 
 test('Explicit fallback progressiveDisclosure mode preserves legacy discover_tools behavior', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
     async ({ sessionId, blocks, mcpClient, emitUpdate }) => {
@@ -912,9 +924,8 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, {
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, {
     startTransport,
-    presetForSession: (s) => s?.header?.agentPreset ?? null,
     adapterConfig: { acp: { progressiveDisclosure: 'fallback' } },
   })
   let disposeAgent
@@ -931,7 +942,7 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
       async execute() { return 'ok' },
     })
 
-    const created = await factory.createAgent(ctx, {
+    const created = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
       meta: { cwd: workDir, agentPreset: 'standard' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
@@ -958,13 +969,14 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
   }
 })
 
-test('pinned DSH alpha.3 marks the actual upstream todo registration, not its name', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) return t.skip('DSH 0.2.3-alpha.3 cache not available')
-  const mods = await loadAlpha3Modules()
+test('pinned DSH 0.3.0-rc.1 marks the actual upstream todo registration, not its name', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  const mods = await loadDshModules()
   const ctx = new mods.Context()
-  const anchor = join(ALPHA3_ROOT, 'dsh', 'lib', 'bin.js')
-  const todo = await importHostModule('@deepseek-ai/dsh-tool-todo', anchor)
+  const anchor = join(DSH_ROOT, 'lib', 'bin.js')
+  const todo = await mods.load('@deepseek-ai/dsh-tool-todo')
   try {
+    await ctx.plugin(mods.PersistedSessionDataService)
     await ctx.plugin(mods.SessionProjectionRegistry)
     await ctx.plugin(mods.SystemPrompt, { includeHarnessIdentity: false })
     await ctx.plugin(mods.ToolService)
@@ -977,5 +989,42 @@ test('pinned DSH alpha.3 marks the actual upstream todo registration, not its na
     assert.equal(defaultStandardDeferred({ ...original }), false)
   } finally {
     await ctx.fiber.dispose()
+  }
+})
+
+test('agent factory routes resume by recorded preset without claiming a write handle first', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  const mods = await loadDshModules()
+  const { startTransport } = createRealMcpScriptedTransport(async ({ emitUpdate }) => {
+    emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } })
+    return { stopReason: 'end_turn' }
+  })
+  // No `sessionPersistence` backend here: the observed `sessionData` access
+  // sequence shows which factory entry handled each resume.
+  const { ctx, adapter, workDir, factory } = await bootRealDshContext(mods, { startTransport })
+  const proto = Object.getPrototypeOf(ctx.sessionData)
+  const realOpen = proto.open
+  const modes = []
+  proto.open = async function (id, options) {
+    modes.push(options.mode)
+    throw new Error(`sessionData.open(${options.mode})`)
+  }
+  try {
+    await assert.rejects(ctx.agents.resume({ resumeSessionId: 'sess_native_unstored' }),
+      error => /session persistence is not configured/.test(error.message),
+      'a native preset must resume through the stock AgentLoop')
+    assert.deepEqual(modes, ['read'], 'native resume must not claim the write handle')
+
+    modes.length = 0
+    factory.stateStore.set('sess_agy_recorded', { presetId: 'agy-native', cwd: workDir })
+    await assert.rejects(ctx.agents.resume({ resumeSessionId: 'sess_agy_recorded' }),
+      /sessionData\.open\(write\)/,
+      'an AGY preset must restore writable Session data itself')
+    assert.deepEqual(modes, ['read', 'write'])
+  } finally {
+    proto.open = realOpen
+    await adapter.disposeAll().catch(() => {})
+    await ctx.fiber.dispose().catch(() => {})
+    rmSync(workDir, { recursive: true, force: true })
   }
 })

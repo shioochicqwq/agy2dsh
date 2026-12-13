@@ -1,4 +1,4 @@
-# agy2dsh bundle patch pinned to DSH 0.2.3-alpha.3. Load after dsh-web-app.
+# agy2dsh bundle patch pinned to DSH 0.3.0-rc.1. Load after dsh-web-app.
 
 # ── Disable stock agent-loop so agy2dsh-agent-factory owns ctx.agents.setFactory ──
 # agy2dsh-agent-factory delegates all non-AGY sessions verbatim to @deepseek-ai/dsh-agent-loop.
@@ -88,7 +88,7 @@
                   tailChars: 1024
 
 # BEGIN GENERATED NATIVE PRESETS
-# Generated from @deepseek-ai/dsh-web-app@0.2.3-alpha.3. Do not edit by hand.
+# Generated from @deepseek-ai/dsh-web-app@0.3.0-rc.1. Do not edit by hand.
 - id: preset-standard
   name: '@deepseek-ai/dsh-agent-preset'
   config:
@@ -225,7 +225,7 @@
   name: '@deepseek-ai/dsh-agent-preset'
   config:
     id: ptc
-    order: 2
+    order: 3
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
@@ -359,7 +359,7 @@
   name: '@deepseek-ai/dsh-agent-preset'
   config:
     id: minimal
-    order: 3
+    order: 4
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
@@ -433,7 +433,7 @@
   name: '@deepseek-ai/dsh-agent-preset'
   config:
     id: cordis
-    order: 4
+    order: 5
     plugins:
       # The dsh-doc skill owns plugin implementation and authorization guidance.
       - id: persona

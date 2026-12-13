@@ -32,7 +32,7 @@ import { windowsBashEnv } from './windows-bash.mjs'
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MCP_HOST_SCRIPT = join(HERE, 'mcp-host.mjs')
 
-/** Reference tool rosters matching upstream DSH 0.2.3-alpha.3 presets/*.patch.yml */
+/** Reference tool rosters matching upstream DSH 0.3.0-rc.1 presets/*.patch.yml */
 export const DSH_NATIVE_TOOL_ROSTERS = Object.freeze({
   standard: Object.freeze([
     'read', 'edit', 'write', 'read_image',

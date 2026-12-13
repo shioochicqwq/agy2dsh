@@ -459,8 +459,8 @@ for (const scenario of ['retained', 'summarized', 'no pressure', 'unknown', 'uns
         readImage(ref) { return { ref, data: Buffer.from(png, 'base64') } },
       },
     }
-    if (success && process.env.AGY2DSH_DSH_ALPHA3_DIR) {
-      const entry = join(process.env.AGY2DSH_DSH_ALPHA3_DIR, 'node_modules/@deepseek-ai/dsh/package.json')
+    if (success && process.env.AGY2DSH_DSH_DIR) {
+      const entry = join(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh/package.json')
       const { Context } = await importHostModule('@deepseek-ai/cordis', entry)
       const { LocalAttachmentStore } = await importHostModule('@deepseek-ai/dsh-attachment-local', entry)
       const ctx = new Context()

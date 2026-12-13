@@ -54,11 +54,11 @@ export function isScopedFixtureOperation(call, request, { target, phase }) {
 
 /** Observe the same Gateway event stream as the official web client. The
  * caller supplies the exact fixture scope; nothing is answered on arrival. */
-export async function openFixtureApprovalEvents({ base, authCookie, alphaBin, sessionId }) {
+export async function openFixtureApprovalEvents({ base, authCookie, dshBin, sessionId }) {
   const url = new URL('/api/remote.mux', base)
   if (url.hostname !== '127.0.0.1' || url.protocol !== 'http:') throw new Error('fixture approval transport is not local')
   url.protocol = 'ws:'
-  const runtime = createRequire(alphaBin)
+  const runtime = createRequire(dshBin)
   const WebSocket = createRequire(runtime.resolve('@deepseek-ai/dsh-api-gateway'))('ws')
   const socket = new WebSocket(url, {
     headers: { Cookie: authCookie, Origin: base },

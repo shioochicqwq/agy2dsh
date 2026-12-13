@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeferredInMode } from './progressive-tools.mjs'
 
-// Only the actual alpha.3 plugin callback (not its display name) vouches for a
+// Only the actual 0.3.0-rc.1 plugin callback (not its display name) vouches for a
 // registration. Match callbacks from the host module cache, including/inheriting
 // stock sub-fibers made by ctx.inject. No name-based third-party fallback.
 const SECONDARY_PACKAGES = [

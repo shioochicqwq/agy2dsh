@@ -1,6 +1,6 @@
 # Antigravity adapter: host actions in DSH Web
 
-Install the bundle in the official DSH 0.2.3-alpha.3 Web profile. Open the adapter under installed plugins in Settings. Status is read from the authenticated DSH host connection. It reports binary availability, source and a version where known, cached Google sign-in state, and the expected MCP channel. It never returns account identifiers, credential filenames, environment variables, commands, or raw child-process output.
+Install the bundle in the official DSH 0.3.0-rc.1 Web profile. Open the adapter under installed plugins in Settings. Status is read from the authenticated DSH host connection. It reports binary availability, source and a version where known, cached Google sign-in state, and the expected MCP channel. It never returns account identifiers, credential filenames, environment variables, commands, or raw child-process output.
 
 ## Explicit host opt-in
 

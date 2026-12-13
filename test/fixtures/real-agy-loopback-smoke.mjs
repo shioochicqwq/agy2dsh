@@ -2,7 +2,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
@@ -12,7 +12,6 @@ import { createAgyLlmAdapter } from '../../src/dsh-plugin/llm-provider.mjs'
 import { normalizeConfig } from '../../src/config.mjs'
 import { nativeReplayPrompt } from '../../src/dsh-plugin/native-checkpoint.mjs'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
 
 const [bin, serverScript = fileURLToPath(new URL('./agy-loopback-gemini.py', import.meta.url))] = process.argv.slice(2).filter(arg=>!arg.startsWith('--')).map(p=>resolve(p))
 const overlap = process.argv.includes('--tool-overlap')
@@ -29,6 +28,16 @@ const handoff = useHooks || failCandidate || cancelHandoff || multi || process.a
 const toolCancel = process.argv.includes('--tool-cancel')
 const toolGate = handoff || toolCancel || overlap || process.argv.includes('--tool-gate')
 if (!bin || !serverScript || !existsSync(bin) || !existsSync(serverScript) || process.platform !== 'linux') process.exit(2)
+const anchor = resolve(process.env.AGY2DSH_DSH_DIR ?? join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app'),
+  'node_modules/@deepseek-ai/dsh/package.json')
+assert.equal(JSON.parse(readFileSync(anchor, 'utf8')).version, '0.3.0-rc.1')
+const req = createRequire(anchor)
+const load = name => import(req.resolve('@deepseek-ai/' + name))
+const [{ Context }, { SessionStore }, { PersistedSessionDataService }, { SessionProjectionRegistry },
+  { AgentRegistry }, { LlmRuntime, LlmAdapter }, { TokenMeter }, { BasicCompactionEngine }] = await Promise.all([
+  'cordis', 'dsh-session-store', 'dsh-session-data-persisted', 'dsh-session-projection',
+  'dsh-agent', 'dsh-llm', 'dsh-token-meter', 'dsh-compaction-basic',
+].map(load))
 const scratch = mkdtempSync(join(tmpdir(), 'agy2dsh-product-loopback-'))
 const marker = join(scratch, 'native-tool-finished')
 const started = join(scratch, 'native-tool-started')
@@ -94,32 +103,33 @@ try {
     const text='Say MOCK_AGY_BYOK_OK only. Do not use tools.'
     let output=''
     try {
+      await using cleanup = new AsyncDisposableStack()
+      const ctx = new Context()
+      cleanup.defer(() => ctx.fiber.dispose())
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(LlmRuntime)
+      const data = await ctx.sessionData.create(handoff ? 'fixture-handoff' : mode,
+        { cwd, agentPreset: mode === 'dsh-llm-adapter' ? 'standard' : mode })
+      cleanup.defer(() => data.close())
+      const session = ctx.sessions.prepare(data, { mode: 'create' })
+      await data.flush()
+      cleanup.defer(ctx.sessions.enter(session))
+      ctx.sessions.announce(session)
       if (mode==='dsh-llm-adapter') {
-        const ctx={get:(k)=>k==='sessions'?{get:()=>({header:{cwd,agentPreset:'standard'}})}:undefined}
         const adapter=createAgyLlmAdapter(raw,{ctx,enableLiveProbe:false})
         try {
           for await(const c of adapter.stream({provider:'antigravity-acp',model:'gemini-4-neon',
-            sessionId:'mock-dsh',messages:[{role:'user',content:[{type:'text',text}]}],tools:[],
+            sessionId:session.id,messages:[{role:'user',content:[{type:'text',text}]}],tools:[],
           })) if(c.type==='text-delta')output+=c.text
         } finally { await adapter.disposeAll() }
       } else {
-        const events=[]
-        let session={id:mode,header:{cwd},snapshotEvents:()=>events,append(type,data){const ev={type,data,seq:events.length+1};events.push(ev);return ev}}
-        let ctx, detach, sourceCalls = 0
+        let sourceCalls = 0
         if (handoff) {
-          const anchor = join(process.env.AGY2DSH_DSH_ALPHA3_DIR ?? join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
-            'node_modules/@deepseek-ai/dsh/package.json')
-          const req = createRequire(anchor)
-          const load = name => import(req.resolve('@deepseek-ai/' + name))
-          const [{ Context }, { Session, SessionStore }, { SessionProjectionRegistry }, { LlmRuntime, LlmAdapter },
-            { TokenMeter }, { BasicCompactionEngine }] = await Promise.all([
-            'cordis','dsh-session','dsh-session-projection','dsh-llm','dsh-token-meter','dsh-compaction-basic',
-          ].map(load))
-          ctx = new Context()
-          await ctx.plugin(SessionStore)
-          await ctx.plugin(SessionProjectionRegistry)
-          await ctx.plugin(LlmRuntime)
           const main = createAgyLlmAdapter(raw, { enableLiveProbe: false })
+          cleanup.defer(() => main.disposeAll())
           main.resolveModel = async (provider, id) => ({ provider, id, name:id, context:{contextWindow:2048} })
           ctx.llm.registerAdapter(['antigravity-acp'], main)
           ctx.llm.registerAdapter(['fixture-summary'], new class extends LlmAdapter {
@@ -137,12 +147,8 @@ try {
           }())
           await ctx.plugin(TokenMeter)
           await ctx.plugin(BasicCompactionEngine, { headroomTokens:128, retainTokens:1, summarizationProvider:'fixture-summary', summarizationModel:'digest' })
-          session = Session.create('fixture-handoff', [], {...Session.create('fixture-handoff').header, cwd})
-          detach = ctx.sessions.enter(session)
-          ctx.sessions.announce(session)
         }
-        // Only the DSH Session observation surface is emulated. Product
-        // AgyAcpAgent uses its real, unmodified default openAgyAcp connection.
+        // AgyAcpAgent uses its default openAgyAcp connection.
         // Only the fixed scratch command from this local fixture may receive a
         // one-shot approval. The normal agent policy/callback is not replaced.
         let approved = false
@@ -151,9 +157,13 @@ try {
           approved = true
           return 'allowed-once'
         }}
-        const agent=new AgyAcpAgent({ctx:{get:(key)=>toolGate&&key==='approval'?approval:ctx?.get(key)},session,config:normalizeConfig(raw),
+        if (toolGate) ctx.provide('approval', approval)
+        const agent=new AgyAcpAgent({ctx,agentCtx:ctx,session,config:normalizeConfig(raw),
           stateStore:new AgyStateStore(join(root,'state.json')),presetId:mode})
+        const unregister = ctx.agents.register(agent)
+        cleanup.defer(unregister)
         try {
+          await unregister
           agent.send(handoff ? 'Retained fixture input. '.repeat(hookSkip ? 1 : 550)+'Use the fixture tool once and report the result.' :
             toolGate ? 'Run the fixture command once, then answer MOCK_AGY_BYOK_OK.' : text)
           if (handoff && !useHooks) {
@@ -165,8 +175,8 @@ try {
             else writeFileSync(join(scratch,'finish-task'),'')
           }
           if (toolCancel) {
-            for (let i=0;i<200&&!events.some(e=>e.type==='tool/call');i++) await delay(25)
-            assert.ok(events.some(e=>e.type==='tool/call'),'the native command was not admitted')
+            for (let i=0;i<200&&!session.snapshotEvents().some(e=>e.type==='tool/call');i++) await delay(25)
+            assert.ok(session.snapshotEvents().some(e=>e.type==='tool/call'),'the native command was not admitted')
             assert.equal(approved,true,'only the isolated command may be approved')
             for (let i=0;i<200&&!existsSync(started);i++) await delay(25)
             assert.ok(existsSync(started),'the native command did not start before cancel')
@@ -193,10 +203,10 @@ try {
             const early = await conn.request('session/prompt',{sessionId:candidate.sessionId,prompt:[{type:'text',text:'agy-acp/run_command: task is pending. Acknowledge the pending state.'}]},3000)
             assert.equal(early.stopReason,'end_turn')
             assert.equal(existsSync(marker),false,'candidate must complete while native command is still running')
-            assert.equal(events.some(e=>e.type==='turn/end'),false)
+            assert.equal(session.snapshotEvents().some(e=>e.type==='turn/end'),false)
             writeFileSync(join(scratch,'finish-task'),'')
-            for (let i=0;i<200&&!events.some(e=>e.type==='tool/result'&&e.data.meta?.agy?.rawOutput?.exit_code===0);i++) await delay(25)
-            const receipt = events.find(e=>e.type==='tool/result'&&e.data.meta?.agy?.rawOutput?.exit_code===0)
+            for (let i=0;i<200&&!session.snapshotEvents().some(e=>e.type==='tool/result'&&e.data.meta?.agy?.rawOutput?.exit_code===0);i++) await delay(25)
+            const receipt = session.snapshotEvents().find(e=>e.type==='tool/result'&&e.data.meta?.agy?.rawOutput?.exit_code===0)
             assert.match(receipt?.data.meta.agy.rawOutput.output ?? '',/FIXTURE_NATIVE_OUTPUT/)
             assert.equal(readFileSync(join(scratch,'wire-call-id'),'utf8'),receipt.data.message.toolCallId)
             const replay = await nativeReplayPrompt([receipt.data.message], {role:'user', content:[{type:'text',text:'agy-acp/run_command: historical result; do not rerun.'}]})
@@ -207,7 +217,7 @@ try {
             assert.equal(readFileSync(marker,'utf8'),'x')
             conn.notify('session/cancel',{sessionId:old})
             await agent.whenIdle()
-            assert.equal(events.findLast(e=>e.type==='turn/end')?.data.reason.kind,'aborted')
+            assert.equal(session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'aborted')
             assert.equal(existsSync(join(scratch,'release')),false)
             console.log('Two sessions on one real ACP worker: candidate inferred before task release and received terminal output afterward: PASS')
             continue
@@ -219,7 +229,7 @@ try {
             assert.equal(existsSync(marker),false,'fixture command must still be running when generation reaches the gate')
             for (let i=0;i<100&&!existsSync(marker);i++) await delay(50)
             assert.ok(existsSync(marker),'native background command did not complete while generation was held')
-            assert.equal(events.some(e=>e.type==='turn/end'),false)
+            assert.equal(session.snapshotEvents().some(e=>e.type==='turn/end'),false)
             writeFileSync(join(scratch,'release'),'')
             console.log('Native tool finished while old generation was held: PASS')
           }
@@ -336,7 +346,7 @@ try {
             assert.match(output,/MOCK_AGY_BYOK_OK/)
             output='MOCK_AGY_BYOK_OK'
           }
-        } finally { await agent.dispose(); detach?.(); await ctx?.fiber.dispose() }
+        } finally { await agent.dispose() }
       }
       assert.equal(output.trim(),'MOCK_AGY_BYOK_OK')
       console.log(mode+': PASS')

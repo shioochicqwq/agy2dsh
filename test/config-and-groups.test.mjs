@@ -8,6 +8,7 @@ import {
   ALL_PRESETS,
   DSH_NATIVE_MODES,
   HARNESS_GROUPS,
+  isAgyManagedPresetId,
   newSessionPresetId,
   parsePresetId,
 } from '../src/harness-groups.mjs'
@@ -57,23 +58,24 @@ test('offers six product modes, preserving exact historical identities outside t
   )
 })
 
-test('DSH Native enumerates ALL upstream DSH 0.2.3-alpha.3 presets', () => {
+test('DSH Native covers the four coding presets and leaves upstream chat untouched', () => {
   const candidates = [
-    process.env.AGY2DSH_DSH_ALPHA3_DIR,
-    join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
-    join(homedir(), '.cache/agy2dsh-dsh-alpha3'),
+    process.env.AGY2DSH_DSH_DIR,
+    join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app'),
+    join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.1'),
   ].filter(Boolean)
-  const alpha3PresetsDir = candidates
+  const presetsDir = candidates
     .flatMap(dir => [dir, join(dir, 'node_modules/@deepseek-ai/dsh')])
     .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh-web-app/presets'))
     .find((p) => existsSync(p))
-  if (alpha3PresetsDir) {
-    const upstreamIds = readdirSync(alpha3PresetsDir)
+  if (presetsDir) {
+    const upstreamIds = readdirSync(presetsDir)
       .filter((f) => f.endsWith('.patch.yml'))
       .map((f) => f.replace(/\.patch\.yml$/, ''))
       .sort()
     const agy2dshIds = DSH_NATIVE_MODES.map((m) => m.upstreamPresetId).sort()
-    assert.deepEqual(agy2dshIds, upstreamIds)
+    assert.deepEqual([...agy2dshIds, 'chat'].sort(), upstreamIds)
+    assert.equal(isAgyManagedPresetId('chat'), false)
   } else {
     assert.deepEqual(DSH_NATIVE_MODES.map((m) => m.id), ['standard', 'ptc', 'minimal', 'cordis'])
   }
@@ -117,9 +119,11 @@ test('parsePresetId resolves canonical IDs and shorthands cleanly', () => {
   assert.throws(() => parsePresetId('e4'), /unknown harness preset/)
 })
 
-test('package.json and cordis.patch.yml pin DSH 0.2.3-alpha.3 and declare compatible presets', () => {
+test('package.json and cordis.patch.yml pin DSH 0.3.0-rc.1 and declare compatible presets', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.engines.dsh, '0.2.3-alpha.3')
+  assert.equal(pkg.engines.dsh, '0.3.0-rc.1')
+  assert.equal(pkg.engines.dsh, DSH_PINNED_VERSION)
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], DSH_PINNED_VERSION)
   assert.equal(pkg.engines.node, '^24.22.3 || >=26.13.1')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.ok(pkg.files.includes('docs/*.md'))

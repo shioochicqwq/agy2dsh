@@ -1,7 +1,7 @@
 {
   "name": "agy2dsh",
   "version": "0.2.0",
-  "description": "Antigravity ACP provider, AGY Native and AGY Optimized for the DSH 0.2.3-alpha.3 Web profile and third-party presets.",
+  "description": "Antigravity ACP provider, AGY Native and AGY Optimized for the DSH 0.3.0-rc.1 Web profile and third-party presets.",
   "type": "module",
   "main": "./src/index.mjs",
   "bin": {
@@ -59,10 +59,10 @@
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": "0.2.3-alpha.3"
+    "dsh": "0.3.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "0.2.3-alpha.3"
+    "@deepseek-ai/dsh": "0.3.0-rc.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {

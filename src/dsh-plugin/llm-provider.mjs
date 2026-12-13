@@ -1,5 +1,5 @@
 /**
- * First-class DSH 0.2.3-alpha.3 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
+ * First-class DSH 0.3.0-rc.1 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
  *
  * Powers:
  *   - All 4 DSH Native presets (`agy-dsh-standard`, `agy-dsh-ptc`, `agy-dsh-minimal`, `agy-dsh-cordis`)
@@ -304,7 +304,7 @@ export function createAgyLlmAdapter(
   function projectToolsForSession(options) {
     const config = readConfig()
     if (!Array.isArray(options?.tools) || options.tools.length === 0) return options
-    // DSH 0.2.3-alpha.3's `projectToolUpdates` strips `deferLoading: true` before
+    // DSH 0.3.0-rc.1's `projectToolUpdates` strips `deferLoading: true` before
     // invoking adapters whose `model.toolUpdate` is undefined (so active tool lists
     // reflect removals immediately). Rehydrate any explicit `deferLoading: true`
     // declared on registered DSH / third-party tools so AGY's native lazy MCP

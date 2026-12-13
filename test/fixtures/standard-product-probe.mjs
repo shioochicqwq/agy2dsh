@@ -185,7 +185,7 @@ function terminalFacts(journal) {
 }
 
 export function retryFacts(journal) {
-  // alpha.3 keeps the actual failure on llm/retry; llm/retry-started contains
+  // 0.3.0-rc.1 keeps the actual failure on llm/retry; llm/retry-started contains
   // only retry ID, attempt number and turn/step. Never copy any message/ID out.
   const last = journal.findLast(e => e.type === 'llm/retry')?.data
   const message = last?.failure?.message

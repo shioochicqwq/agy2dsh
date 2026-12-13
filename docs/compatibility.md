@@ -1,19 +1,19 @@
 # 平台与版本兼容矩阵
 
-基线核验日期为 2026-12-12，2026-12-13 补测 Windows Optimized 和正式 Desktop 前置条件。各层证据分别列出。未调用线上模型。
+基线核验日期为 2026-12-12，2026-12-13 补测 Windows Optimized、正式 Desktop 前置条件并迁移到 `0.3.0-rc.1`。各层证据分别列出。未调用线上模型。
 
 ## 宿主和客户端
 
 | 组合 | 证据 | 适用边界 |
 |---|---|---|
-| Linux x64 · Node 24.22.3 · DSH CLI/Web | 实测 CLI、临时 Web、Cordis、第三方工具及压缩器、原版 AGY 1.5.28 和受管 1.5.30 初始化 | 六模式以 Web 组合为准。图形浏览器渲染和 1.5.30 登录后推理未验 |
-| Windows x64 build 26100 · Node 26.13.1 · npm DSH CLI/Web | 真机实测 npm `.cmd`、pnpm、临时 Web、嵌套依赖、命名管道、SQLite、MCP 与 AGY 1.5.30 初始化 | [Optimized 的 Git Bash](#windows-optimized) 仅显式无隔离对照通过，默认权限下启动失败。历史 E2 的 Bash 仍不可用。未验 Windows ARM64 或登录后会话 |
+| Linux x64 · Node 24.22.3 · DSH `0.3.0-rc.1` CLI/Web | 实测 CLI、临时 Web、真实 Cordis 服务与第三方工具/压缩器、原版 AGY 1.5.28 和受管 1.5.30 初始化 | 六模式以 Web 组合为准。图形浏览器渲染和 1.5.30 登录后推理未验 |
+| Windows x64 build 26100 · Node 26.13.1 · DSH `0.3.0-rc.1` npm CLI/Web | 真机实测 npm `.cmd`、pnpm、临时 Web、嵌套依赖、命名管道、SQLite、MCP 与 AGY 1.5.30 初始化 | [Optimized 的 Git Bash](#windows-optimized) 仅显式无隔离对照通过，默认权限下启动失败。历史 E2 的 Bash 仍不可用。未验 Windows ARM64 或登录后会话 |
 | CLI 的 `headless`、`sdk`、`sdk-minimal`、`acp` | Linux 实测默认组合均无四个 Web 预设。headless 实测能安装和移除，但有四条缺失行告警 | 不支持作为完整六模式宿主。`tui` 在该安装中无随附模板。DSH 的 `acp` profile 与插件启动的 `agy acp` 是不同入口 |
-| Windows 正式 DSH Desktop | [实机核对](#windows-desktop) 已运行的签名应用、内置 DSH 0.2.2-rc.3、Electron 44.7.0、Node 24.21.0 与插件管理命令 | 两项版本要求均不满足，独立 profile 未初始化。插件安装、加载、GUI、工具和回退均未验 |
+| Windows 正式 DSH Desktop | [实机核对](#windows-desktop) 已运行的签名应用、内置 DSH 0.2.2-rc.3、Electron 44.7.0、Node 24.21.0；`0.3.0-rc.1` 安装包已核对签名与哈希但未安装 | 非交互 SSH 无可用 GUI 通道确认无在途任务，未替换。插件安装、加载、GUI、工具和回退均未验 |
 | macOS | 静态审查，查到 `darwin_arm64` manifest | 检查 GUI 的 PATH、可执行权限、`tar`、Unix 套接字和回环。未做 Apple Silicon 或 Intel 实测 |
 | Android / Termux 原生 | 平台映射与 `android_arm64` manifest 静态核对 | 须独立确认 Node、SQLite、DSH、可执行私有目录和 Android ABI。不能直接使用 GNU/Linux 包推断可用性，未真机验证 |
 | [DSH Go Local](research/dsh-go-local.md) | Ubuntu/PRoot 路径静态审查，已有预检脚本 | 在应用实际环境执行 `node scripts/dsh-go-local-preflight.mjs`，Linux ARM64 用来宾 ABI，不能以 Termux 结果替代。PRoot 不提供可依赖的外部沙箱。休眠、杀进程及恢复未验 |
-| [DSH Go Remote](research/dsh-go-remote.md) | 宿主 Web 接口实测。既有记录覆盖 Go v1.7.0 资料、Remote 0.6.9 声明及 0.6.10 的离线转发测试 | 在 DSH 宿主安装 bundle 和所需 Remote 插件。独立 Antigravity 后端不经过本插件。Remote 图片上传不代表能显示 Markdown 交付卡、版本或嵌入设置。未验手机配对、Relay 和重连 |
+| [DSH Go Remote](research/dsh-go-remote.md) | 宿主 Web 接口实测。`0.3.0-rc.1` 把模型目录移到 `models/catalog`，仍调用 `session/modelCatalog` 的客户端（含按 Go v1.7.0 资料实现的版本）须先改这一处。既有记录覆盖 Go v1.7.0 资料、Remote 0.6.9 声明及 0.6.10 的离线转发测试 | 在 DSH 宿主安装 bundle 和所需 Remote 插件。独立 Antigravity 后端不经过本插件。未用真实 Go 客户端联调 `0.3.0-rc.1`。Remote 图片上传不代表能显示 Markdown 交付卡、版本或嵌入设置。未验手机配对、Relay 和重连 |
 
 ## Windows Optimized
 
@@ -21,7 +21,7 @@ dj-pc 的 SSH 环境中未找到已安装的 MSYS2、`ucrt64.exe` 或 PATH 中�
 
 | 权限与入口 | 结果 |
 |---|---|
-| `workspace-write` | DSH 0.2.3-alpha.3 的 `windows-acl` 提供部分写限制，不限制读取和网络。Git Bash 的 `bin` 和 `usr\bin` 入口均报 `couldn't create signal pipe, Win32 error 5`，退出码 `3221225794`。命令未执行，未回退到无隔离执行 |
+| `workspace-write` | DSH `0.3.0-rc.1` 的 `windows-acl` 提供部分写限制，不限制读取和网络。Git Bash 的 `bin` 和 `usr\bin` 入口均报 `couldn't create signal pipe, Win32 error 5`，退出码 `3221225794`。命令未执行，未回退到无隔离执行 |
 | `read-only` | MCP 在启动前拒绝 Bash。AGY 的只读会话仍要求外部 bubblewrap，Windows 未提供这项能力 |
 | 单独的 `danger-full-access` 测试 | 无进程写隔离。通过实际生成的 MCP stdio 配置执行 `initialize`、`tools/list`、`write`、`edit`、`bash`、`job_list`、`job_output` 和 `job_kill`。中文空格工作区内 `pwd -W` 正确，`cat 'demo 文.txt'` 读回 `blue`，中文、stderr 和 `exit 17` 均如预期。前台超时、`notifications/cancelled`、后台取消后各检查一个 Node 子进程，三者均退出。随后 `echo recovered` 返回 0 |
 
@@ -29,15 +29,15 @@ dj-pc 的 SSH 环境中未找到已安装的 MSYS2、`ucrt64.exe` 或 PATH 中�
 
 ## Windows Desktop
 
-dj-pc 上正式 `DeepSeek Harness.exe` 的 Authenticode 签名有效。应用和打包的 DSH 均为 `0.2.2-rc.3`，随附 `resources\runtime\cli\bin\dsh.cmd --version` 返回相同版本。插件锁定 `0.2.3-alpha.3`，内置 Node 24.21.0 也低于要求。未找到匹配版本的本地安装包。
+dj-pc 上正式 `DeepSeek Harness.exe` 的 Authenticode 签名有效。应用和打包的 DSH 均为 `0.2.2-rc.3`，随附 `resources\runtime\cli\bin\dsh.cmd --version` 返回相同版本，内置 Node 24.21.0 也低于要求。本轮从官方 CDN 取得 `deepseek-harness-0.3.0-rc.1-win-x64.exe`（311,474,648 字节，SHA-512 与 stable feed 一致），Authenticode `Valid`，签名方杭州深度求索。
 
-现有应用在桌面会话 1，SSH 进程在非交互会话 0。独立空白 `DSH_HOME` 下，随附命令 `dsh.cmd plugin --profile desktop list --depth 0` 退出 1，要求先在 Desktop 初始化 profile 并完全退出应用。未操作现有窗口、profile 或会话，未申请版本豁免。待匹配版本和交互桌面可用后，仍须验证独立 profile 的安装、加载、开启编码工具后的六模式选择器、设置页、模型目录、普通工具、卸载和回退。
+现有应用在桌面会话 1，SSH 进程在非交互会话 0，`[Environment]::UserInteractive` 为 `False`，无法通过受支持途径初始化独立测试 profile 或确认应用内无在途任务，安装器与 GUI 验收因此未执行。独立空白 `DSH_HOME` 下，随附命令 `dsh.cmd plugin --profile desktop list --depth 0` 退出 1，要求先在 Desktop 初始化 profile 并完全退出应用。未操作现有窗口、profile 或会话，未申请版本豁免。待交互桌面可用后，仍须验证独立 profile 的安装、加载、开启编码工具后的六模式选择器、设置页、模型目录、普通工具、卸载和回退。
 
 ## 版本与公开接口
 
 | 版本 | 处理方式 |
 |---|---|
-| DSH `0.2.3-alpha.3` | `engines.dsh` 精确匹配。`dsh.bundle.patch` 经宿主组合，浏览器模块声明 `platform: web`。使用 `agentPresets`、`ctx.tools`、`ctx.llm`、`ctx.compaction`、会话投影和附件服务。alpha.3 没有预设隐藏字段，目录过滤依赖当版 Cordis accessor |
+| DSH `0.3.0-rc.1` | `engines.dsh` 精确匹配（npm `next` 通道，尚未发布 `0.3.0` 正式版）。`dsh.bundle.patch` 经宿主组合，浏览器模块声明 `platform: web`。`models/catalog`、`ctx.sessionData`、`ctx.sessions.prepare(data, {mode})`、`ctx.agents.create/resume/createFromData` 是实际使用的公开接口。预设仍无隐藏字段，目录过滤依赖当版 Cordis accessor。上游新增 `chat` 预设，本插件不接管 |
 | 其他 DSH 版本 | 不声明支持。先对照目标安装文档、预设、导出和生命周期，重跑生成器与测试，再决定是否移动版本锁 |
 | AGY 1.5.25 / 1.5.26 | 仓库保留历史双通道和单通道记录。本轮用合成用例检查分流。`auto` 对无法解析的版本也回退双通道，急切工具要求 `nc` |
 | AGY 1.5.28 / 1.5.30 | 实测上表系统的 `initialize` 和退出。均报告 ACP v1、`loadSession`、resume、fork、close、图片和音频输入能力。两端 1.5.30 空白目录在 `session/new` 返回 `agy-auth-required`，未验证登录后热刷新、工具执行或模型质量 |
@@ -52,4 +52,4 @@ dj-pc 上正式 `DeepSeek Harness.exe` 的 Authenticode 签名有效。应用和
 - ACP 采用子进程 stdio、UTF-8 换行 JSON，MCP 助手还需回环 TCP。会话恢复依赖 SQLite、WAL 和 `VACUUM INTO`，历史不匹配或压缩后按既有规则重建。保留 150,000 字节重放保护。勿让多个进程争用同一个 AGY 状态目录。
 - 图片需要模型能力与 DSH 附件读回。原生 Markdown 只接受当前会话、面向用户且符合大小与文件类型约束的快照。音频声明不代表适配器支持音频重放。计划预览不构成批准。
 
-参见 [AGY 安装](https://antigravity.google/docs/cli/install)、[ACP](https://antigravity.google/docs/ide/extensions/acp)、[DSH 指定版本](https://www.npmjs.com/package/@deepseek-ai/dsh/v/0.2.3-alpha.3) 及该安装随附的中文 CLI 文档。Go 的客户端和服务端依据见上表所链接的固定提交记录。
+参见 [AGY 安装](https://antigravity.google/docs/cli/install)、[ACP](https://antigravity.google/docs/ide/extensions/acp)、[DSH 指定版本](https://www.npmjs.com/package/@deepseek-ai/dsh/v/0.3.0-rc.1) 及该安装随附的中文 CLI 文档。Go 的客户端和服务端依据见上表所链接的固定提交记录。

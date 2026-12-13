@@ -14,7 +14,7 @@ node -e "const db=new (require('node:sqlite').DatabaseSync)(':memory:'); console
 agy --version
 ```
 
-- 只面向 DSH `0.2.3-alpha.3`。Node 范围与宿主一致，`^24.22.3 || >=26.13.1`。包无额外 npm 运行时依赖，主机提供 Cordis、DSH 服务和 `node:sqlite`。CLI 将插件操作交给 pnpm，两端实测 `12.26.0`。
+- 只面向 DSH `0.3.0-rc.1`（npm `next` 通道，尚无 `0.3.0` 正式版）。Node 范围与宿主一致，`^24.22.3 || >=26.13.1`。包无额外 npm 运行时依赖，主机提供 Cordis、DSH 服务和 `node:sqlite`。CLI 将插件操作交给 pnpm，两端实测 `12.26.0`。
 - AGY 用宿主可执行文件。可设置 `acp.executable` 或 `AGY_BIN` 为绝对路径，兼容 `PI_AGY_PATH`。含空格路径作为单个参数传递，配置值中不要再嵌入 shell 引号或参数。Windows 指向真实 `agy.exe`，不要指向脚本。服务和图形应用的 PATH 可能与终端不同。
 - 自动查找依次检查 PATH、用户的 `.local/bin`、Windows 的 `%LOCALAPPDATA%\agy\bin\agy.exe` 和 `$DSH_HOME/agy2dsh/bin`。未配置 `DSH_HOME` 时，CLI 默认使用用户主目录下的 `.dsh`。不要混用不同 ABI 的受管目录。
 - 没有 AGY 时，可从源码目录显式执行 `node bin/agy2dsh.mjs install-agy`。它按平台查询 Google manifest、核对下载域名和 SHA-512。压缩包需要系统 `tar`，Windows x64 本次为直接下载的 exe。受管安装跟随上游版本，`--force` 刷新检查，不固定版本，也不替换 PATH 中的程序。需要固定版本时显式配置已验证的可执行文件。
@@ -26,11 +26,11 @@ agy --version
 
 1. 在启动 DSH 的同一环境检查 `Get-Command bash.exe -All`。若只看到 System32 的 WSL 启动器，请确认 MSYS2 或 Git for Windows 的真实路径。MSYS2 UCRT64 通常使用安装根下的 `usr\bin\bash.exe`，`ucrt64.exe` 是终端启动器。Git for Windows 可选 `bin\bash.exe`。
 2. 可通过 `AGY2DSH_BASH` 指定绝对路径，例如在已确认安装根的 PowerShell 进程中执行 `$env:AGY2DSH_BASH = (Resolve-Path (Join-Path $env:MSYS2_ROOT 'usr\bin\bash.exe')).Path`。值可以含空格，不附带引号或参数。显式路径无效会报错。未指定时检查 `SHELL`、`MSYS2_ROOT`、PATH（含 `ucrt64\bin`、`mingw64\bin` 和 Git `cmd` 的相邻安装目录）和当前系统、用户的常见安装位置。不会安装程序或写入系统环境变量。
-3. 使用非登录 `bash -c`，命令从会话工作区启动。找到 MSYS2 的 `ucrt64\bin` 时保留已设置的 `MSYSTEM`，未设置则选择 `UCRT64`。真实 shell 可启动仍取决于权限和本机运行库。`workspace-write` 必须经过 DSH 的 Windows ACL 执行器，实测 Git Bash 在创建信号管道时失败。`read-only` 拒绝执行。`danger-full-access` 无进程写隔离，插件不会切换到它重试。详见[真机结果](compatibility.md#windows-optimized)。
+3. 使用非登录 `bash -c`，命令从会话工作区启动。找到 MSYS2 的 `ucrt64\bin` 时保留已设置的 `MSYSTEM`，未设置则选择 `UCRT64`。真实 shell 可启动仍取决于权限和本机运行库。`workspace-write` 必须经过 DSH 的 Windows ACL 执行器，实测 `0.3.0-rc.1` 上 Git Bash 仍在创建信号管道时失败。`read-only` 拒绝执行。`danger-full-access` 无进程写隔离，插件不会切换到它重试。详见[真机结果](compatibility.md#windows-optimized)。
 
 ### Desktop 前置检查
 
-核对应用内置的 DSH 和 Node 版本，系统 npm CLI 的版本独立。用应用支持的方式先在可交互桌面初始化独立测试 profile。若使用随应用提供的 `dsh.cmd plugin --profile desktop`，按其提示完全退出应用后再操作，始终使用同一测试 `DSH_HOME`。当前实测的 `0.2.2-rc.3` 不满足本包要求。没有匹配版本或无法单独初始化时停止，保留原 profile。下文 Web 命令仅用于 Web。
+核对应用内置的 DSH 和 Node 版本，系统 npm CLI 的版本独立。用应用支持的方式先在可交互桌面初始化独立测试 profile。若使用随应用提供的 `dsh.cmd plugin --profile desktop`，按其提示完全退出应用后再操作，始终使用同一测试 `DSH_HOME`。当前 dj-pc 实测的 `0.2.2-rc.3` 不满足本包要求；官方 `0.3.0-rc.1` 安装包已核对签名与哈希，但在无交互桌面、无法确认无在途任务时未安装。没有匹配版本或无法单独初始化时停止，保留原 profile。下文 Web 命令仅用于 Web。
 
 ## 2. 安装与核对
 

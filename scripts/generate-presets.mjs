@@ -1,9 +1,9 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { DSH_PINNED_VERSION as expectedVersion } from '../src/config.mjs'
 
 const modes = ['standard', 'ptc', 'minimal', 'cordis']
-const expectedVersion = '0.2.3-alpha.3'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const begin = '# BEGIN GENERATED NATIVE PRESETS'
 const end = '# END GENERATED NATIVE PRESETS'
@@ -24,7 +24,10 @@ export function renderNativePresetPatch(webRoot) {
   const compatibilityRows = []
   for (const [index, mode] of modes.entries()) {
     const source = readFileSync(resolve(webRoot, `presets/${mode}.patch.yml`), 'utf8').replaceAll('\r\n', '\n')
-    const header = `- insert:\n    - id: preset-${mode}\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: ${mode}\n        order: ${index + 1}\n        plugins:\n`
+    // Keep the host's order, including gaps occupied by untouched presets such as chat.
+    const order = source.match(/^        order: (\d+)$/m)?.[1]
+    if (!order) throw new Error(`Missing upstream preset order: ${mode}`)
+    const header = `- insert:\n    - id: preset-${mode}\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: ${mode}\n        order: ${order}\n        plugins:\n`
     const offset = source.indexOf(header)
     if (offset === -1) throw new Error(`Unexpected upstream preset layout: ${mode}`)
     let roster = source.slice(offset + header.length).trimEnd()
@@ -50,7 +53,7 @@ export function renderNativePresetPatch(webRoot) {
         "  name: '@deepseek-ai/dsh-agent-preset'",
         '  config:',
         `    id: ${mode}`,
-        `    order: ${index + 1}`,
+        `    order: ${order}`,
         '    plugins:',
         roster.replace(/^ {4}/gm, ''),
     ].join('\n'))
@@ -78,7 +81,7 @@ export function renderNativePresetPatch(webRoot) {
 }
 
 /** Emit a post-bundle profile overlay for hosts that want stock edit. The
- *  whole row is necessary under alpha.3's replace-only config semantics. */
+ *  whole row is necessary under 0.3.0-rc.1's replace-only config semantics. */
 export function renderStockEditOverlay(webRoot) {
   renderNativePresetPatch(webRoot) // validate the pinned mode shape first
   return ['standard', 'ptc', 'cordis'].map((mode) => {

@@ -46,3 +46,13 @@
 - dj-pc x64 build 26100、Node 26.13.1。未找到 MSYS2 UCRT64，路径解析仅合成测试。已装 Git for Windows 2.56.1 不在 SSH 用户 PATH，分别用测试进程的 `AGY2DSH_BASH` 和 Git `cmd` PATH 找到 Bash 5.3.15。只读调用被拒绝。`workspace-write` 经 DSH Windows ACL 启动时，两个 Bash 入口均报 `couldn't create signal pipe, Win32 error 5`，退出 `3221225794`，标记文件未生成，无权限回退。
 - 仅在单独显式 `danger-full-access` 的无隔离对照中，实测生成配置启动 MCP stdio，六个工具均可用。含空格和中文的工作目录、`write` → `edit` → `cat`、`pwd -W`、中文、stderr、退出 17、超时、前台取消、后台列出/读取/取消及后续退出 0 均通过。核实三类取消后的子进程 PID 均已退出。另从实包核对错误路径、受限执行失败、同批取消及 stdio 关闭清理后台子进程。Windows 七个现有测试文件 62/62 通过，Linux 五个文件 53/53 通过，均无跳过。
 - Windows 正式 Desktop 的应用签名有效，已运行于会话 1，SSH 在非交互会话 0。应用、内置 DSH 与随附 CLI 版本均为 0.2.2-rc.3，Electron 44.7.0、Node 24.21.0，不满足本包 DSH 和 Node 要求。空白测试 `DSH_HOME` 的 `dsh.cmd plugin --profile desktop list --depth 0` 返回 1，要求在 GUI 初始化并完全退出。未找到匹配安装包，未操作用户 profile、窗口和会话。安装、加载、六模式 GUI、设置页、模型目录、工具及卸载回退均未验证。未安装额外软件，未做线上模型调用、发布或部署。
+
+## 2026-12-13 · 迁移目标到官方 DSH 0.3.0-rc.1
+
+- 核实发布状态：npm `next` 为 `0.3.0-rc.1`（2026-12-12T11:59:11Z），`latest` 仍为 `0.2.2-rc.5`，没有 `0.3.0` 正式版；GitHub 标签 `dsh-v0.3.0-rc.1` 指向 `bb6cdc38265d7e445b9ae6e18ff025cc918a9b87`，标记为 prerelease。官方双向提交对比显示 `rc.1` 相对 `dsh-v0.2.3-alpha.3` 为 ahead 1502、behind 0，共同祖先正是 alpha.3 的 `841f76d3`，即完整历史已包含。
+- Windows x64 官方安装包 `deepseek-harness-0.3.0-rc.1-win-x64.exe` 取自 stable feed，311,474,648 字节，SHA-512 与 feed 一致；Authenticode `Valid`，签名方 `Hangzhou DeepSeek Artificial Intelligence Co., Ltd.`。dj-pc 现有 Desktop 仍为 `0.2.2-rc.3`，运行在桌面会话 1；SSH 在会话 0 且 `UserInteractive=False`，无法用受支持途径初始化独立测试 profile 或确认应用内无在途任务。未运行安装器、未替换应用、未操作用户 profile 和会话，安装与 GUI 验收仍阻塞于交互桌面。
+- 对照 `0.3.0-rc.1` 安装包的 `docs/upgrade-guide` 与实包接口迁移：模型目录改为 `models/catalog`；会话改经 `ctx.sessionData` 与 `ctx.sessions.prepare(data, { mode })`；Agent 改经 `ctx.agents.create/resume/createFromData`，`AgentLoop` 不再接受声明式 `agents`。`engines.dsh` 与可选 peer 同步改为 `0.3.0-rc.1`，Node 范围不变。插件入口、路由工厂、ACP agent 和浏览器设置页按新接口调整；`unmodifiedClientSupported`、权限、认证、安全控制和网络拦截未改动。
+- 预设生成器改为从 `src/config.mjs` 取目标版本，并保留上游 `order`。`0.3.0-rc.1` 新增原生 `chat` 预设（order 2），本插件不接管、不复制；PTC、Minimal、Creator 顺延为 3/4/5，生成的四个编码预设与上游源文件逐字一致。历史 `agy-dsh-*` 与 E2 兼容行保留。
+- Windows 复测默认权限 Git Bash：真机 Node 26.13.1、DSH `0.3.0-rc.1`，`bin\bash.exe` 与 `usr\bin\bash.exe` 两个入口在 `workspace-write` 下仍报 `couldn't create signal pipe, Win32 error 5`，退出码 `3221225794`，标记文件未生成，无 unrestricted 重试；`read-only` 在启动前拒绝。上游限制未变化，未放宽 ACL 或权限。
+- 回归：Linux x64（Node 24.22.3）隔离 HOME 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过。Windows x64 build 26100 选跑 8 个测试文件共 64 项，64 通过、0 失败、0 跳过，含真实 `dsh plugin add`/`--dump-config`/临时 `dsh web` 的 Typert Remote 会话创建与恢复、六模式与历史 ID、模型目录、设置读写、卸载回滚，以及真实 Cordis 生态、第三方工具与压缩器。两端均无线上推理，未使用真实凭证。
+- 仍待办：Desktop 安装与 GUI 六模式、设置页、模型目录、普通工具和卸载回退，需交互桌面；macOS、Android、Go Local/Remote 真机未验。未部署、未推送、未发布，未修改 dev-sg 生产运行时。

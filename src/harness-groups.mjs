@@ -1,11 +1,11 @@
 /**
- * Authoritative 3-group Harness catalog for agy2dsh (pinned to DSH 0.2.3-alpha.3).
+ * Authoritative 3-group Harness catalog for agy2dsh (pinned to DSH 0.3.0-rc.1).
  *
  * Group 1 — AGY Native (`agy-native`):
  *   Unmodified Antigravity harness, prompt, tools, and ACP behavior.
  *
  * Group 2 — DSH Native (`dsh-native`):
- *   Enumerates ALL four upstream native modes from @deepseek-ai/dsh-web-app@0.2.3-alpha.3
+ *   Adapts the four upstream coding modes from @deepseek-ai/dsh-web-app@0.3.0-rc.1
  *   (`presets/standard.patch.yml`, `ptc.patch.yml`, `minimal.patch.yml`, `cordis.patch.yml`),
  *   preserving their real names, tool rosters, and architectural differences while applying
  *   ONLY the thin AGY compatibility layer and the 3 verified non-aggressive optimizations:
@@ -18,7 +18,7 @@
  *   The existing E2 benchmark remains frozen outside the selection roster.
  */
 
-/** Upstream native modes enumerated directly from @deepseek-ai/dsh-web-app@0.2.3-alpha.3/presets/*.patch.yml */
+/** Upstream coding modes selected directly from @deepseek-ai/dsh-web-app@0.3.0-rc.1/presets/*.patch.yml */
 export const DSH_NATIVE_MODES = Object.freeze([
   Object.freeze({
     id: 'standard',
@@ -29,7 +29,7 @@ export const DSH_NATIVE_MODES = Object.freeze([
     upstreamOrder: 1,
     displayName: 'Standard',
     label: 'DSH Native · Standard',
-    description: 'DSH 0.2.3-alpha.3 Standard mode over AGY ACP: full Standard toolset with Pi edits[], no observation tax, and Standard-only progressive tool disclosure.',
+    description: 'DSH 0.3.0-rc.1 Standard mode over AGY ACP: full Standard toolset with Pi edits[], no observation tax, and Standard-only progressive tool disclosure.',
     personaPrefix: 'You are a coding agent powered by the {{model}} model.',
     completePersona: false,
     usesToolFsEdit: true,
@@ -49,10 +49,10 @@ export const DSH_NATIVE_MODES = Object.freeze([
     legacyPresetId: 'agy-dsh-ptc',
     upstreamPresetId: 'ptc',
     upstreamPatch: '@deepseek-ai/dsh-web-app/presets/ptc.patch.yml',
-    upstreamOrder: 2,
+    upstreamOrder: 3,
     displayName: 'PTC',
     label: 'DSH Native · PTC',
-    description: 'DSH 0.2.3-alpha.3 PTC mode over AGY ACP: preserves run_code + TypeScript SDK tool presentation, Pi edits[], and no observation tax (no Standard progressive disclosure).',
+    description: 'DSH 0.3.0-rc.1 PTC mode over AGY ACP: preserves run_code + TypeScript SDK tool presentation, Pi edits[], and no observation tax (no Standard progressive disclosure).',
     personaPrefix: 'You are a coding agent powered by the {{model}} model.',
     completePersona: false,
     usesToolFsEdit: true,
@@ -72,10 +72,10 @@ export const DSH_NATIVE_MODES = Object.freeze([
     legacyPresetId: 'agy-dsh-minimal',
     upstreamPresetId: 'minimal',
     upstreamPatch: '@deepseek-ai/dsh-web-app/presets/minimal.patch.yml',
-    upstreamOrder: 3,
+    upstreamOrder: 4,
     displayName: 'Minimal',
     label: 'DSH Native · Minimal',
-    description: 'DSH 0.2.3-alpha.3 Minimal mode over AGY ACP: preserves persistent shell + read_image surface (tool-fs read/write/edit disabled as upstream), no observation tax.',
+    description: 'DSH 0.3.0-rc.1 Minimal mode over AGY ACP: preserves persistent shell + read_image surface (tool-fs read/write/edit disabled as upstream), no observation tax.',
     personaPrefix: 'You are a helpful software engineer assistant.',
     completePersona: true,
     usesToolFsEdit: false,
@@ -95,10 +95,10 @@ export const DSH_NATIVE_MODES = Object.freeze([
     legacyPresetId: 'agy-dsh-cordis',
     upstreamPresetId: 'cordis',
     upstreamPatch: '@deepseek-ai/dsh-web-app/presets/cordis.patch.yml',
-    upstreamOrder: 4,
+    upstreamOrder: 5,
     displayName: 'Creator',
     label: 'DSH Native · Creator',
-    description: 'DSH 0.2.3-alpha.3 Creator (cordis) mode over AGY ACP: preserves customization persona, cordis_inspect, and plugin market tools, with Pi edits[] and no observation tax.',
+    description: 'DSH 0.3.0-rc.1 Creator (cordis) mode over AGY ACP: preserves customization persona, cordis_inspect, and plugin market tools, with Pi edits[] and no observation tax.',
     personaPrefix: 'You are a coding agent powered by the {{model}} model. You help the user customize DeepSeek Harness itself.',
     completePersona: false,
     usesToolFsEdit: true,
@@ -136,7 +136,7 @@ export const HARNESS_GROUPS = Object.freeze([
     id: 'dsh-native',
     name: 'DSH Native',
     experimental: false,
-    description: 'All four DSH 0.2.3-alpha.3 native modes (Standard, PTC, Minimal, Creator) with thin AGY compatibility and scoped Pi edit / no-observation-tax / Standard-only progressive disclosure.',
+    description: 'The four DSH 0.3.0-rc.1 coding modes (Standard, PTC, Minimal, Creator) with thin AGY compatibility and scoped Pi edit / no-observation-tax / Standard-only progressive disclosure.',
     presets: Object.freeze(
       DSH_NATIVE_MODES.map((m) =>
         Object.freeze({

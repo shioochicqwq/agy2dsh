@@ -10,7 +10,7 @@ gate() { printf 'STD_GATE=%s\n' "$1" >&2; exit 2; }
 trap 'rc=$?; printf "STD_RUNNER_FAIL phase=%s status=%s\n" "$phase" "$rc" >&2' ERR
 
 if [[ $# != 4 || ! ${AGY2DSH_OPERATOR_APPROVED_EXISTING_LOGIN:-} == 1 ]]; then
-  echo 'Usage (explicit operator opt-in required): run-standard-existing-login-host.sh ALPHA3_APP AGY_BIN AGY_LOGIN_HOME DSH_CREDENTIALS_FILE' >&2
+  echo 'Usage (explicit operator opt-in required): run-standard-existing-login-host.sh DSH_APP AGY_BIN AGY_LOGIN_HOME DSH_CREDENTIALS_FILE' >&2
   exit 2
 fi
 stage=${AGY2DSH_STANDARD_PRODUCT_PROBE:-full}
@@ -141,7 +141,7 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
   XDG_CONFIG_HOME="$scratch/config" PNPM_HOME="$scratch/pnpm-home" \
   COREPACK_HOME="$corepack_home" COREPACK_ENABLE_NETWORK=0 COREPACK_DEFAULT_TO_LATEST=0 \
   npm_config_cache="$scratch/npm-cache" npm_config_store_dir="$scratch/pnpm-store" npm_config_offline=true \
-  AGY_BIN=/nonexistent AGY2DSH_DSH_ALPHA3_DIR="$runtime" \
+  AGY_BIN=/nonexistent AGY2DSH_DSH_DIR="$runtime" \
   AGY2DSH_PRODUCT_PROBE=sonnet AGY2DSH_PRODUCT_MODES=standard \
   AGY2DSH_PRODUCT_AGY_WRAPPER="$scratch/agy-wrapper" AGY2DSH_PRODUCT_TEST_HOME="$scratch/home" \
   AGY2DSH_PRODUCT_ISOLATION_CONFIRMED=1 AGY2DSH_STANDARD_PRODUCT_PROBE="$stage" \
@@ -159,7 +159,7 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
       { printf "%s\n" STD_GATE=pnpm-shim-version-mismatch >&2; exit 2; }
     printf "%s\n" STD_EARLY=pnpm-shim-ready
     exec "$@"
-  ' agy2dsh-standard "$node_bin" --test --test-name-pattern='real DSH 0.2.3-alpha.3 install' test/dsh-alpha3-plugin-integration.test.mjs || status=$?
+  ' agy2dsh-standard "$node_bin" --test --test-name-pattern='real DSH 0.3.0-rc.1 install' test/dsh-plugin-integration.test.mjs || status=$?
 
 if [[ -n $receipt_output ]]; then
   printf 'STD_RECEIPT_EXPORTED=1\n'

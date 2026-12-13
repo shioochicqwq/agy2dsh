@@ -1,8 +1,8 @@
 import { installStandardToolOrigins } from './dsh-native/standard-tool-origins.mjs'
 /**
- * agy2dsh — Official DSH 0.2.3-alpha.3 plugin entry.
+ * agy2dsh — Official DSH 0.3.0-rc.1 plugin entry.
  *
- * Converges Antigravity ACP, DSH 0.2.3-alpha.3 Native modes, scoped Pareto
+ * Converges Antigravity ACP, DSH 0.3.0-rc.1 Native modes, scoped Pareto
  * improvements (Pi edits[], no observation tax, Standard-only progressive
  * disclosure), frozen Experimental E2, external turn-boundary compactor,
  * OMP-referenced DSH permission presets, and unmodified upstream `dsh-Go`
@@ -32,7 +32,7 @@ function loadHostSchema() {
 const schema = loadHostSchema()
 export const Config = schema && settingsSchema(schema)
 
-// alpha.3 has no visibility flag. Scope the picker view to Cordis's public
+// 0.3.0-rc.1 has no visibility flag. Scope the picker view to Cordis's public
 // member accessors. Keep the full host registry and its resume path intact.
 function installPresetRoster(ctx) {
   ctx.accessor('agentPresets.remoteExportList', {

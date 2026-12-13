@@ -1,5 +1,5 @@
 /**
- * Maps DSH 0.2.3-alpha.3 conversation messages onto a stateful AGY ACP session.
+ * Maps DSH 0.3.0-rc.1 conversation messages onto a stateful AGY ACP session.
  *
  * Adapted from Oh My Pi (`can1357/oh-my-pi` @ 0ccf0de6d7a5766a464e1987cb825b541eb26795,
  * `packages/ai/src/providers/antigravity-cli/reconcile.ts`, MIT) for DSH's canonical

@@ -1,4 +1,4 @@
-// Same human command and native CompactionEngine as DSH alpha.3.
+// Same human command and native CompactionEngine as DSH 0.3.0-rc.1.
 // Only the presentation of a failed operation and pending ACP restore differ.
 import { compactionFailure } from './compaction-errors.mjs'
 

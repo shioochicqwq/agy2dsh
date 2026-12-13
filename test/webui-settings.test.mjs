@@ -13,8 +13,11 @@ test('native bundle page registers only while served; stages a version-fenced mo
   const mod=manifest.factory(id=>id==='react'?react:id==='@deepseek-ai/dsh-client-ui-primitives/client'?components:assert.fail(id))
   const value={defaultPreset:'agy-optimized-e2'}
   const form={getSnapshot:()=>({status:'ready',value,writable:true,revision:11}),mutate:async(...args)=>{ops.push(args);return true}}
-  const ctx={locale:{register:()=>()=>{}},remote:{session:{},settings:{}},configForms:{get:()=>form,whileServed:(ids,fn)=>{assert.equal(ids.join(), 'agy2dsh');return fn()}},slots:{inject:(_n,fn)=>fn(),register:(s,p)=>{assert.equal(s.key,'agy2dsh');assert.equal(s.name,'plugins.bundle.config');page=p;props=s.inject();return()=>{page=null}}},effect:fn=>disposers.push(fn())}
+  const catalog={ok:true,value:{groups:[]}}
+  const ctx={locale:{register:()=>()=>{}},remote:{models:{catalog:async()=>catalog},settings:{}},configForms:{get:()=>form,whileServed:(ids,fn)=>{assert.equal(ids.join(), 'agy2dsh');return fn()}},slots:{inject:(_n,fn)=>fn(),register:(s,p)=>{assert.equal(s.key,'agy2dsh');assert.equal(s.name,'plugins.bundle.config');page=p;props=s.inject();return()=>{page=null}}},effect:fn=>disposers.push(fn())}
   mod.apply(ctx)
+  assert.ok(mod.inject.includes('remote.models'))
+  assert.equal(await props.query(),catalog)
   const render=()=>{index=0;return page({...props,t:key=>key})}
   const first=render()
   assert.equal(first.type,'SettingsForm')

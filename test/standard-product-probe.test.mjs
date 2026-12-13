@@ -26,7 +26,7 @@ test('Standard probe config reuses the pinned roster and stock compactor', () =>
   }), /only Sonnet \/ Standard/)
 })
 
-test('retry receipt reads alpha.3 durable failure metadata without emitting raw messages', () => {
+test('retry receipt reads 0.3.0-rc.1 durable failure metadata without emitting raw messages', () => {
   const privateValue = 'private-test-message'
   const retry = { type: 'llm/retry', data: { retry: 1, retryId: privateValue,
     failure: { code: 'RATE_LIMIT', status: 429, message: 'Antigravity CLI rate limited: ' + privateValue } } }

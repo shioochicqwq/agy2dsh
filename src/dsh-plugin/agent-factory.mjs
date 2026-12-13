@@ -1,5 +1,5 @@
 /**
- * Thin routing AgentFactory for DSH 0.2.3-alpha.3 (`agy2dsh/agent-factory`).
+ * Thin routing AgentFactory for DSH (`agy2dsh/agent-factory`).
  *
  * Replaces the stock `agent-loop` row (disabled in `cordis.patch.yml`) ONLY to
  * route AGY Native and the independent optimized experiments onto `AgyAcpAgent`.
@@ -24,7 +24,7 @@ import { AGY_PROVIDER_ID, resolveSharedConfig } from '../config.mjs'
 import { getPresetDescriptor } from '../harness-groups.mjs'
 
 export const name = 'agy2dsh-agent-factory'
-export const inject = ['agents', 'sessions', 'sessionProjections', 'agy2dsh']
+export const inject = ['agents', 'sessions', 'sessionData', 'sessionProjections', 'agy2dsh']
 
 const NATIVE_ACP_AGENT_GROUPS = new Set(['agy-native', 'agy-optimized'])
 
@@ -49,9 +49,24 @@ function isDshNativeAgyPreset(presetId) {
   return desc?.group === 'dsh-native' && desc.compatibility === true
 }
 
-/**
- * Create the thin routing factory (usable inside live DSH 0.2.3-alpha.3 and tests).
- */
+// Setup and storage can finish after the creating fiber is gone. A late write
+// handle must be closed even if the caller has already observed cancellation.
+async function abortable(operation, signal, abandoned) {
+  const aborted = Promise.withResolvers()
+  const onAbort = () => aborted.reject(signal.reason)
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    signal.throwIfAborted()
+    return await Promise.race([operation, aborted.promise])
+  } catch (error) {
+    if (abandoned) void Promise.resolve(operation).then(abandoned).catch(() => {})
+    throw error
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
+/** Create the thin routing factory for the host or a Cordis test context. */
 export function createRoutingAgentFactory(ctx, rawConfig = {}, {
   getNativeFactory,
   nativeFactory,
@@ -64,9 +79,13 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
   const config = resolveSharedConfig(ctx, rawConfig)
   const store = stateStore ?? ctx.get?.('agy2dsh')?.stateStore ?? new AgyStateStore(config.stateFile)
   const liveAgyAgents = new Map()
+  const lifecycles = new Set()
+  let stopped = false
   const resolveNative = async () => {
     await nativeReady
-    return typeof getNativeFactory === 'function' ? getNativeFactory() : nativeFactory
+    const delegate = typeof getNativeFactory === 'function' ? getNativeFactory() : nativeFactory
+    if (!delegate) throw new Error('agy2dsh-agent-factory: no native AgentLoop delegate available')
+    return delegate
   }
 
   const emitEvent = emitAgentEvent ?? ((eventName, payload) => {
@@ -77,93 +96,101 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
     } catch { /* isolate observer errors */ }
   })
 
-  async function publishAgyAgent(ownerCtx, { session, stored, agentOptions, setup, source, presetId }) {
-    let createScopeFn
-    let agentEventsFn
-    try {
-      const scopeMod = await importHostModule('@deepseek-ai/dsh-scope')
-      createScopeFn = scopeMod.createScope
-    } catch { /* optional in standalone unit tests */ }
-    try {
-      const agentMod = await importHostModule('@deepseek-ai/dsh-agent')
-      agentEventsFn = agentMod.agentEvents
-    } catch { /* optional in standalone unit tests */ }
-
-    const agent = new AgyAcpAgent({
-      ctx,
-      agentCtx: ownerCtx,
-      session,
-      options: agentOptions,
-      config: resolveSharedConfig(ctx, rawConfig),
-      stateStore: store,
-      presetId,
-      connect,
-      stepBarrier,
-      emitAgentEvent: (ev, payload) => emitEvent(ev, payload),
-      emitAssistantStream: (payload) => emitEvent('agent/assistant-stream', payload),
-    })
-
+  // An open or fork hands over exactly one writable SessionData. Routing on
+  // that handle also sees preset selections made after header creation.
+  async function routeData(ownerCtx, options, data, acquire) {
+    const stop = new AbortController()
+    const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal
+    const publication = Promise.withResolvers()
+    let agent
     let scope
-    if (typeof createScopeFn === 'function') {
-      scope = createScopeFn(ctx, agent)
-      agent.scope = scope
-      agent.ctx = scope.ctx
-    }
-    if (typeof agentEventsFn === 'function') {
-      const dispatch = agentEventsFn(ctx, agent)
-      agent._emitAgentEvent = (ev, payload) => {
-        if (ev === 'agent/status') dispatch.emit('agent/status', { status: payload.status })
-        else emitEvent(ev, payload)
-      }
-      agent._emitAssistantStream = (payload) => {
-        dispatch.emit('agent/assistant-stream', { frame: payload.frame })
-      }
-    }
-    const agentCtx = agent.ctx
-
     let detachSession
     let detachAgent
-    let closed = false
+    let unfollowOwner
+    let unfollowScope
+    let disposing
+    let published = false
 
-    const dispose = async () => {
-      if (closed) return
-      closed = true
-      liveAgyAgents.delete(agent.id)
-      await agent.dispose().catch(() => {})
-      try { await detachAgent?.() } catch { /* ignore */ }
-      try { await scope?.rawDispose?.() } catch { /* ignore */ }
-      try { await detachSession?.() } catch { /* ignore */ }
-      try { await stored?.handle?.close?.() } catch { /* ignore */ }
+    const teardown = () => {
+      stop.abort(new Error('agy2dsh: agent lifecycle disposed'))
+      return disposing ??= publication.promise.then(async () => {
+        // Drain closing events before releasing the write claim. Every step
+        // runs even when a previous disposer fails, in reverse stack order.
+        await using cleanup = new AsyncDisposableStack()
+        cleanup.defer(() => {
+          lifecycles.delete(dispose)
+          if (agent && liveAgyAgents.get(agent.id)?.agent === agent) liveAgyAgents.delete(agent.id)
+        })
+        cleanup.defer(() => detachSession?.())
+        cleanup.defer(() => detachAgent?.())
+        cleanup.defer(() => data?.close())
+        cleanup.defer(() => scope?.dispose())
+        cleanup.defer(() => agent?.dispose())
+      })
     }
-
+    const dispose = async () => {
+      try { await teardown() } finally { await Promise.all([unfollowOwner?.(), unfollowScope?.()]) }
+    }
+    lifecycles.add(dispose)
     try {
-      // alpha.3 routes live events to the owning write handle. Only the
-      // unpublished seed suffix (including session/end-seed) needs appending.
-      if (stored) {
-        const suffix = session.snapshotEvents(stored.storedCount)
-        if (suffix.length) await stored.handle.append(suffix)
+      if (stopped) throw new Error('agy2dsh: agent factory disposed')
+      signal.throwIfAborted()
+      unfollowOwner = ownerCtx.effect(() => async () => {
+        try { await teardown() } finally { await unfollowScope?.() }
+      }, 'agy2dsh.agentLifecycle()')
+      if (acquire) data = await abortable(acquire(signal), signal, late => late.close())
+      signal.throwIfAborted()
+      const presetId = data.getState('agentPreset')?.value ?? data.header.agentPreset ??
+        (options.mode === 'restore' ? store.get(data.header.id)?.presetId : undefined)
+      if (!shouldUseNativeAgyAgent({ presetId })) {
+        const delegate = await resolveNative()
+        signal.throwIfAborted()
+        const result = delegate.createFromData(ownerCtx, data, options)
+        data = undefined // The stock factory now owns rollback and teardown.
+        return await result
       }
 
-      if (typeof ctx.sessions?.enter === 'function') {
-        detachSession = ctx.sessions.enter(session)
-        ctx.sessions.announce?.(session)
-      }
+      const [{ createScope }, { agentEvents }] = await Promise.all([
+        importHostModule('@deepseek-ai/dsh-scope'), importHostModule('@deepseek-ai/dsh-agent'),
+      ])
+      signal.throwIfAborted()
+      const session = ctx.sessions.prepare(data, { mode: options.mode })
+      await data.flush()
+      signal.throwIfAborted()
+      agent = new AgyAcpAgent({
+        ctx, agentCtx: ownerCtx, session, options: options.agentOptions ?? {},
+        config: resolveSharedConfig(ctx, rawConfig), stateStore: store, presetId, connect, stepBarrier,
+        emitAgentEvent: (ev, payload) => ev === 'agent/status' ? dispatch.emit(ev, { status: payload.status }) : emitEvent(ev, payload),
+        emitAssistantStream: ({ frame }) => dispatch.emit('agent/assistant-stream', { frame }),
+      })
+      const dispatch = agentEvents(ctx, agent)
+      scope = createScope(ctx, agent)
+      agent.scope = scope
+      agent.ctx = scope.ctx
+      unfollowScope = ctx.effect(function* () {
+        yield scope.rawDispose
+        yield teardown
+      }, `agy2dsh.agentScope(${agent.id})`)
 
-      if (typeof setup === 'function') {
-        const commit = await setup(agentCtx, agent)
-        commit?.commit?.()
-      }
-
-      if (typeof ctx.agents?.enter === 'function') {
+      await agent.runExclusive(async () => {
+        signal.throwIfAborted()
+        detachSession = agent.ctx.sessions.enter(session)
+        agent.ctx.sessions.announce(session)
+        signal.throwIfAborted()
+        const commit = await abortable(options.setup?.(agent.ctx, agent), signal)
+        signal.throwIfAborted()
+        commit?.commit()
+        signal.throwIfAborted()
         detachAgent = ctx.agents.enter(agent)
-        await ctx.agents.announce?.(agent, source)
-      }
-
+        await ctx.agents.announce(agent, options.mode === 'create' ? 'startup' : 'resume', signal)
+        signal.throwIfAborted()
+      })
+      published = true
       liveAgyAgents.set(agent.id, { agent, dispose })
       return { agent, dispose }
-    } catch (error) {
-      await dispose()
-      throw error
+    } finally {
+      publication.resolve()
+      if (!published) await dispose().catch(() => {})
     }
   }
 
@@ -176,9 +203,6 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
       const presetId = options?.meta?.agentPreset
       if (!shouldUseNativeAgyAgent({ presetId })) {
         const delegate = await resolveNative()
-        if (!delegate) {
-          throw new Error('agy2dsh-agent-factory: no native AgentLoop delegate available')
-        }
         // For legacy compatibility presets only, default provider to `antigravity-acp`
         // only when the caller did not explicitly choose another provider.
         // Stock and third-party presets keep their exact caller/host model selection untouched.
@@ -196,102 +220,45 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
         return await delegate.createAgent(ownerCtx, nextOptions)
       }
 
-      const session = ctx.sessions.prepare(options.sessionId, {
-        ...(options.seed === undefined ? {} : { seed: options.seed }),
-        ...(options.meta === undefined ? {} : { meta: options.meta }),
-        ...(options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount }),
-      })
-
-      let stored
-      const persistence = ctx.get?.('sessionPersistence')
-      if (persistence) {
-        const handle = await persistence.create(session.header, {
-          inheritedEventCount: session.inheritedEventCount,
-        })
-        stored = { handle, storedCount: 0 }
-      }
-
-      return await publishAgyAgent(ownerCtx, {
-        session,
-        stored,
-        agentOptions: options.agentOptions ?? {},
-        setup: options.setup,
-        source: 'startup',
-        presetId,
-      })
+      return routeData(ownerCtx, { ...options, mode: 'create' }, undefined,
+        signal => ctx.sessionData.create(options.sessionId, options.meta, { ...options, signal }))
     },
 
     async resume(ownerCtx, options) {
-      const sessionId = options?.resumeSessionId
-      const persistence = ctx.get?.('sessionPersistence')
-      const savedState = store.get(sessionId)
-
+      const id = options.resumeSessionId
+      const savedState = store.get(id)
+      // Peek at the recorded preset without claiming a write handle. Native
+      // sessions stay on the stock `resume` path, which keeps its own repair,
+      // parent linking and owner-disposal cancellation.
       let presetId = savedState?.presetId
-      if (persistence) {
-        try {
-          const observed = await ctx.get?.('sessionQuery')?.observeSession?.(sessionId)
-          try {
-            presetId = observed?.projections?.values?.agentPreset ?? observed?.header?.agentPreset ?? presetId
-          } finally { observed?.[Symbol.dispose]?.() }
-        } catch { /* fall through */ }
-      }
-
+      try {
+        const data = await ctx.sessionData.open(id, { mode: 'read', signal: options.signal })
+        try { presetId = data.getState('agentPreset')?.value ?? data.header.agentPreset ?? presetId }
+        finally { await data.close() }
+      } catch { /* stock resume reports its own load failure */ }
       if (!shouldUseNativeAgyAgent({ presetId, savedState })) {
         const delegate = await resolveNative()
-        if (!delegate) {
-          throw new Error('agy2dsh-agent-factory: no native AgentLoop delegate available for resume')
-        }
         return await delegate.resume(ownerCtx, options)
       }
+      return routeData(ownerCtx, { ...options, mode: 'restore' }, undefined,
+        signal => ctx.sessionData.open(id, { mode: 'write', signal }))
+    },
 
-      let session
-      let stored
-      if (persistence) {
-        const { interruptedTurnClosers } = await importHostModule('@deepseek-ai/dsh-session')
-        const { signal } = options
-        const handle = await persistence.open(sessionId, 'write', { signal })
-        try {
-          const { events, eventState } = await handle.read(0, undefined, { signal })
-          signal?.throwIfAborted()
-          session = ctx.sessions.prepare(sessionId, {
-            meta: structuredClone(handle.header),
-            seed: [...events, ...interruptedTurnClosers(events)],
-            inheritedEventCount: handle.inheritedEventCount,
-            eventState,
-          })
-          stored = { handle, storedCount: events.length }
-        } catch (error) {
-          await handle.close().catch(() => {})
-          throw error
-        }
-      } else {
-        session = ctx.sessions.prepare(sessionId, {
-          meta: {
-            ...(savedState?.cwd ? { cwd: savedState.cwd } : {}),
-            ...(savedState?.presetId ? { agentPreset: savedState.presetId } : {}),
-          },
-        })
-      }
-
-      return await publishAgyAgent(ownerCtx, {
-        session,
-        stored,
-        agentOptions: options.agentOptions ?? {},
-        setup: options.setup,
-        source: 'resume',
-        presetId,
-      })
+    createFromData(ownerCtx, data, options) {
+      return routeData(ownerCtx, options, data)
     },
 
     async disposeAll() {
-      const items = [...liveAgyAgents.values()]
-      await Promise.allSettled(items.map((item) => item.dispose()))
+      stopped = true
+      const results = await Promise.allSettled([...lifecycles].map(dispose => dispose()))
+      const failures = results.filter(result => result.status === 'rejected').map(result => result.reason)
+      if (failures.length) throw new AggregateError(failures, 'agy2dsh: agent disposal failed')
     },
   }
 }
 
 /**
- * Synchronous Cordis plugin entry mounted on DSH 0.2.3-alpha.3.
+ * Synchronous Cordis plugin entry.
  */
 export function apply(ctx, rawConfig = {}) {
   let nativeFactory
@@ -317,10 +284,10 @@ export function apply(ctx, rawConfig = {}) {
         agents: { value: capturedAgents, enumerable: true },
       })
       const loopFiber = shadowCtx.plugin(AgentLoopCtor, {
-        agents: [],
         maxParallelToolCalls: rawConfig?.maxParallelToolCalls ?? 8,
       })
       nativeDispose = () => loopFiber?.dispose?.()
+      await loopFiber
     } catch {
       /* optional outside full DSH host */
     }
@@ -337,8 +304,7 @@ export function apply(ctx, rawConfig = {}) {
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => async () => {
       unsetFactory?.()
-      await router.disposeAll()
-      await nativeDispose?.()
+      try { await router.disposeAll() } finally { await nativeDispose?.() }
     })
   }
   return router

@@ -1,16 +1,16 @@
 /**
- * Real @deepseek-ai/dsh@0.2.3-alpha.3 integration & unmodified dsh-Go wire
+ * Real @deepseek-ai/dsh@0.3.0-rc.1 integration & dsh-Go client wire
  * protocol smoke test.
  *
  * Uses an isolated temporary DSH_HOME so it NEVER touches the host's live
  * ~/.dsh profiles or running services:
  *   1. Packs agy2dsh (`npm pack`) into a real installable tarball.
- *   2. Installs it via real `dsh plugin --profile web add <tgz>` on 0.2.3-alpha.3.
+ *   2. Installs it via real `dsh plugin --profile web add <tgz>` on 0.3.0-rc.1.
  *   3. Verifies `dsh --profile web --dump-config` loads all 3 harness groups,
  *      upstream canonical IDs, legacy IDs, and `agy2dsh/agent-factory`.
- *   4. Boots real `dsh web` (0.2.3-alpha.3) on loopback, performs exact
+ *   4. Boots real `dsh web` (0.3.0-rc.1) on loopback, performs exact
  *      `ccch1mneyyy/dsh-Go` (`packages/dsh_client`) auth cookie login +
- *      Typert Remote HTTP RPC calls (`session/list`, `session/create` across
+ *      Typert Remote HTTP RPC calls (`session/list`, `session/create`, `models/catalog` across
  *      AGY Native / DSH Native / Experimental E2 presets, model catalog check).
  *   5. Uninstalls cleanly via real `dsh plugin --profile web remove agy2dsh`.
  */
@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url'
 import http from 'node:http'
 import {verifyWebSettings} from './fixtures/verify-web-settings.mjs'
 import {captureWebSettings} from './fixtures/capture-web-settings.mjs'
-import { requestedProductProbe, runProductModelProbe } from './fixtures/alpha3-product-model-probe.mjs'
+import { requestedProductProbe, runProductModelProbe } from './fixtures/product-model-probe.mjs'
 import { openFixtureApprovalEvents } from './fixtures/standard-fixture-approvals.mjs'
 import { createWebStartupDiagnostics } from './fixtures/web-startup-diagnostics.mjs'
 import {
@@ -55,14 +55,14 @@ earlyPhase('node-module-loaded')
 const productProbe = standardOperation('product-opt-in', () => requestedProductProbe())
 const standardProductProbe = standardOperation('generated-agents-bind', () => requestedStandardProductProbe(process.env, productProbe))
 earlyPhase('generated-agents-bind-verified')
-const ALPHA3_BIN = [
-  process.env.AGY2DSH_DSH_ALPHA3_DIR,
-  join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
-  join(homedir(), '.cache/agy2dsh-dsh-alpha3'),
+const DSH_BIN = [
+  process.env.AGY2DSH_DSH_DIR,
+  join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app'),
+  join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.1'),
 ]
   .filter(Boolean)
   .map((dir) => join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
-  .find((p) => existsSync(p)) ?? join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app/node_modules/@deepseek-ai/dsh/lib/bin.js')
+  .find((p) => existsSync(p)) ?? join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app/node_modules/@deepseek-ai/dsh/lib/bin.js')
 
 function httpRequest(url, { method = 'GET', headers = {}, body, timeout = 40_000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -148,11 +148,11 @@ async function waitForWebLaunch(child, { diagnosticPort, timeoutMs = 35_000 } = 
   }
 }
 
-test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uninstall', { timeout: standardProductProbe?.stage === 'full' ? 600_000 : standardProductProbe ? 330_000 : productProbe ? 300_000 : 120_000 }, async (t) => {
-  if (!existsSync(ALPHA3_BIN)) {
+test('real DSH 0.3.0-rc.1 install, dump-config, remote wire protocol, and uninstall', { timeout: standardProductProbe?.stage === 'full' ? 600_000 : standardProductProbe ? 330_000 : productProbe ? 300_000 : 120_000 }, async (t) => {
+  if (!existsSync(DSH_BIN)) {
     if (standardProductProbe) console.log('STD_GATE=pinned-dsh-runtime-not-visible-inside-namespace')
-    if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.2.3-alpha.3 runtime')
-    t.skip(`DSH 0.2.3-alpha.3 runtime not staged at ${ALPHA3_BIN}`)
+    if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.3.0-rc.1 runtime')
+    t.skip(`DSH 0.3.0-rc.1 runtime not staged at ${DSH_BIN}`)
     return
   }
 
@@ -174,7 +174,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     earlyPhase('agy-wrapper-version-verified')
   }
 
-  const workDir = standardOperation('dsh-scratch', () => mkdtempSync(join(tmpdir(), 'agy2dsh-alpha3-e2e-')))
+  const workDir = standardOperation('dsh-scratch', () => mkdtempSync(join(tmpdir(), 'agy2dsh-web-e2e-')))
   earlyPhase('dsh-scratch-ready')
   const dshHome = join(workDir, 'dsh-home')
   const packDir = join(workDir, 'pack')
@@ -209,7 +209,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
   // Only the probe parent may write the receipt; subprocesses never see its path.
   if (standardProductProbe) delete env.AGY2DSH_STANDARD_PRIVATE_RECEIPT
 
-  const runDsh = (args) => execFileSync(process.execPath, [ALPHA3_BIN, ...args], {
+  const runDsh = (args) => execFileSync(process.execPath, [DSH_BIN, ...args], {
     cwd: workDir,
     env,
     ...(standardProductProbe ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}),
@@ -235,8 +235,8 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       earlyPhase('pnpm-store-path-verified')
     }
 
-    // Verify exact pinned version 0.2.3-alpha.3
-    standardOperation('dsh-version', () => assert.equal(runDsh(['--version']).trim(), '0.2.3-alpha.3'))
+    // Verify exact pinned version 0.3.0-rc.1
+    standardOperation('dsh-version', () => assert.equal(runDsh(['--version']).trim(), '0.3.0-rc.1'))
     earlyPhase('dsh-version-verified')
 
     // 1. Pack agy2dsh as a real npm tarball
@@ -290,7 +290,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     assert.match(siteOverride ?? '', /name: ["']?Site-specific Standard/)
     assert.doesNotMatch(siteOverride, /agy2dsh\/profile-fs|id: tool-fs/)
 
-    // 4. Start real DSH 0.2.3-alpha.3 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
+    // 4. Start real DSH 0.3.0-rc.1 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
     const codingFixture = standardProductProbe && join(workDir, 'coding-fixture')
     let fixtureTarget
     if (codingFixture) {
@@ -319,10 +319,10 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     }
     const nativeKeyImport = standardProductProbe?.credentialsInMemory ?
       ['--import', new URL('./fixtures/standard-native-deepseek-key.mjs', import.meta.url).href] : []
-    const child = spawn(process.execPath, [...nativeKeyImport, ALPHA3_BIN, 'web',
+    const child = spawn(process.execPath, [...nativeKeyImport, DSH_BIN, 'web',
       ...(productProbe ? ['--patch', liveOverlay] : []),
       '--host', '127.0.0.1', '--port', String(port),
-      ...(standardProductProbe ? ['--no-open'] : [])], {
+      '--no-open'], {
       cwd: workDir,
       env: { ...env,
         ...(standardProductProbe?.credentialsInMemory ?
@@ -368,11 +368,12 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       const { result } = await rpc('agentPresets/list')
       assert.equal(result?.ok, true, JSON.stringify(result))
       const rows = result.value.presets
-      assert.deepEqual(rows.map(row => row.id), [...formal, ...extra])
+      const expected = ['standard', 'chat', ...formal.slice(1), ...extra]
+      assert.deepEqual(rows.map(row => row.id), expected)
       assert.deepEqual(rows.filter(row => row.broken !== undefined), [])
       assert.deepEqual(rows.filter(row => row.isDefault).map(row => row.id), [defaultId])
-      assert.deepEqual(rows.slice(0, 4).map(row => row.name), Array(4).fill(undefined))
-      assert.deepEqual(rows.slice(4, 6).map(row => row.name), ['AGY Native', 'AGY Optimized'])
+      assert.deepEqual(rows.slice(0, 5).map(row => row.name), Array(5).fill(undefined))
+      assert.deepEqual(rows.slice(5, 7).map(row => row.name), ['AGY Native', 'AGY Optimized'])
     }
     async function records(rpc, sessionId) {
       const { result } = await rpc('session/events', { request: { address: { kind: 'session', sessionId } } })
@@ -403,7 +404,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
           return
         }
         const approvals = await openFixtureApprovalEvents({
-          base, authCookie, alphaBin: ALPHA3_BIN, sessionId: selected.value.sessionId,
+          base, authCookie, dshBin: DSH_BIN, sessionId: selected.value.sessionId,
         }).catch(() => undefined)
         standardWorkflow(approvals ? 'fixture-approval-channel-ready' : 'fixture-approval-channel-unavailable')
         try {
@@ -430,17 +431,17 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       await verifyWebSettings({rpc,httpRequest,base,authCookie})
       await captureWebSettings({base,authCookie})
 
-      // Verify exact ccch1mneyyy/dsh-Go server-response envelope on session/list
+      // Verify the exact cch1mneyyy/dsh-Go server-response envelope on session/list
       const listed = await rpc('session/list', { _request: {} })
       assert.equal(listed.status, 200)
       assert.equal(listed.envelope.type, 'server-response')
       assert.equal(listed.envelope.rpcId, listed.rpcId)
       assert.equal(listed.result?.ok, true, `session/list failed: ${JSON.stringify(listed.envelope)}`)
 
-      // Verify antigravity-acp provider and models appear in DSH 0.2.3-alpha.3 model catalog
-      const catalog = await rpc('session/modelCatalog', {})
+      // Verify antigravity-acp provider and models appear in DSH 0.3.0-rc.1 model catalog
+      const catalog = await rpc('models/catalog', {})
       assert.equal(catalog.status, 200)
-      assert.equal(catalog.result?.ok, true, `session/modelCatalog failed: ${JSON.stringify(catalog.envelope)}`)
+      assert.equal(catalog.result?.ok, true, `models/catalog failed: ${JSON.stringify(catalog.envelope)}`)
       assert.ok(
         (catalog.result.value?.routableProviders ?? []).includes('antigravity-acp'),
         `expected antigravity-acp in ${JSON.stringify(catalog.result.value)}`,
@@ -448,11 +449,11 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
       const agyGroup = (catalog.result.value?.groups ?? []).find((g) => g.id === 'antigravity-acp')
       assert.ok(agyGroup && agyGroup.models.length > 0, 'antigravity-acp group should advertise models')
 
-      // Verify creating sessions across all 3 Harness Groups over unmodified dsh-Go Typert Remote!
+      // Verify creating sessions across all 3 Harness Groups over the Typert Remote surface a dsh-Go client uses!
       const createdIds = []
       const sessionsForProbe = new Map()
       // Seed historical IDs explicitly. The picker must never offer them.
-      const presetsToCreate = productProbe?.existingLoginNativeOnly ? ['agy-native'] : [...formal, ...historical]
+      const presetsToCreate = productProbe?.existingLoginNativeOnly ? ['agy-native'] : [...formal, ...historical, ...(!productProbe ? ['chat'] : [])]
       for (const presetId of presetsToCreate) {
         const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: presetId } })
         assert.equal(created.status, 200, `session/create ${presetId}: ${JSON.stringify(created.envelope)}`)
@@ -501,7 +502,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
 
     // 4b. Install independent third-party DSH plugins (ZERO agy2dsh code) alongside agy2dsh
     //     using REAL `dsh plugin --profile web add`, verify preset appears in `--dump-config`
-    //     and creates a live session on real `dsh web` over `dsh-Go` wire protocol!
+    //     and creates a live session on real `dsh web` over the same Typert Remote surface!
     const thirdPartyToolDir = join(ROOT, 'test', 'fixtures', 'acme-third-party-tools')
     const thirdPartyPresetDir = join(ROOT, 'test', 'fixtures', 'acme-third-party-preset')
     runDsh(['plugin', '--profile', 'web', 'add', thirdPartyToolDir])
@@ -512,7 +513,7 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     assert.ok(dumpWithThirdParty.includes('acme-custom-harness'))
 
     const port2 = 34000 + Math.floor(Math.random() * 4000)
-    const child2 = spawn(process.execPath, [ALPHA3_BIN, 'web', '--host', '127.0.0.1', '--port', String(port2)], {
+    const child2 = spawn(process.execPath, [DSH_BIN, 'web', '--no-open', '--host', '127.0.0.1', '--port', String(port2)], {
       cwd: workDir,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -556,6 +557,9 @@ test('real DSH 0.2.3-alpha.3 install, dump-config, dsh-Go wire protocol, and uni
     const afterDump = runDsh(['--profile', 'web', '--dump-config'])
     assert.ok(!afterDump.includes('agy2dsh/agent-factory'), 'agy2dsh should be cleanly removed after uninstall')
     assert.ok(!afterDump.includes('acme-custom-harness'), 'third-party preset should be cleanly removed after uninstall')
+    assert.match(standardRow(afterDump), /@deepseek-ai\/dsh-tool-fs/)
+    assert.doesNotMatch(afterDump, /agy2dsh\//)
+    assert.match(afterDump, /id: preset-chat/)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }

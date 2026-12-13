@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PRODUCT_MODES, requestedProductProbe, runProductModelProbe } from './fixtures/alpha3-product-model-probe.mjs'
+import { PRODUCT_MODES, requestedProductProbe, runProductModelProbe } from './fixtures/product-model-probe.mjs'
 
 const config = {
   kind: 'sonnet', model: 'claude-sonnet-5-5', marker: 'ACP_PRODUCT_OK',
