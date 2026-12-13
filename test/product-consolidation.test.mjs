@@ -83,24 +83,27 @@ test('optimized preview is a controlled prompt experiment; native and E2 overlay
   const e2 = resolveHarnessAcpOverlay('agy-optimized-e2', { cwd: '/project' })
   const preview = resolveHarnessAcpOverlay('agy-optimized-preview', { cwd: '/project' })
   assert.notEqual(preview.agentName, e2.agentName)
-  // Windows swaps the shell tool for PowerShell; every other platform and the
-  // frozen E2 arm keep the exact E2 roster.
-  assert.deepEqual(preview.mcpTools, process.platform === 'win32'
-    ? e2.mcpTools.map(t => (t === 'bash' ? 'pwsh' : t))
-    : e2.mcpTools)
-  assert.equal(e2.acpMcpServers[0].args[2], 'e2')
+  // The host's mounted shell dialect selects the preview shell surface; the
+  // frozen E2 arm keeps its bash roster either way.
+  const pwshPreview = resolveHarnessAcpOverlay('agy-optimized-preview', {
+    cwd: '/project', shell: { dialect: 'pwsh', executable: 'C:\\Tools\\pwsh.exe', source: 'host' },
+  })
+  const bashPreview = resolveHarnessAcpOverlay('agy-optimized-preview', {
+    cwd: '/project', shell: { dialect: 'bash', executable: 'bash', source: 'host' },
+  })
+  assert.deepEqual(pwshPreview.mcpTools, e2.mcpTools.map(t => (t === 'bash' ? 'pwsh' : t)))
+  assert.deepEqual(bashPreview.mcpTools, e2.mcpTools)
+  assert.equal(pwshPreview.acpMcpServers[0].args[2], 'optimized')
+  assert.equal(bashPreview.acpMcpServers[0].args[2], 'e2')
+  assert.deepEqual(bashPreview.acpMcpServers, e2.acpMcpServers)
+  assert.equal(pwshPreview.acpMcpServers[0].env.find(e => e.name === 'AGY2DSH_SHELL_DIALECT').value, 'pwsh')
+  assert.equal(pwshPreview.acpMcpServers[0].env.find(e => e.name === 'AGY2DSH_SHELL_EXECUTABLE').value, 'C:\\Tools\\pwsh.exe')
+  assert.equal(pwshPreview.acpMcpServers[0].env.find(e => e.name === 'DSH_PERMISSION_MODE').value, 'workspace-write')
   assert.equal(e2.acpMcpServers[0].env.some(e => e.name === 'AGY2DSH_HOST_ENTRY'), false)
-  if (process.platform === 'win32') {
-    const [server] = preview.acpMcpServers
-    assert.equal(server.args[2], 'optimized')
-    assert.equal(server.env.find(e => e.name === 'AGY2DSH_MODE').value, 'optimized')
-    assert.equal(server.env.find(e => e.name === 'DSH_PERMISSION_MODE').value, 'workspace-write')
-  } else assert.deepEqual(preview.acpMcpServers, e2.acpMcpServers)
   assert.match(e2.agentMarkdown, /Frozen Placeholder/)
   assert.match(preview.agentMarkdown, /## Verify the intended behavior/)
-  assert.match(preview.agentMarkdown, process.platform === 'win32'
-    ? /MCP pwsh tool for discovery/
-    : /MCP bash tool for discovery/)
+  assert.match(pwshPreview.agentMarkdown, /MCP pwsh tool for discovery/)
+  assert.match(bashPreview.agentMarkdown, /MCP bash tool for discovery/)
   assert.match(preview.agentMarkdown, /## Work from evidence/)
   assert.ok(preview.agentMarkdown.length > e2.agentMarkdown.length)
   assert.ok(preview.agentMarkdown.length < 2400, 'candidate prompt budget, not a token/performance claim')

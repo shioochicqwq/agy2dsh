@@ -22,10 +22,10 @@ agy --version
 
 ### Windows 上的 AGY Optimized
 
-仅 `agy-optimized-preview` 在 Windows 使用 PowerShell，工具名为 `pwsh`。它复用上游 `@deepseek-ai/dsh-pwsh-sandbox`（内含 `@deepseek-ai/dsh-pwsh-local` 与 `@deepseek-ai/dsh-sandbox-policy`）以及本机已安装的 PowerShell；不要求 MSYS2、Git Bash 或 `bash.exe`。DSH 原生四个编码预设仍按宿主使用 PowerShell 工具，AGY Native 和冻结 E2 不变。
+仅 `agy-optimized-preview` 跟随宿主的 shell 选择。插件读取 DSH 公开的 `ctx.shell.program`（`{ dialect, executable }`），据此决定工具名、提示词和执行器；宿主挂载 `dsh-pwsh-sandbox` 时用 `pwsh`，挂载 bash 时保持原有 Bash 路径。DSH 原生四个编码预设、AGY Native 和冻结 E2 不变。
 
 1. 在启动 DSH 的同一环境确认 PowerShell 可用：`Get-Command pwsh.exe -All` 优先返回 PowerShell 7；没有 7 时，上游执行器按自身次序回退到 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（Windows PowerShell 5.1）。dj-pc 实测只有 5.1，插件不做替换或安装。
-2. 需要固定可执行文件时，可在启动 DSH 的环境中设置 `AGY2DSH_PWSH` 为绝对路径；未设置时完全由 DSH 的 `resolvePwshPath` 选择。插件不写系统环境变量、不安装程序。
+2. 可执行文件优先采用宿主 `ctx.shell.program.executable`；需要显式覆盖时设置 `AGY2DSH_PWSH` 为绝对路径。两者都没有时由 DSH 的 `resolvePwshPath` 选择。插件不写系统环境变量、不安装程序。
 3. 每次调用都是新的 PowerShell 进程（`-NoLogo -NoProfile -NonInteractive -Command`），从会话工作区启动，路径使用原生 Windows 形式，环境变量用 `$env:NAME`。`workspace-write` 经过 DSH 的 Windows ACL 执行器；`read-only` 在插件层拒绝执行；`danger-full-access` 无进程写隔离，插件不会自动切换。超时、取消、输出上限和后台任务沿用 DSH 执行器。Windows PowerShell 5.1 读取无 BOM 的 UTF-8 文件仍需显式 `-Encoding utf8`，输出编码由执行器固定为 UTF-8。
 
 ### Desktop 前置检查

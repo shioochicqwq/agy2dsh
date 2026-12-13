@@ -65,3 +65,11 @@
 - dj-pc 实测：该账户没有 PowerShell 7，只有 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（5.1）。上游 `resolvePwshPath` 按设计回退到它，本轮即在该版本下验证，未安装或替换 PowerShell。默认 `workspace-write` 经 DSH Windows ACL 成功执行；含空格和中文的目录与文件可读写，中文输出正确，退出码 17 与 stderr 保留，`notifications/cancelled` 返回 `cancelled`，后台任务可列出、读取并取消。`read-only` 在启动执行器前拒绝。Windows PowerShell 5.1 读取无 BOM 的 UTF-8 文件仍需显式 `-Encoding utf8`，输出编码由上游执行器固定为 UTF-8。
 - 启动与加载：从 `powershell.exe` 作为父进程运行 `dsh --version`、`dsh plugin --profile web list`，并执行真实安装测试（pack → `plugin add` → `--dump-config` → 临时 `dsh web` 会话 → 卸载）。该账户 PATH 无 pnpm，测试进程用当前已安装 Desktop 自带的 pnpm 作为只读 shim；这是 CLI 插件安装的宿主前置条件，不是本插件新增依赖。
 - 回归：Linux x64 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；Windows x64 选跑 8 个测试文件 64 项，64 通过、0 失败、0 跳过。未做线上模型调用，未使用真实凭证，未修改用户生产配置、认证、网络或配额，未部署、推送或发布。Desktop GUI 验收仍独立待办，本轮 Web 结果不代表 Desktop。
+
+## 2026-12-13 · 让 AGY Optimized 跟随宿主 shell 选择
+
+- 核对 `0.3.0-rc.1` 实包后确认：DSH 的 shell 选择在组合层完成（基础组合按平台启用 `dsh-bash-sandbox` 或 `dsh-pwsh-sandbox`，预设再启用对应的 `dsh-tool-bash` / `dsh-tool-pwsh`）。运行期唯一的公开探测点是 `ShellExecutor.program`（`{ dialect: 'bash' | 'pwsh', executable }`，源码注明可供 reporting consumer 读取）；不存在统一的“shell 工具选择器” API。两个工具包只导出 `name`、`inject`、`Config`、`apply`，模型描述没有导出。
+- 实现：新增 `src/dsh-native/host-shell.mjs`，从宿主上下文一次读取 `ctx.shell.program`，把方言和可执行文件传给 overlay 与 MCP 进程；工具名、候选提示词、执行器和可执行文件都由该方言决定。只有没有宿主上下文时才使用平台回退，且仅此一处判断 `process.platform`。`agent-bundle`、`mcp-host`、`optimized-preview`、`acp-agent` 中各自的平台判断已删除。
+- 执行：`pwsh` 仍组合上游 `dsh-pwsh-sandbox`（含 `dsh-pwsh-local`、`dsh-sandbox-policy`）并优先使用宿主可执行文件；`AGY2DSH_PWSH` 保留为显式覆盖。Unix 的 Bash 路径行为不变，只把硬编码的 `/bin/bash` 改为宿主 `program.executable`（缺省时仍为 `/bin/bash`）。冻结 E2 的模式、提示词、工具面和 “requires /bin/bash” 错误保持不变。`read-only`、沙箱、取消、后台任务语义未变。
+- 未复制上游工具描述或执行框架：上游没有导出描述，完整复用需要挂载 tools、systemPrompt、shellEnv、workingDirectory、jobs、approval 等宿主服务并把会话上下文搬进 MCP worker，风险高于收益；因此保留薄描述与 `job_*` 桥接，并在文档中标注边界。
+- 回归：Linux x64 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；Windows x64 选跑 8 个测试文件 64 项，64 通过、0 失败、0 跳过，PowerShell 作为父进程。真实默认 `workspace-write` 下 `pwsh` 读写含空格与中文路径、退出码、输出、取消和后台任务均通过。未做线上调用，未使用真实凭证，未改认证、网络、配额或生产配置，未部署或发布。

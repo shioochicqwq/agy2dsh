@@ -21,7 +21,7 @@ const POLICY_LINES = (shell) => [
   'Preserve unrelated work and repository conventions. Do not deploy, publish, or make irreversible changes unless the user authorized them. Finish with the verified result, tests run, and any remaining blocker.',
 ]
 
-export function optimizedPolicy({ shell = process.platform === 'win32' ? 'pwsh' : 'bash' } = {}) {
+export function optimizedPolicy({ shell = 'bash' } = {}) {
   return POLICY_LINES(shell).join('\n')
 }
 

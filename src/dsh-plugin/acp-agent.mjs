@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
+import { resolveHostShell } from '../dsh-native/host-shell.mjs'
 import { deleteConversation, readConversationCheckpoint } from '../acp/conversation-store.mjs'
 import { splitSystemAndConversation, transcriptDigest } from '../acp/reconcile.mjs'
 import { presentNativeArtifact } from './artifact-present.mjs'
@@ -501,14 +502,18 @@ export class AgyAcpAgent {
 
   _buildOverlay({ cwd, mode }) {
     const selected = this._activeTurn?.selectedModel ?? this._selectedModel
+    // The host's mounted executor is the one shell fact the plugin reads;
+    // everything AGY needs (tool name, prompt, executor) follows it.
+    const shell = resolveHostShell(this.ctx)
     const overlay = resolveHarnessAcpOverlay(this.policy.presetId, {
       cwd,
       dshHome: process.env.DSH_HOME,
       // Use the effective launch mode, including the host's approval constraints.
-      permissionPreset: process.platform === 'win32' && this.policy.presetId === 'agy-optimized-preview'
+      permissionPreset: shell.dialect === 'pwsh' && this.policy.presetId === 'agy-optimized-preview'
         ? mode : this.policy.permissionPreset,
       model: selected.model,
       optimizedIdentity: this._previewIdentityFor(selected),
+      shell,
     })
     if (overlay) {
       const bundleBase = this.config.acp.geminiDir || defaultGeminiDir()

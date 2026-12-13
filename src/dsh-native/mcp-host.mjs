@@ -21,8 +21,9 @@ import { StringDecoder } from 'node:string_decoder'
 import { applyAtomicEdits, normalizeEditArgs } from './pi-edit-tool.mjs'
 import { atomicWriteText, withFileMutationQueue } from './utils.mjs'
 import { createProgressiveDisclosureController } from './progressive-tools.mjs'
-import { DSH_NATIVE_TOOL_ROSTERS, WINDOWS_OPTIMIZED_MCP_TOOLS } from './agent-bundle.mjs'
+import { DSH_NATIVE_TOOL_ROSTERS } from './agent-bundle.mjs'
 import { openWindowsPwsh } from './windows-pwsh.mjs'
+import { SHELL_DIALECTS, resolveHostShell, shellToolName, withShellTool } from './host-shell.mjs'
 import { FROZEN_E2_MCP_TOOLS } from '../e2/frozen-e2.mjs'
 
 function parseCli(argv) {
@@ -54,11 +55,16 @@ function resolveInWorkspace(workspace, targetPath, permissionMode) {
 export function createMcpToolServer({ mode, workspace, permissionMode = process.env.DSH_PERMISSION_MODE || 'workspace-write' }) {
   const jobs = new Map()
   let nextJobId = 1
-  const windowsPreview = process.platform === 'win32' && mode === 'optimized'
+  const hostShell = resolveHostShell()
+  const dialect = SHELL_DIALECTS.includes(process.env.AGY2DSH_SHELL_DIALECT)
+    ? process.env.AGY2DSH_SHELL_DIALECT
+    : hostShell.dialect
+  const shellExecutable = process.env.AGY2DSH_SHELL_EXECUTABLE || hostShell.executable
+  const pwshMode = mode === 'optimized' && dialect === 'pwsh'
   const pending = new Map()
   let shell
   const dshMode = mode.startsWith('dsh-') ? mode.slice(4) : null
-  const allowedSet = new Set(mode === 'optimized' ? WINDOWS_OPTIMIZED_MCP_TOOLS
+  const allowedSet = new Set(mode === 'optimized' ? withShellTool(FROZEN_E2_MCP_TOOLS, dialect)
     : mode === 'e2' ? FROZEN_E2_MCP_TOOLS
       : (DSH_NATIVE_TOOL_ROSTERS[dshMode] ?? DSH_NATIVE_TOOL_ROSTERS.standard))
 
@@ -160,9 +166,13 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
           throw new Error('bash execution blocked in read-only mode')
         }
         const timeoutMs = Number(args.timeoutMs) || 60_000
-        // Report an unavailable Bash as a tool error without crashing the MCP worker.
-        if (process.platform === 'win32') throw new Error('This tool requires /bin/bash on a Unix host')
-        const child = spawn('/bin/bash', ['-lc', String(args.command)], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
+        // The host's own executor identity decides which shell this is.
+        if (dialect !== 'bash') throw new Error(mode === 'e2'
+          ? 'This tool requires /bin/bash on a Unix host'
+          : 'bash tool unavailable: the host serves the pwsh dialect')
+        const child = spawn(shellExecutable || '/bin/bash', ['-lc', String(args.command)], {
+          cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
+        })
         await once(child, 'spawn')
         if (args.background === true) {
           const id = `job-${nextJobId++}`
@@ -207,14 +217,14 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
         },
       },
       async handler(args, signal) {
-        if (!windowsPreview) throw new Error('This tool is only available on Windows')
+        if (!pwshMode) throw new Error('pwsh tool unavailable: the host does not serve the pwsh dialect')
         if (permissionMode === 'read-only') {
           throw new Error('pwsh execution blocked in read-only mode')
         }
         const command = String(args.command)
         const background = args.run_in_background === true
         const timeoutMs = Number(args.timeoutMs) || 60_000
-        shell ??= openWindowsPwsh(workspace, permissionMode)
+        shell ??= openWindowsPwsh(workspace, permissionMode, shellExecutable)
         const runtime = await shell
         signal?.throwIfAborted()
         const execution = await runtime.execute({ command, timeoutMs, signal, onExpiry: background ? 'none' : 'kill' })
@@ -336,7 +346,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
   const byName = new Map(activeDefs.map((t) => [t.name, t]))
 
   async function handleRequest(msg) {
-    if (windowsPreview && msg.method === 'notifications/cancelled') {
+    if (pwshMode && msg.method === 'notifications/cancelled') {
       pending.get(msg.params?.requestId)?.abort()
       return
     }
@@ -357,7 +367,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
       if (!tool) {
         return { isError: true, content: [{ type: 'text', text: `Unknown tool: ${msg.params?.name}` }] }
       }
-      const controller = windowsPreview && tool.name === 'pwsh' ? new AbortController() : null
+      const controller = pwshMode && tool.name === 'pwsh' ? new AbortController() : null
       if (controller) pending.set(msg.id, controller)
       try {
         const text = await tool.handler(msg.params?.arguments ?? {}, controller?.signal)
@@ -412,7 +422,8 @@ if (import.meta.main) {
         continue
       }
       // A cancellation can arrive in the same stdin chunk as its command.
-      if (mode === 'optimized' && msg.method === 'tools/call' && msg.params?.name === 'pwsh') void respond(msg)
+      if (mode === 'optimized' && msg.method === 'tools/call' &&
+          msg.params?.name === shellToolName(dialect)) void respond(msg)
       else await respond(msg)
     }
   })

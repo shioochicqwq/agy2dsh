@@ -12,19 +12,27 @@
 import { join } from 'node:path'
 import { importHostModule } from '../node-runtime.mjs'
 
-// Only these launch hints cross AGY's environment filter. The executable is
-// resolved by the DSH executor, not by this plugin.
-export function windowsPwshEnv() {
-  const entry = process.env.DSH_INSTALL_DIR ? join(process.env.DSH_INSTALL_DIR, 'package.json') : process.argv[1]
+// Only these launch hints cross AGY's environment filter. The dialect and
+// executable are the host's own `ctx.shell.program`; the executor re-resolves
+// only when the host did not report one.
+function hostEntry() {
+  return process.env.AGY2DSH_HOST_ENTRY ??
+    (process.env.DSH_INSTALL_DIR ? join(process.env.DSH_INSTALL_DIR, 'package.json') : process.argv[1])
+}
+
+export function windowsPwshEnv(shell = {}) {
+  const entry = hostEntry()
   return Object.entries({
     AGY2DSH_HOST_ENTRY: entry,
+    AGY2DSH_SHELL_DIALECT: shell.dialect,
+    AGY2DSH_SHELL_EXECUTABLE: shell.executable,
     AGY2DSH_PWSH: process.env.AGY2DSH_PWSH,
   }).filter(([, value]) => value).map(([name, value]) => ({ name, value }))
 }
 
-export async function openWindowsPwsh(workspace, mode) {
+export async function openWindowsPwsh(workspace, mode, executable = process.env.AGY2DSH_SHELL_EXECUTABLE) {
   if (mode !== 'workspace-write' && mode !== 'danger-full-access') throw new Error(`Windows PowerShell blocked in ${mode} mode`)
-  const load = name => importHostModule(`@deepseek-ai/${name}`, process.env.AGY2DSH_HOST_ENTRY)
+  const load = name => importHostModule(`@deepseek-ai/${name}`, hostEntry())
   const [
     { Context }, subprocess, sandbox, sessionStore, sessionData, projections,
     sandboxPolicy, pwshSandbox,
@@ -43,7 +51,7 @@ export async function openWindowsPwsh(workspace, mode) {
     await ctx.plugin(sandboxPolicy.SandboxPolicyService, { mode, workspaceRoot: workspace })
     await ctx.plugin(pwshSandbox.SandboxPwshExecutor, {
       cwd: workspace,
-      ...(process.env.AGY2DSH_PWSH ? { pwshPath: process.env.AGY2DSH_PWSH } : {}),
+      ...(process.env.AGY2DSH_PWSH || executable ? { pwshPath: process.env.AGY2DSH_PWSH || executable } : {}),
     })
     return {
       execute: request => ctx.shell.execute(ctx.shell.resolve({ ...request, workdir: workspace })),

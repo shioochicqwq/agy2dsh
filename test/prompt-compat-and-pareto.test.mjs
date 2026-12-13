@@ -18,7 +18,8 @@ import {
 import { applyAtomicEdits, normalizeEditArgs } from '../src/dsh-native/pi-edit-tool.mjs'
 import { resolveHarnessAcpOverlay } from '../src/dsh-native/agent-bundle.mjs'
 import { createMcpToolServer } from '../src/dsh-native/mcp-host.mjs'
-import { WINDOWS_OPTIMIZED_MCP_TOOLS } from '../src/dsh-native/agent-bundle.mjs'
+import { resolveHostShell, withShellTool } from '../src/dsh-native/host-shell.mjs'
+import { FROZEN_E2_MCP_TOOLS } from '../src/e2/frozen-e2.mjs'
 import { DSH_NATIVE_MODES } from '../src/harness-groups.mjs'
 
 test('stripDshHarnessIdentity removes ONLY exact leading DeepSeek Harness opener with no replacement', () => {
@@ -124,19 +125,28 @@ test('Pi edit[] port applies batch edits atomically with CRLF/BOM preservation a
   assert.throws(() => applyAtomicEdits('a\nb\n', [{ oldText: 'missing', newText: 'x' }]))
 })
 
-test('Windows Optimized advertises the DSH pwsh tool instead of bash', async () => {
-  assert.deepEqual(WINDOWS_OPTIMIZED_MCP_TOOLS, ['edit', 'write', 'pwsh', 'job_list', 'job_output', 'job_kill'])
-  const srv = createMcpToolServer({ mode: 'optimized', workspace: process.cwd(), permissionMode: 'workspace-write' })
-  const names = (await srv.handleRequest({ method: 'tools/list' })).tools.map(t => t.name)
-  assert.deepEqual(names, [...WINDOWS_OPTIMIZED_MCP_TOOLS])
-  assert.ok(!names.includes('bash'))
-  // The executor itself is Windows-only; other platforms report that instead of
-  // pretending to run PowerShell through a Unix shell.
-  if (process.platform !== 'win32') {
-    const res = await srv.handleRequest({ method: 'tools/call', id: 1, params: { name: 'pwsh',
-      arguments: { command: 'Get-Location', description: 'Check the workspace' } } })
-    assert.equal(res.isError, true)
-    assert.match(res.content[0].text, /only available on Windows/)
+test('the hosted shell dialect selects the AGY shell tool, not the platform', async () => {
+  assert.deepEqual(withShellTool(FROZEN_E2_MCP_TOOLS, 'pwsh'), ['edit', 'write', 'pwsh', 'job_list', 'job_output', 'job_kill'])
+  assert.deepEqual(withShellTool(FROZEN_E2_MCP_TOOLS, 'bash'), ['edit', 'write', 'bash', 'job_list', 'job_output', 'job_kill'])
+  assert.deepEqual(resolveHostShell({ get: () => ({ program: { dialect: 'pwsh', executable: 'C:\\Tools\\pwsh.exe' } }) }),
+    { dialect: 'pwsh', executable: 'C:\\Tools\\pwsh.exe', source: 'host' })
+  assert.deepEqual(resolveHostShell({ get: () => undefined }), {
+    dialect: process.platform === 'win32' ? 'pwsh' : 'bash', executable: undefined, source: 'platform-fallback',
+  })
+
+  process.env.AGY2DSH_SHELL_DIALECT = 'pwsh'
+  try {
+    const srv = createMcpToolServer({ mode: 'optimized', workspace: process.cwd(), permissionMode: 'workspace-write' })
+    const names = (await srv.handleRequest({ method: 'tools/list' })).tools.map(t => t.name)
+    assert.deepEqual(names, withShellTool(FROZEN_E2_MCP_TOOLS, 'pwsh'))
+    assert.ok(!names.includes('bash'))
+    if (process.platform === 'win32') {
+      const res = await srv.handleRequest({ method: 'tools/call', id: 1, params: { name: 'pwsh',
+        arguments: { command: 'Get-Location', description: 'Check the workspace' } } })
+      assert.notEqual(res.isError, true)
+    }
+  } finally {
+    delete process.env.AGY2DSH_SHELL_DIALECT
   }
 })
 
@@ -148,6 +158,7 @@ if (process.platform === 'win32' && process.env.DSH_INSTALL_DIR) {
     assert.equal(spec.args[2], 'optimized')
     const env = Object.fromEntries(spec.env.map(e => [e.name, e.value]))
     assert.equal(env.DSH_PERMISSION_MODE, 'workspace-write')
+    assert.equal(env.AGY2DSH_SHELL_DIALECT, 'pwsh')
     const restore = process.env.AGY2DSH_HOST_ENTRY
     process.env.AGY2DSH_HOST_ENTRY = env.AGY2DSH_HOST_ENTRY
     const server = createMcpToolServer({ mode: spec.args[2], workspace: dir, permissionMode: env.DSH_PERMISSION_MODE })
@@ -259,7 +270,7 @@ test('MCP host executes Pi edit[] and write with zero observation tax (no prior 
       const previewTools = preview.tools.map(t => t.name)
       assert.ok(previewTools.includes('pwsh'))
       assert.ok(!previewTools.includes('bash'))
-      assert.deepEqual(previewTools.slice().sort(), [...WINDOWS_OPTIMIZED_MCP_TOOLS].sort())
+      assert.deepEqual(previewTools.slice().sort(), withShellTool(FROZEN_E2_MCP_TOOLS, 'pwsh').sort())
     }
 
     // AGY Native overlay returns null (no MCP override)

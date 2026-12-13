@@ -17,7 +17,7 @@
 
 ## Windows Optimized
 
-Windows 正式 AGY Optimized 改用 DSH 原生 PowerShell 执行器，不再依赖 MSYS2、Git Bash 或 `bash.exe`。工具声明为 `pwsh`，使用 PowerShell 方言与原生路径；冻结 E2 仍保留其 `bash` 声明和原有条件。
+Windows 正式 AGY Optimized 跟随宿主的 shell 选择：读取 DSH 公开的 `ctx.shell.program`，宿主挂载 `dsh-pwsh-sandbox` 时工具声明为 `pwsh`、使用 PowerShell 方言与原生路径，并复用上游 `dsh-pwsh-sandbox` 执行；不再依赖 MSYS2、Git Bash 或 `bash.exe`。冻结 E2 仍保留其 `bash` 声明和原有条件，Unix 仍走 Bash。
 
 dj-pc 上只安装了 Windows PowerShell 5.1（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`），没有 PowerShell 7。上游 `resolvePwshPath` 把它作为最后回退，本轮实测即走该回退；没有安装或替换任何 PowerShell。
 
@@ -26,6 +26,8 @@ dj-pc 上只安装了 Windows PowerShell 5.1（`%SystemRoot%\System32\WindowsPow
 | `workspace-write`（默认） | 经 DSH `windows-acl` 执行器成功运行 `pwsh -Command`：读写工作区内含空格和中文的目录/文件，中文输出正确，退出码 17 与 stderr 同时保留。`notifications/cancelled` 中止前台命令并返回 `cancelled`；后台任务可列出、读取并取消。读和网络仍不受 ACL 限制 |
 | `read-only` | 插件在启动执行器前拒绝 `pwsh`。上游在只读下会使用 ConstrainedLanguage，但 AGY MCP 路径不提供 DSH 的升级审批面，因此不放宽 |
 | `danger-full-access` | 上游执行器按该模式跳过进程写隔离；仅用于显式对照，插件不会自动切换 |
+
+上游未导出 `dsh-tool-pwsh` / `dsh-tool-bash` 的模型描述（只导出 `apply`、`Config` 和 `name`），因此 MCP 侧保留一份紧凑的工具描述；工具名、方言、可执行文件和执行都来自宿主。`job_list`、`job_output`、`job_kill` 是本插件为 AGY 维护的进程内桥接面，DSH 的 job 注册表不跨进程暴露。
 
 以上覆盖 MCP 与 DSH shell 的实际执行，不含登录后的 AGY 模型调度或 Desktop 操作。E2 启动参数、提示词和工具条件不变。进程树清理依赖 DSH 子进程服务，Job Object 本身不提供文件隔离。历史上 Git Bash 在 ACL 下的 `Win32 error 5` 不再作为产品路径或验收门槛。
 
