@@ -56,3 +56,12 @@
 - Windows 复测默认权限 Git Bash：真机 Node 26.13.1、DSH `0.3.0-rc.1`，`bin\bash.exe` 与 `usr\bin\bash.exe` 两个入口在 `workspace-write` 下仍报 `couldn't create signal pipe, Win32 error 5`，退出码 `3221225794`，标记文件未生成，无 unrestricted 重试；`read-only` 在启动前拒绝。上游限制未变化，未放宽 ACL 或权限。
 - 回归：Linux x64（Node 24.22.3）隔离 HOME 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过。Windows x64 build 26100 选跑 8 个测试文件共 64 项，64 通过、0 失败、0 跳过，含真实 `dsh plugin add`/`--dump-config`/临时 `dsh web` 的 Typert Remote 会话创建与恢复、六模式与历史 ID、模型目录、设置读写、卸载回滚，以及真实 Cordis 生态、第三方工具与压缩器。两端均无线上推理，未使用真实凭证。
 - 仍待办：Desktop 安装与 GUI 六模式、设置页、模型目录、普通工具和卸载回退，需交互桌面；macOS、Android、Go Local/Remote 真机未验。未部署、未推送、未发布，未修改 dev-sg 生产运行时。
+
+## 2026-12-13 · Windows Optimized 改用上游 PowerShell，不再要求 Bash
+
+- 用户调整 Windows 目标：AGY Optimized 在 Windows 只要正常 PowerShell 可用，不再要求 MSYS2、Git Bash 或 `bash.exe` 在受限环境运行。Unix Bash、四个 DSH 原生编码预设、上游 `chat` 和冻结 E2 的条件保持不变。
+- 实现：Windows 正式 Optimized 的 MCP 工具面由 `bash` 换成 `pwsh`（其余 `edit`、`write` 和三个 job 工具不变）。新增 `src/dsh-native/windows-pwsh.mjs`，只组合上游 `dsh-subprocess-local`、`dsh-sandbox-local`、Session 服务、`dsh-sandbox-policy` 和 `dsh-pwsh-sandbox`；PowerShell 解析与执行全部由上游 `dsh-pwsh-local` 负责，没有把 PowerShell 命令翻译成 Bash，也没有复制执行框架。权限、ACL、超时、输出上限和取消语义取自上游执行器；`read-only` 仍在插件层拒绝，未放宽默认权限。删除仅 Windows Bash 使用的 `windows-bash.mjs`。
+- 提示词：Windows Optimized 的候选提示词把 shell 工具称为 `pwsh`，并说明使用 PowerShell 语法、原生 Windows 路径和 `$env:NAME`；Unix 仍为 Bash，E2 提示词未变。
+- dj-pc 实测：该账户没有 PowerShell 7，只有 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（5.1）。上游 `resolvePwshPath` 按设计回退到它，本轮即在该版本下验证，未安装或替换 PowerShell。默认 `workspace-write` 经 DSH Windows ACL 成功执行；含空格和中文的目录与文件可读写，中文输出正确，退出码 17 与 stderr 保留，`notifications/cancelled` 返回 `cancelled`，后台任务可列出、读取并取消。`read-only` 在启动执行器前拒绝。Windows PowerShell 5.1 读取无 BOM 的 UTF-8 文件仍需显式 `-Encoding utf8`，输出编码由上游执行器固定为 UTF-8。
+- 启动与加载：从 `powershell.exe` 作为父进程运行 `dsh --version`、`dsh plugin --profile web list`，并执行真实安装测试（pack → `plugin add` → `--dump-config` → 临时 `dsh web` 会话 → 卸载）。该账户 PATH 无 pnpm，测试进程用当前已安装 Desktop 自带的 pnpm 作为只读 shim；这是 CLI 插件安装的宿主前置条件，不是本插件新增依赖。
+- 回归：Linux x64 全量 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；Windows x64 选跑 8 个测试文件 64 项，64 通过、0 失败、0 跳过。未做线上模型调用，未使用真实凭证，未修改用户生产配置、认证、网络或配额，未部署、推送或发布。Desktop GUI 验收仍独立待办，本轮 Web 结果不代表 Desktop。

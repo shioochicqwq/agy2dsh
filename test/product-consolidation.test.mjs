@@ -83,7 +83,11 @@ test('optimized preview is a controlled prompt experiment; native and E2 overlay
   const e2 = resolveHarnessAcpOverlay('agy-optimized-e2', { cwd: '/project' })
   const preview = resolveHarnessAcpOverlay('agy-optimized-preview', { cwd: '/project' })
   assert.notEqual(preview.agentName, e2.agentName)
-  assert.deepEqual(preview.mcpTools, e2.mcpTools)
+  // Windows swaps the shell tool for PowerShell; every other platform and the
+  // frozen E2 arm keep the exact E2 roster.
+  assert.deepEqual(preview.mcpTools, process.platform === 'win32'
+    ? e2.mcpTools.map(t => (t === 'bash' ? 'pwsh' : t))
+    : e2.mcpTools)
   assert.equal(e2.acpMcpServers[0].args[2], 'e2')
   assert.equal(e2.acpMcpServers[0].env.some(e => e.name === 'AGY2DSH_HOST_ENTRY'), false)
   if (process.platform === 'win32') {
@@ -94,6 +98,9 @@ test('optimized preview is a controlled prompt experiment; native and E2 overlay
   } else assert.deepEqual(preview.acpMcpServers, e2.acpMcpServers)
   assert.match(e2.agentMarkdown, /Frozen Placeholder/)
   assert.match(preview.agentMarkdown, /## Verify the intended behavior/)
+  assert.match(preview.agentMarkdown, process.platform === 'win32'
+    ? /MCP pwsh tool for discovery/
+    : /MCP bash tool for discovery/)
   assert.match(preview.agentMarkdown, /## Work from evidence/)
   assert.ok(preview.agentMarkdown.length > e2.agentMarkdown.length)
   assert.ok(preview.agentMarkdown.length < 2400, 'candidate prompt budget, not a token/performance claim')

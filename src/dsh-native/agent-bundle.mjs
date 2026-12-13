@@ -27,10 +27,18 @@ import {
 
 import { OPTIMIZED_AGENT_NAME, renderOptimizedAgentMarkdown } from './optimized-preview.mjs'
 import { nodeRuntimeEnv } from '../node-runtime.mjs'
-import { windowsBashEnv } from './windows-bash.mjs'
+import { windowsPwshEnv } from './windows-pwsh.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MCP_HOST_SCRIPT = join(HERE, 'mcp-host.mjs')
+
+/**
+ * Windows AGY Optimized swaps the frozen E2 `bash` tool for DSH's native
+ * PowerShell tool. E2 itself keeps its frozen roster on every platform.
+ */
+export const WINDOWS_OPTIMIZED_MCP_TOOLS = Object.freeze(
+  FROZEN_E2_MCP_TOOLS.map((tool) => (tool === 'bash' ? 'pwsh' : tool)),
+)
 
 /** Reference tool rosters matching upstream DSH 0.3.0-rc.1 presets/*.patch.yml */
 export const DSH_NATIVE_TOOL_ROSTERS = Object.freeze({
@@ -113,8 +121,8 @@ export function resolveHarnessAcpOverlay(presetId, {
 
   if (preset.group === 'agy-optimized') {
     const serverName = FROZEN_E2_MCP_SERVER
-    const tools = [...FROZEN_E2_MCP_TOOLS]
     const mode = process.platform === 'win32' && !preset.frozenArm ? 'optimized' : 'e2'
+    const tools = [...(mode === 'optimized' ? WINDOWS_OPTIMIZED_MCP_TOOLS : FROZEN_E2_MCP_TOOLS)]
     return {
       presetId: preset.presetId,
       group: preset.group,
@@ -131,7 +139,7 @@ export function resolveHarnessAcpOverlay(presetId, {
           args: [MCP_HOST_SCRIPT, '--mode', mode, '--workspace', cwd],
           env: [
             ...nodeRuntimeEnv(),
-            ...(mode === 'optimized' ? windowsBashEnv() : []),
+            ...(mode === 'optimized' ? windowsPwshEnv() : []),
             { name: 'AGY2DSH_MODE', value: mode },
             { name: 'AGY2DSH_WORKSPACE', value: cwd },
             { name: 'DSH_PERMISSION_MODE', value: permissionPreset },

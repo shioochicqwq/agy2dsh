@@ -22,11 +22,11 @@ agy --version
 
 ### Windows 上的 AGY Optimized
 
-仅 `agy-optimized-preview` 的 MCP `bash` 使用下述查找规则。DSH 原生预设仍按宿主选择 PowerShell，AGY Native 和历史 E2 不变。
+仅 `agy-optimized-preview` 在 Windows 使用 PowerShell，工具名为 `pwsh`。它复用上游 `@deepseek-ai/dsh-pwsh-sandbox`（内含 `@deepseek-ai/dsh-pwsh-local` 与 `@deepseek-ai/dsh-sandbox-policy`）以及本机已安装的 PowerShell；不要求 MSYS2、Git Bash 或 `bash.exe`。DSH 原生四个编码预设仍按宿主使用 PowerShell 工具，AGY Native 和冻结 E2 不变。
 
-1. 在启动 DSH 的同一环境检查 `Get-Command bash.exe -All`。若只看到 System32 的 WSL 启动器，请确认 MSYS2 或 Git for Windows 的真实路径。MSYS2 UCRT64 通常使用安装根下的 `usr\bin\bash.exe`，`ucrt64.exe` 是终端启动器。Git for Windows 可选 `bin\bash.exe`。
-2. 可通过 `AGY2DSH_BASH` 指定绝对路径，例如在已确认安装根的 PowerShell 进程中执行 `$env:AGY2DSH_BASH = (Resolve-Path (Join-Path $env:MSYS2_ROOT 'usr\bin\bash.exe')).Path`。值可以含空格，不附带引号或参数。显式路径无效会报错。未指定时检查 `SHELL`、`MSYS2_ROOT`、PATH（含 `ucrt64\bin`、`mingw64\bin` 和 Git `cmd` 的相邻安装目录）和当前系统、用户的常见安装位置。不会安装程序或写入系统环境变量。
-3. 使用非登录 `bash -c`，命令从会话工作区启动。找到 MSYS2 的 `ucrt64\bin` 时保留已设置的 `MSYSTEM`，未设置则选择 `UCRT64`。真实 shell 可启动仍取决于权限和本机运行库。`workspace-write` 必须经过 DSH 的 Windows ACL 执行器，实测 `0.3.0-rc.1` 上 Git Bash 仍在创建信号管道时失败。`read-only` 拒绝执行。`danger-full-access` 无进程写隔离，插件不会切换到它重试。详见[真机结果](compatibility.md#windows-optimized)。
+1. 在启动 DSH 的同一环境确认 PowerShell 可用：`Get-Command pwsh.exe -All` 优先返回 PowerShell 7；没有 7 时，上游执行器按自身次序回退到 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（Windows PowerShell 5.1）。dj-pc 实测只有 5.1，插件不做替换或安装。
+2. 需要固定可执行文件时，可在启动 DSH 的环境中设置 `AGY2DSH_PWSH` 为绝对路径；未设置时完全由 DSH 的 `resolvePwshPath` 选择。插件不写系统环境变量、不安装程序。
+3. 每次调用都是新的 PowerShell 进程（`-NoLogo -NoProfile -NonInteractive -Command`），从会话工作区启动，路径使用原生 Windows 形式，环境变量用 `$env:NAME`。`workspace-write` 经过 DSH 的 Windows ACL 执行器；`read-only` 在插件层拒绝执行；`danger-full-access` 无进程写隔离，插件不会自动切换。超时、取消、输出上限和后台任务沿用 DSH 执行器。Windows PowerShell 5.1 读取无 BOM 的 UTF-8 文件仍需显式 `-Encoding utf8`，输出编码由执行器固定为 UTF-8。
 
 ### Desktop 前置检查
 

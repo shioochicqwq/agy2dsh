@@ -18,7 +18,7 @@ import {
 import { applyAtomicEdits, normalizeEditArgs } from '../src/dsh-native/pi-edit-tool.mjs'
 import { resolveHarnessAcpOverlay } from '../src/dsh-native/agent-bundle.mjs'
 import { createMcpToolServer } from '../src/dsh-native/mcp-host.mjs'
-import { resolveWindowsBash } from '../src/dsh-native/windows-bash.mjs'
+import { WINDOWS_OPTIMIZED_MCP_TOOLS } from '../src/dsh-native/agent-bundle.mjs'
 import { DSH_NATIVE_MODES } from '../src/harness-groups.mjs'
 
 test('stripDshHarnessIdentity removes ONLY exact leading DeepSeek Harness opener with no replacement', () => {
@@ -124,24 +124,30 @@ test('Pi edit[] port applies batch edits atomically with CRLF/BOM preservation a
   assert.throws(() => applyAtomicEdits('a\nb\n', [{ oldText: 'missing', newText: 'x' }]))
 })
 
-test('Windows Bash resolution respects configured UCRT64 and Git Bash, ignoring relative paths and WSL', () => {
-  const msys = 'D:\\Dev Tools\\msys64\\usr\\bin\\bash.exe'
-  const git = 'C:\\Program Files\\Git\\bin\\bash.exe'
-  const isFile = p => [git, msys].includes(p)
-  const PATH = 'C:\\Windows\\System32;D:\\Dev Tools\\msys64\\ucrt64\\bin;C:\\Program Files\\Git\\cmd'
-  assert.equal(resolveWindowsBash({ PATH }, isFile), msys)
-  assert.equal(resolveWindowsBash({ PATH, AGY2DSH_BASH: git }, isFile), git)
-  assert.equal(resolveWindowsBash({ PATH: 'C:\\Program Files\\Git\\cmd' }, isFile), git)
-  assert.equal(resolveWindowsBash({ SHELL: git }, isFile), git)
-  assert.throws(() => resolveWindowsBash({ PATH, AGY2DSH_BASH: 'missing' }, isFile), /absolute path/)
-  assert.throws(() => resolveWindowsBash({ PATH: '.;bin;C:\\Windows\\System32;C:\\Apps\\WindowsApps' }, () => true), /unavailable/)
+test('Windows Optimized advertises the DSH pwsh tool instead of bash', async () => {
+  assert.deepEqual(WINDOWS_OPTIMIZED_MCP_TOOLS, ['edit', 'write', 'pwsh', 'job_list', 'job_output', 'job_kill'])
+  const srv = createMcpToolServer({ mode: 'optimized', workspace: process.cwd(), permissionMode: 'workspace-write' })
+  const names = (await srv.handleRequest({ method: 'tools/list' })).tools.map(t => t.name)
+  assert.deepEqual(names, [...WINDOWS_OPTIMIZED_MCP_TOOLS])
+  assert.ok(!names.includes('bash'))
+  // The executor itself is Windows-only; other platforms report that instead of
+  // pretending to run PowerShell through a Unix shell.
+  if (process.platform !== 'win32') {
+    const res = await srv.handleRequest({ method: 'tools/call', id: 1, params: { name: 'pwsh',
+      arguments: { command: 'Get-Location', description: 'Check the workspace' } } })
+    assert.equal(res.isError, true)
+    assert.match(res.content[0].text, /only available on Windows/)
+  }
 })
 
-if (process.platform === 'win32' && process.env.AGY2DSH_BASH && process.env.DSH_INSTALL_DIR) {
-  test('Windows Optimized runs the configured Bash through DSH with explicit full access', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'agy2dsh Bash 中文-'))
-    const [spec] = resolveHarnessAcpOverlay('agy-optimized-preview', { cwd: dir, permissionPreset: 'danger-full-access' }).acpMcpServers
+if (process.platform === 'win32' && process.env.DSH_INSTALL_DIR) {
+  test('Windows Optimized runs pwsh through DSH under the default workspace-write policy', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy2dsh pwsh 中文-'))
+    const overlay = resolveHarnessAcpOverlay('agy-optimized-preview', { cwd: dir })
+    const [spec] = overlay.acpMcpServers
+    assert.equal(spec.args[2], 'optimized')
     const env = Object.fromEntries(spec.env.map(e => [e.name, e.value]))
+    assert.equal(env.DSH_PERMISSION_MODE, 'workspace-write')
     const restore = process.env.AGY2DSH_HOST_ENTRY
     process.env.AGY2DSH_HOST_ENTRY = env.AGY2DSH_HOST_ENTRY
     const server = createMcpToolServer({ mode: spec.args[2], workspace: dir, permissionMode: env.DSH_PERMISSION_MODE })
@@ -156,10 +162,41 @@ if (process.platform === 'win32' && process.env.AGY2DSH_BASH && process.env.DSH_
       assert.ok(!res.isError, res.content[0].text)
       return res.content[0].text
     }
-    writeFileSync(join(dir, 'sample 中文.txt'), '中文')
-    const result = await call('bash', { command: `cat 'sample 中文.txt'; echo error >&2; exit 17`, description: 'Check shell streams' })
-    assert.match(result, /^exit_code=17\n中文[\s\S]*\[stderr\]\s+error$/)
-    const { jobId } = JSON.parse(await call('bash', { command: 'sleep 20', background: true, description: 'Check job cancellation' }))
+
+    // Write/read inside the workspace, including a space and Chinese path.
+    await call('pwsh', { command: "New-Item -ItemType Directory -Force -Path 'sub dir' | Out-Null",
+      description: 'Create a directory with a space' })
+    await call('write', { path: 'sub dir/样例 文件.txt', content: '第一行' })
+    // Windows PowerShell 5.1 decodes an unprefixed UTF-8 file with the ANSI
+    // code page, so the read states its encoding explicitly.
+    assert.equal(await call('pwsh', { command: "Get-Content -LiteralPath 'sub dir/样例 文件.txt' -Raw -Encoding utf8",
+      description: 'Read the sample file' }), 'exit_code=0\n第一行')
+    await call('pwsh', { command: "Set-Content -LiteralPath 'sub dir/样例 输出.txt' -Value '中文输出' -Encoding utf8",
+      description: 'Write a file with PowerShell' })
+    assert.equal(await call('pwsh', { command: "Get-Content -LiteralPath 'sub dir/样例 输出.txt' -Raw -Encoding utf8",
+      description: 'Read the written file' }), 'exit_code=0\n中文输出')
+
+    // Exit code and stderr survive.
+    const failed = await call('pwsh', {
+      command: "[Console]::Error.WriteLine('boom'); Write-Output 'before'; exit 17",
+      description: 'Check exit status and streams',
+    })
+    assert.match(failed, /^exit_code=17\n/)
+    assert.match(failed, /before/)
+    assert.match(failed, /boom/)
+
+    // Foreground cancellation through notifications/cancelled.
+    const pending = server.handleRequest({ method: 'tools/call', id: 7, params: { name: 'pwsh', arguments: {
+      command: 'Start-Sleep -Seconds 60; Write-Output finished', description: 'Wait so the call can be cancelled' } } })
+    await new Promise(r => setTimeout(r, 1500))
+    await server.handleRequest({ method: 'notifications/cancelled', params: { requestId: 7 } })
+    const cancelled = await pending
+    assert.notEqual(cancelled.isError, true, JSON.stringify(cancelled))
+    assert.match(cancelled.content[0].text, /cancelled/)
+
+    // Background job listing and kill.
+    const { jobId } = JSON.parse(await call('pwsh', { command: 'Start-Sleep -Seconds 30; Write-Output done',
+      description: 'Run a background wait', run_in_background: true }))
     assert.equal(JSON.parse(await call('job_list', {}))[0].id, jobId)
     await call('job_kill', { jobId })
     assert.equal(JSON.parse(await call('job_output', { jobId })).running, false)
@@ -215,11 +252,14 @@ test('MCP host executes Pi edit[] and write with zero observation tax (no prior 
       assert.match(result.content[0].text, /requires \/bin\/bash/)
       const preview = createMcpToolServer({ mode: 'optimized', workspace: dir, permissionMode: 'read-only' })
       const blocked = await preview.handleRequest({ method: 'tools/call', params: {
-        name: 'bash', arguments: { command: 'echo test', description: 'Check read-only behavior' },
+        name: 'pwsh', arguments: { command: 'Get-Location', description: 'Check read-only behavior' },
       } })
       assert.equal(blocked.isError, true)
       assert.match(blocked.content[0].text, /blocked in read-only/)
-      assert.deepEqual(preview.tools.map(t => t.name), shell.tools.map(t => t.name))
+      const previewTools = preview.tools.map(t => t.name)
+      assert.ok(previewTools.includes('pwsh'))
+      assert.ok(!previewTools.includes('bash'))
+      assert.deepEqual(previewTools.slice().sort(), [...WINDOWS_OPTIMIZED_MCP_TOOLS].sort())
     }
 
     // AGY Native overlay returns null (no MCP override)

@@ -7,7 +7,7 @@
 | 组合 | 证据 | 适用边界 |
 |---|---|---|
 | Linux x64 · Node 24.22.3 · DSH `0.3.0-rc.1` CLI/Web | 实测 CLI、临时 Web、真实 Cordis 服务与第三方工具/压缩器、原版 AGY 1.5.28 和受管 1.5.30 初始化 | 六模式以 Web 组合为准。图形浏览器渲染和 1.5.30 登录后推理未验 |
-| Windows x64 build 26100 · Node 26.13.1 · DSH `0.3.0-rc.1` npm CLI/Web | 真机实测 npm `.cmd`、pnpm、临时 Web、嵌套依赖、命名管道、SQLite、MCP 与 AGY 1.5.30 初始化 | [Optimized 的 Git Bash](#windows-optimized) 仅显式无隔离对照通过，默认权限下启动失败。历史 E2 的 Bash 仍不可用。未验 Windows ARM64 或登录后会话 |
+| Windows x64 build 26100 · Node 26.13.1 · DSH `0.3.0-rc.1` npm CLI/Web | 真机实测 npm `.cmd`、pnpm、临时 Web、嵌套依赖、命名管道、SQLite、MCP 与 AGY 1.5.30 初始化；[Optimized 的 PowerShell](#windows-optimized) 在默认 `workspace-write` 下读写、取消和后台任务通过 | 仅 Windows PowerShell 5.1 可用，无 PowerShell 7；历史 E2 的 Bash 仍不可用。未验 Windows ARM64 或登录后会话 |
 | CLI 的 `headless`、`sdk`、`sdk-minimal`、`acp` | Linux 实测默认组合均无四个 Web 预设。headless 实测能安装和移除，但有四条缺失行告警 | 不支持作为完整六模式宿主。`tui` 在该安装中无随附模板。DSH 的 `acp` profile 与插件启动的 `agy acp` 是不同入口 |
 | Windows 正式 DSH Desktop | [实机核对](#windows-desktop) 已运行的签名应用、内置 DSH 0.2.2-rc.3、Electron 44.7.0、Node 24.21.0；`0.3.0-rc.1` 安装包已核对签名与哈希但未安装 | 非交互 SSH 无可用 GUI 通道确认无在途任务，未替换。插件安装、加载、GUI、工具和回退均未验 |
 | macOS | 静态审查，查到 `darwin_arm64` manifest | 检查 GUI 的 PATH、可执行权限、`tar`、Unix 套接字和回环。未做 Apple Silicon 或 Intel 实测 |
@@ -17,15 +17,17 @@
 
 ## Windows Optimized
 
-dj-pc 的 SSH 环境中未找到已安装的 MSYS2、`ucrt64.exe` 或 PATH 中的 Bash。在另一用户安装位置找到 Git for Windows 2.56.1 的 `bin\bash.exe`，签名有效。只为测试进程显式指定该路径，实测 Bash 5.3.15。MSYS2 UCRT64 的路径选择有合成测试，实际启动未验。[配置方法](install.md#windows-上的-agy-optimized)。
+Windows 正式 AGY Optimized 改用 DSH 原生 PowerShell 执行器，不再依赖 MSYS2、Git Bash 或 `bash.exe`。工具声明为 `pwsh`，使用 PowerShell 方言与原生路径；冻结 E2 仍保留其 `bash` 声明和原有条件。
 
-| 权限与入口 | 结果 |
+dj-pc 上只安装了 Windows PowerShell 5.1（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`），没有 PowerShell 7。上游 `resolvePwshPath` 把它作为最后回退，本轮实测即走该回退；没有安装或替换任何 PowerShell。
+
+| 权限与操作 | 结果 |
 |---|---|
-| `workspace-write` | DSH `0.3.0-rc.1` 的 `windows-acl` 提供部分写限制，不限制读取和网络。Git Bash 的 `bin` 和 `usr\bin` 入口均报 `couldn't create signal pipe, Win32 error 5`，退出码 `3221225794`。命令未执行，未回退到无隔离执行 |
-| `read-only` | MCP 在启动前拒绝 Bash。AGY 的只读会话仍要求外部 bubblewrap，Windows 未提供这项能力 |
-| 单独的 `danger-full-access` 测试 | 无进程写隔离。通过实际生成的 MCP stdio 配置执行 `initialize`、`tools/list`、`write`、`edit`、`bash`、`job_list`、`job_output` 和 `job_kill`。中文空格工作区内 `pwd -W` 正确，`cat 'demo 文.txt'` 读回 `blue`，中文、stderr 和 `exit 17` 均如预期。前台超时、`notifications/cancelled`、后台取消后各检查一个 Node 子进程，三者均退出。随后 `echo recovered` 返回 0 |
+| `workspace-write`（默认） | 经 DSH `windows-acl` 执行器成功运行 `pwsh -Command`：读写工作区内含空格和中文的目录/文件，中文输出正确，退出码 17 与 stderr 同时保留。`notifications/cancelled` 中止前台命令并返回 `cancelled`；后台任务可列出、读取并取消。读和网络仍不受 ACL 限制 |
+| `read-only` | 插件在启动执行器前拒绝 `pwsh`。上游在只读下会使用 ConstrainedLanguage，但 AGY MCP 路径不提供 DSH 的升级审批面，因此不放宽 |
+| `danger-full-access` | 上游执行器按该模式跳过进程写隔离；仅用于显式对照，插件不会自动切换 |
 
-以上覆盖 MCP 与 DSH shell 的实际执行，不含登录后的 AGY 模型调度或 Desktop 操作。仅 Windows 正式 Optimized 使用独立的 MCP 启动模式，工具名单保留原六项。E2 启动参数、提示词和工具条件不变。进程树清理依赖 DSH 子进程服务，Job Object 本身不提供文件隔离。
+以上覆盖 MCP 与 DSH shell 的实际执行，不含登录后的 AGY 模型调度或 Desktop 操作。E2 启动参数、提示词和工具条件不变。进程树清理依赖 DSH 子进程服务，Job Object 本身不提供文件隔离。历史上 Git Bash 在 ACL 下的 `Win32 error 5` 不再作为产品路径或验收门槛。
 
 ## Windows Desktop
 

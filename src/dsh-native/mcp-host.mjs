@@ -10,7 +10,7 @@
  *     DSH Native tool surface with Pi `edits[]` (on standard/ptc/cordis; NOT minimal),
  *     no observation tax, and Standard-only `discover_tools` progressive disclosure.
  *
- * Windows `optimized` uses the host's DSH shell providers. JSON-RPC 2.0 MCP over stdio
+ * Windows `optimized` uses the host's DSH PowerShell executor. JSON-RPC 2.0 MCP over stdio
  * (newline-delimited JSON, MCP protocolVersion 2024-11-05 / 2025-03-26).
  */
 import { spawn } from 'node:child_process'
@@ -21,8 +21,8 @@ import { StringDecoder } from 'node:string_decoder'
 import { applyAtomicEdits, normalizeEditArgs } from './pi-edit-tool.mjs'
 import { atomicWriteText, withFileMutationQueue } from './utils.mjs'
 import { createProgressiveDisclosureController } from './progressive-tools.mjs'
-import { DSH_NATIVE_TOOL_ROSTERS } from './agent-bundle.mjs'
-import { openWindowsBash } from './windows-bash.mjs'
+import { DSH_NATIVE_TOOL_ROSTERS, WINDOWS_OPTIMIZED_MCP_TOOLS } from './agent-bundle.mjs'
+import { openWindowsPwsh } from './windows-pwsh.mjs'
 import { FROZEN_E2_MCP_TOOLS } from '../e2/frozen-e2.mjs'
 
 function parseCli(argv) {
@@ -58,7 +58,9 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
   const pending = new Map()
   let shell
   const dshMode = mode.startsWith('dsh-') ? mode.slice(4) : null
-  const allowedSet = new Set(mode === 'e2' || windowsPreview ? FROZEN_E2_MCP_TOOLS : (DSH_NATIVE_TOOL_ROSTERS[dshMode] ?? DSH_NATIVE_TOOL_ROSTERS.standard))
+  const allowedSet = new Set(mode === 'optimized' ? WINDOWS_OPTIMIZED_MCP_TOOLS
+    : mode === 'e2' ? FROZEN_E2_MCP_TOOLS
+      : (DSH_NATIVE_TOOL_ROSTERS[dshMode] ?? DSH_NATIVE_TOOL_ROSTERS.standard))
 
   const allToolDefs = [
     {
@@ -158,25 +160,6 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
           throw new Error('bash execution blocked in read-only mode')
         }
         const timeoutMs = Number(args.timeoutMs) || 60_000
-        if (windowsPreview) {
-          shell ??= openWindowsBash(workspace, permissionMode)
-          const command = String(args.command)
-          const background = args.background === true
-          const runtime = await shell
-          signal?.throwIfAborted()
-          const execution = await runtime.execute({ command, timeoutMs, signal, onExpiry: background ? 'none' : 'kill' })
-          if (background) {
-            const id = `job-${nextJobId++}`
-            const job = { id, command, running: true, exitCode: null, output: '', execution }
-            jobs.set(id, job)
-            execution.done.then(() => { job.running = false; job.exitCode = execution.exitCode })
-            return JSON.stringify({ jobId: id, status: 'running' })
-          }
-          const result = await execution.result()
-          const reason = result.timedOut ? 'timed out' : result.aborted ? 'cancelled' : ''
-          const output = execution.readOutput().delta
-          return [`exit_code=${reason ? -1 : result.exitCode ?? -1}`, reason, output].filter(Boolean).join('\n').trim()
-        }
         // Report an unavailable Bash as a tool error without crashing the MCP worker.
         if (process.platform === 'win32') throw new Error('This tool requires /bin/bash on a Unix host')
         const child = spawn('/bin/bash', ['-lc', String(args.command)], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -203,6 +186,49 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
             resolve(`exit_code=${code ?? -1}\n${out}`.trim())
           })
         })
+      },
+    },
+    {
+      name: 'pwsh',
+      description: 'Execute a PowerShell command (`pwsh -Command`) in the workspace and return its stdout/stderr. '
+        + 'Paths use native Windows form (`C:\\...`); read environment variables with `$env:NAME`. '
+        + 'Each call runs in a fresh process; provide `description` before `command`. '
+        + 'A force-killed command settles as exit code 1 without a signal marker, so treat it as an interruption, not a command failure. '
+        + 'Long output is truncated to its tail.',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['command', 'description'],
+        properties: {
+          command: { type: 'string', description: 'The PowerShell command to execute.' },
+          description: { type: 'string', description: 'Clear, concise description of what this command does in active voice, 5-10 words.' },
+          timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
+          run_in_background: { type: 'boolean', description: 'Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies.' },
+        },
+      },
+      async handler(args, signal) {
+        if (!windowsPreview) throw new Error('This tool is only available on Windows')
+        if (permissionMode === 'read-only') {
+          throw new Error('pwsh execution blocked in read-only mode')
+        }
+        const command = String(args.command)
+        const background = args.run_in_background === true
+        const timeoutMs = Number(args.timeoutMs) || 60_000
+        shell ??= openWindowsPwsh(workspace, permissionMode)
+        const runtime = await shell
+        signal?.throwIfAborted()
+        const execution = await runtime.execute({ command, timeoutMs, signal, onExpiry: background ? 'none' : 'kill' })
+        if (background) {
+          const id = `job-${nextJobId++}`
+          const job = { id, command, running: true, exitCode: null, output: '', execution }
+          jobs.set(id, job)
+          execution.done.then(() => { job.running = false; job.exitCode = execution.exitCode })
+          return JSON.stringify({ jobId: id, status: 'running' })
+        }
+        const result = await execution.result()
+        const reason = result.timedOut ? 'timed out' : result.aborted ? 'cancelled' : ''
+        const output = execution.readOutput().delta
+        return [`exit_code=${reason ? -1 : result.exitCode ?? -1}`, reason, output].filter(Boolean).join('\n').trim()
       },
     },
     {
@@ -331,7 +357,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
       if (!tool) {
         return { isError: true, content: [{ type: 'text', text: `Unknown tool: ${msg.params?.name}` }] }
       }
-      const controller = windowsPreview && tool.name === 'bash' ? new AbortController() : null
+      const controller = windowsPreview && tool.name === 'pwsh' ? new AbortController() : null
       if (controller) pending.set(msg.id, controller)
       try {
         const text = await tool.handler(msg.params?.arguments ?? {}, controller?.signal)
@@ -386,7 +412,7 @@ if (import.meta.main) {
         continue
       }
       // A cancellation can arrive in the same stdin chunk as its command.
-      if (mode === 'optimized' && msg.method === 'tools/call' && msg.params?.name === 'bash') void respond(msg)
+      if (mode === 'optimized' && msg.method === 'tools/call' && msg.params?.name === 'pwsh') void respond(msg)
       else await respond(msg)
     }
   })
