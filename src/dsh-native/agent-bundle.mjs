@@ -27,6 +27,7 @@ import {
 
 import { OPTIMIZED_AGENT_NAME, renderOptimizedAgentMarkdown } from './optimized-preview.mjs'
 import { nodeRuntimeEnv } from '../node-runtime.mjs'
+import { windowsBashEnv } from './windows-bash.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MCP_HOST_SCRIPT = join(HERE, 'mcp-host.mjs')
@@ -113,6 +114,7 @@ export function resolveHarnessAcpOverlay(presetId, {
   if (preset.group === 'agy-optimized') {
     const serverName = FROZEN_E2_MCP_SERVER
     const tools = [...FROZEN_E2_MCP_TOOLS]
+    const mode = process.platform === 'win32' && !preset.frozenArm ? 'optimized' : 'e2'
     return {
       presetId: preset.presetId,
       group: preset.group,
@@ -126,10 +128,11 @@ export function resolveHarnessAcpOverlay(presetId, {
         {
           name: serverName,
           command: nodeBin,
-          args: [MCP_HOST_SCRIPT, '--mode', 'e2', '--workspace', cwd],
+          args: [MCP_HOST_SCRIPT, '--mode', mode, '--workspace', cwd],
           env: [
             ...nodeRuntimeEnv(),
-            { name: 'AGY2DSH_MODE', value: 'e2' },
+            ...(mode === 'optimized' ? windowsBashEnv() : []),
+            { name: 'AGY2DSH_MODE', value: mode },
             { name: 'AGY2DSH_WORKSPACE', value: cwd },
             { name: 'DSH_PERMISSION_MODE', value: permissionPreset },
             ...(dshHome ? [{ name: 'DSH_HOME', value: dshHome }] : []),

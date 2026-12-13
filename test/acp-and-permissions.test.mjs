@@ -678,6 +678,20 @@ test('native launch resolves the host sandbox and rejects stale or out-of-sessio
   assert.deepEqual(agent._resolveLaunchPolicy().sandbox.extraWritable, ['/extra'])
   hostMode = 'danger-full-access'
   assert.equal(agent._resolveLaunchPolicy().mode, 'workspace-write', 'combined full-filesystem + ask does not become no-ask')
+  if (process.platform === 'win32') {
+    const preview = new AgyAcpAgent({
+      ctx: { get: name => services[name] }, session, presetId: 'agy-optimized-preview',
+      config: normalizeConfig({ acp: { executable: 'mock-agy', geminiDir: dir } }),
+      stateStore: new AgyStateStore(join(dir, 'preview-state')),
+    })
+    const mode = () => preview._buildOverlay(preview._resolveLaunchPolicy()).acpMcpServers[0].env
+      .find(e => e.name === 'DSH_PERMISSION_MODE').value
+    assert.equal(mode(), 'workspace-write')
+    services.approval.effectivePolicy = () => 'never'
+    assert.equal(mode(), 'danger-full-access')
+    services.approval.effectivePolicy = () => 'ask'
+    await preview.dispose()
+  }
   hostMode = 'read-only'
   assert.throws(() => agent._resolveLaunchPolicy(), /requires a configured OS sandbox/)
   agent.nativeId = 'selected-native'

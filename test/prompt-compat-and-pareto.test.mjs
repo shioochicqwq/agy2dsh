@@ -18,6 +18,7 @@ import {
 import { applyAtomicEdits, normalizeEditArgs } from '../src/dsh-native/pi-edit-tool.mjs'
 import { resolveHarnessAcpOverlay } from '../src/dsh-native/agent-bundle.mjs'
 import { createMcpToolServer } from '../src/dsh-native/mcp-host.mjs'
+import { resolveWindowsBash } from '../src/dsh-native/windows-bash.mjs'
 import { DSH_NATIVE_MODES } from '../src/harness-groups.mjs'
 
 test('stripDshHarnessIdentity removes ONLY exact leading DeepSeek Harness opener with no replacement', () => {
@@ -123,6 +124,48 @@ test('Pi edit[] port applies batch edits atomically with CRLF/BOM preservation a
   assert.throws(() => applyAtomicEdits('a\nb\n', [{ oldText: 'missing', newText: 'x' }]))
 })
 
+test('Windows Bash resolution respects configured UCRT64 and Git Bash, ignoring relative paths and WSL', () => {
+  const msys = 'D:\\Dev Tools\\msys64\\usr\\bin\\bash.exe'
+  const git = 'C:\\Program Files\\Git\\bin\\bash.exe'
+  const isFile = p => [git, msys].includes(p)
+  const PATH = 'C:\\Windows\\System32;D:\\Dev Tools\\msys64\\ucrt64\\bin;C:\\Program Files\\Git\\cmd'
+  assert.equal(resolveWindowsBash({ PATH }, isFile), msys)
+  assert.equal(resolveWindowsBash({ PATH, AGY2DSH_BASH: git }, isFile), git)
+  assert.equal(resolveWindowsBash({ PATH: 'C:\\Program Files\\Git\\cmd' }, isFile), git)
+  assert.equal(resolveWindowsBash({ SHELL: git }, isFile), git)
+  assert.throws(() => resolveWindowsBash({ PATH, AGY2DSH_BASH: 'missing' }, isFile), /absolute path/)
+  assert.throws(() => resolveWindowsBash({ PATH: '.;bin;C:\\Windows\\System32;C:\\Apps\\WindowsApps' }, () => true), /unavailable/)
+})
+
+if (process.platform === 'win32' && process.env.AGY2DSH_BASH && process.env.DSH_INSTALL_DIR) {
+  test('Windows Optimized runs the configured Bash through DSH with explicit full access', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy2dsh Bash 中文-'))
+    const [spec] = resolveHarnessAcpOverlay('agy-optimized-preview', { cwd: dir, permissionPreset: 'danger-full-access' }).acpMcpServers
+    const env = Object.fromEntries(spec.env.map(e => [e.name, e.value]))
+    const restore = process.env.AGY2DSH_HOST_ENTRY
+    process.env.AGY2DSH_HOST_ENTRY = env.AGY2DSH_HOST_ENTRY
+    const server = createMcpToolServer({ mode: spec.args[2], workspace: dir, permissionMode: env.DSH_PERMISSION_MODE })
+    t.after(async () => {
+      if (restore === undefined) delete process.env.AGY2DSH_HOST_ENTRY
+      else process.env.AGY2DSH_HOST_ENTRY = restore
+      await server.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const call = async (name, args) => {
+      const res = await server.handleRequest({ method: 'tools/call', id: 1, params: { name, arguments: args } })
+      assert.ok(!res.isError, res.content[0].text)
+      return res.content[0].text
+    }
+    writeFileSync(join(dir, 'sample 中文.txt'), '中文')
+    const result = await call('bash', { command: `cat 'sample 中文.txt'; echo error >&2; exit 17`, description: 'Check shell streams' })
+    assert.match(result, /^exit_code=17\n中文[\s\S]*\[stderr\]\s+error$/)
+    const { jobId } = JSON.parse(await call('bash', { command: 'sleep 20', background: true, description: 'Check job cancellation' }))
+    assert.equal(JSON.parse(await call('job_list', {}))[0].id, jobId)
+    await call('job_kill', { jobId })
+    assert.equal(JSON.parse(await call('job_output', { jobId })).running, false)
+  })
+}
+
 test('MCP host executes Pi edit[] and write with zero observation tax (no prior read required)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy2dsh MCP 中文-'))
   try {
@@ -170,6 +213,13 @@ test('MCP host executes Pi edit[] and write with zero observation tax (no prior 
       } })
       assert.equal(result.isError, true)
       assert.match(result.content[0].text, /requires \/bin\/bash/)
+      const preview = createMcpToolServer({ mode: 'optimized', workspace: dir, permissionMode: 'read-only' })
+      const blocked = await preview.handleRequest({ method: 'tools/call', params: {
+        name: 'bash', arguments: { command: 'echo test', description: 'Check read-only behavior' },
+      } })
+      assert.equal(blocked.isError, true)
+      assert.match(blocked.content[0].text, /blocked in read-only/)
+      assert.deepEqual(preview.tools.map(t => t.name), shell.tools.map(t => t.name))
     }
 
     // AGY Native overlay returns null (no MCP override)

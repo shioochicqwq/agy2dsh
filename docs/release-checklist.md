@@ -15,5 +15,6 @@
 - [ ] 开启编码工具后目录有六个正式项，关闭后符合上游规则。历史四个 `agy-dsh-*` 及 E2 可恢复，不重新出现在新建目录。RCM 独立核对，不由插件写配置。
 - [ ] 检查 Pi 批量编辑、Minimal 原生行为、第三方 edit 互斥、Standard 延迟工具、显式披露、第三方预设及压缩器、失败后无重复摘要、分支恢复和图片回放。
 - [ ] 在声明支持的平台检查 `initialize`、stdio 退出、MCP、附件读回和含空格路径。若要声明新版 AGY 登录后可用，需另行在获准的测试账户验证 `session/new`、工具刷新、恢复、取消和附件。空白目录收到 `agy-auth-required` 仅记录为认证边界。
-- [ ] 若要扩大支持声明，补 Desktop 打包运行时、macOS、Termux、Go Local/PRoot 和 Go Remote 真机验收。参照 [Local](research/dsh-go-local.md) 和 [Remote](research/dsh-go-remote.md) 的各自清单。保留 Windows Bash 和非 Linux 外部隔离限制。
+- [ ] Windows Optimized 仍缺 MSYS2 UCRT64 实测和默认 `workspace-write` 下成功的 Bash 执行。Git Bash 的无隔离测试仅作对照。保留非 Linux 外部隔离限制。
+- [ ] 若要扩大支持声明，补匹配版本的 [Desktop 独立 profile 和 GUI](compatibility.md#windows-desktop)、macOS、Termux、Go Local/PRoot 和 Go Remote 真机验收。参照 [Local](research/dsh-go-local.md) 和 [Remote](research/dsh-go-remote.md) 的各自清单。
 - [ ] 发布前由维护者确认版本、回退包和发布范围。测试通过不触发部署、推送、合并或发布。

@@ -491,12 +491,14 @@ export class AgyAcpAgent {
     return antigravityIdentityFor({ ...selection, enabled: this.config.prompt.identity.enabled }) ?? ''
   }
 
-  _buildOverlay(cwd = this.cwd) {
+  _buildOverlay({ cwd, mode }) {
     const selected = this._activeTurn?.selectedModel ?? this._selectedModel
     const overlay = resolveHarnessAcpOverlay(this.policy.presetId, {
       cwd,
       dshHome: process.env.DSH_HOME,
-      permissionPreset: this.policy.permissionPreset,
+      // Use the effective launch mode, including the host's approval constraints.
+      permissionPreset: process.platform === 'win32' && this.policy.presetId === 'agy-optimized-preview'
+        ? mode : this.policy.permissionPreset,
       model: selected.model,
       optimizedIdentity: this._previewIdentityFor(selected),
     })
@@ -521,7 +523,7 @@ export class AgyAcpAgent {
     const executable = patched
       ? await verifyNativeCheckpointBinary(patched, { executable: this.config.acp.executable, signal: this.activeAbort?.signal })
       : await this._resolveExecutable()
-    const overlay = this._buildOverlay(launch.cwd)
+    const overlay = this._buildOverlay(launch)
     // Best-effort hint; AGY may still compact internally on ACP.
     const extraEnv = {
       ...(this.policy.compactor.enabled && this.policy.compactor.nativeAutoCompactOverride
@@ -1073,7 +1075,7 @@ export class AgyAcpAgent {
       }
       const prepareCandidate = async () => {
         const binding = this.launchPolicy
-        const overlay = this._buildOverlay(binding.cwd)
+        const overlay = this._buildOverlay(binding)
         const create = conn.request('session/new', { cwd: binding.cwd, mcpServers: overlay?.acpMcpServers ?? [] }, overlapped ? null : 3_000)
         const candidate = overlapped ? await waitForHandoff(create, 3_000, signal) : await create
         if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) throw new Error('AGY did not create a distinct continuation session')
@@ -1750,7 +1752,7 @@ export class AgyAcpAgent {
       // Validate the full retained surface and attachments before committing a binding.
       await nativeReplayPrompt(this.session.deriveMessages(), null, this._imageResolver(signal))
       const cwd = this.launchPolicy.cwd
-      const overlay = this._buildOverlay(cwd)
+      const overlay = this._buildOverlay(this.launchPolicy)
       const candidate = await conn.request('session/new', {
         cwd,
         mcpServers: overlay?.acpMcpServers ?? [],

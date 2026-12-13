@@ -10,7 +10,7 @@
  *     DSH Native tool surface with Pi `edits[]` (on standard/ptc/cordis; NOT minimal),
  *     no observation tax, and Standard-only `discover_tools` progressive disclosure.
  *
- * Zero external runtime dependencies — speaks standard JSON-RPC 2.0 MCP over stdio
+ * Windows `optimized` uses the host's DSH shell providers. JSON-RPC 2.0 MCP over stdio
  * (newline-delimited JSON, MCP protocolVersion 2024-11-05 / 2025-03-26).
  */
 import { spawn } from 'node:child_process'
@@ -22,6 +22,7 @@ import { applyAtomicEdits, normalizeEditArgs } from './pi-edit-tool.mjs'
 import { atomicWriteText, withFileMutationQueue } from './utils.mjs'
 import { createProgressiveDisclosureController } from './progressive-tools.mjs'
 import { DSH_NATIVE_TOOL_ROSTERS } from './agent-bundle.mjs'
+import { openWindowsBash } from './windows-bash.mjs'
 import { FROZEN_E2_MCP_TOOLS } from '../e2/frozen-e2.mjs'
 
 function parseCli(argv) {
@@ -53,9 +54,11 @@ function resolveInWorkspace(workspace, targetPath, permissionMode) {
 export function createMcpToolServer({ mode, workspace, permissionMode = process.env.DSH_PERMISSION_MODE || 'workspace-write' }) {
   const jobs = new Map()
   let nextJobId = 1
-  const isE2 = mode === 'e2'
+  const windowsPreview = process.platform === 'win32' && mode === 'optimized'
+  const pending = new Map()
+  let shell
   const dshMode = mode.startsWith('dsh-') ? mode.slice(4) : null
-  const allowedSet = new Set(isE2 ? FROZEN_E2_MCP_TOOLS : (DSH_NATIVE_TOOL_ROSTERS[dshMode] ?? DSH_NATIVE_TOOL_ROSTERS.standard))
+  const allowedSet = new Set(mode === 'e2' || windowsPreview ? FROZEN_E2_MCP_TOOLS : (DSH_NATIVE_TOOL_ROSTERS[dshMode] ?? DSH_NATIVE_TOOL_ROSTERS.standard))
 
   const allToolDefs = [
     {
@@ -150,11 +153,30 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
           background: { type: 'boolean' },
         },
       },
-      async handler(args) {
+      async handler(args, signal) {
         if (permissionMode === 'read-only') {
           throw new Error('bash execution blocked in read-only mode')
         }
         const timeoutMs = Number(args.timeoutMs) || 60_000
+        if (windowsPreview) {
+          shell ??= openWindowsBash(workspace, permissionMode)
+          const command = String(args.command)
+          const background = args.background === true
+          const runtime = await shell
+          signal?.throwIfAborted()
+          const execution = await runtime.execute({ command, timeoutMs, signal, onExpiry: background ? 'none' : 'kill' })
+          if (background) {
+            const id = `job-${nextJobId++}`
+            const job = { id, command, running: true, exitCode: null, output: '', execution }
+            jobs.set(id, job)
+            execution.done.then(() => { job.running = false; job.exitCode = execution.exitCode })
+            return JSON.stringify({ jobId: id, status: 'running' })
+          }
+          const result = await execution.result()
+          const reason = result.timedOut ? 'timed out' : result.aborted ? 'cancelled' : ''
+          const output = execution.readOutput().delta
+          return [`exit_code=${reason ? -1 : result.exitCode ?? -1}`, reason, output].filter(Boolean).join('\n').trim()
+        }
         // Report an unavailable Bash as a tool error without crashing the MCP worker.
         if (process.platform === 'win32') throw new Error('This tool requires /bin/bash on a Unix host')
         const child = spawn('/bin/bash', ['-lc', String(args.command)], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -219,6 +241,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
       async handler(args) {
         const job = jobs.get(args.jobId)
         if (!job) throw new Error(`unknown jobId: ${args.jobId}`)
+        if (job.execution) job.output = (job.output + job.execution.readOutput().delta).slice(-65536)
         return JSON.stringify({ id: job.id, running: job.running, exitCode: job.exitCode, output: job.output })
       },
     },
@@ -234,6 +257,11 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
       async handler(args) {
         const job = jobs.get(args.jobId)
         if (!job) throw new Error(`unknown jobId: ${args.jobId}`)
+        if (job.execution) {
+          const killed = job.execution.kill()
+          await job.execution.done
+          return killed ? `Stopped ${job.id}.` : `${job.id} already finished.`
+        }
         job.child.kill('SIGTERM')
         return `Sent SIGTERM to ${job.id}.`
       },
@@ -282,6 +310,10 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
   const byName = new Map(activeDefs.map((t) => [t.name, t]))
 
   async function handleRequest(msg) {
+    if (windowsPreview && msg.method === 'notifications/cancelled') {
+      pending.get(msg.params?.requestId)?.abort()
+      return
+    }
     if (msg.method === 'initialize') {
       return {
         protocolVersion: msg.params?.protocolVersion || '2024-11-05',
@@ -299,23 +331,45 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
       if (!tool) {
         return { isError: true, content: [{ type: 'text', text: `Unknown tool: ${msg.params?.name}` }] }
       }
+      const controller = windowsPreview && tool.name === 'bash' ? new AbortController() : null
+      if (controller) pending.set(msg.id, controller)
       try {
-        const text = await tool.handler(msg.params?.arguments ?? {})
+        const text = await tool.handler(msg.params?.arguments ?? {}, controller?.signal)
         return { content: [{ type: 'text', text: String(text) }] }
       } catch (err) {
         return { isError: true, content: [{ type: 'text', text: err?.message ?? String(err) }] }
+      } finally {
+        if (controller) pending.delete(msg.id)
       }
     }
     if (msg.method === 'notifications/initialized') return undefined
     throw Object.assign(new Error(`Method not found: ${msg.method}`), { code: -32601 })
   }
 
-  return { handleRequest, tools: activeDefs, progressive }
+  async function close() {
+    for (const controller of pending.values()) controller.abort()
+    const runtime = await shell?.catch(() => null)
+    await runtime?.close()
+  }
+  return { handleRequest, tools: activeDefs, progressive, close }
 }
 
 if (import.meta.main) {
   const { mode, workspace } = parseCli(process.argv.slice(2))
   const server = createMcpToolServer({ mode, workspace })
+  if (mode === 'optimized') process.stdin.once('end', () => server.close().catch(() => { process.exitCode = 1 }))
+  async function respond(msg) {
+    try {
+      const result = await server.handleRequest(msg)
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n')
+    } catch (err) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: err?.code ?? -32000, message: err?.message ?? String(err) },
+      }) + '\n')
+    }
+  }
   const decoder = new StringDecoder('utf8')
   let buf = ''
   process.stdin.on('data', async (chunk) => {
@@ -331,16 +385,9 @@ if (import.meta.main) {
         await server.handleRequest(msg).catch(() => {})
         continue
       }
-      try {
-        const result = await server.handleRequest(msg)
-        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n')
-      } catch (err) {
-        process.stdout.write(JSON.stringify({
-          jsonrpc: '2.0',
-          id: msg.id,
-          error: { code: err?.code ?? -32000, message: err?.message ?? String(err) },
-        }) + '\n')
-      }
+      // A cancellation can arrive in the same stdin chunk as its command.
+      if (mode === 'optimized' && msg.method === 'tools/call' && msg.params?.name === 'bash') void respond(msg)
+      else await respond(msg)
     }
   })
 }

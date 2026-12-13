@@ -6,7 +6,7 @@
 
 - **版本钉死**：仅面向 **`@deepseek-ai/dsh@0.2.3-alpha.3`**（不提供跨版本抽象层）。
 - **运行条件**：Node `^24.22.3 || >=26.13.1`，需 `node:sqlite`、子进程、stdio 和本机回环。无额外 npm 运行时依赖。CLI 插件安装需要 pnpm，推理需要 AGY。卸载保留会话和受管二进制。
-- **实测边界**：Linux x64、Windows x64 已测 DSH 组合和 AGY 1.5.30 的 ACP 初始化。空白目录新建真实会话需要登录。Windows 上 Optimized 的 Bash 工具不可用。Desktop、macOS、Android 和 DSH Go 真机待验。
+- **实测边界**：Linux x64、Windows x64 已测 DSH 组合和 AGY 1.5.30 的 ACP 初始化。空白目录新建真实会话需要登录。Windows Optimized 的 Git Bash 仅在显式无隔离测试中通过，默认 `workspace-write` 实测启动失败，不自动放宽权限。[配置与限制](docs/install.md#windows-上的-agy-optimized)。现有 Desktop 版本不匹配，GUI 未验。macOS、Android 和 DSH Go 真机待验。
 - **两条执行路径，共用 DSH 会话和前端**：DSH Native 保留原生 ReactLoopAgent、工具注册和执行；经 Antigravity 推理时，由 AgyBridgeHost 用 ACP 和原生 MCP 的挂起点交换工具调用与结果，不是直连模型 API。AGY Native 和 AGY Optimized 仍由 AGY 执行循环；DSH 承担正式模式的宿主管理。
 - **不实现新远程协议**：上游 DSH Go Remote 与手机 PRoot Local 是独立链路。见 [Remote 验收及限制](docs/research/dsh-go-remote.md) 和 [Local 预检及限制](docs/research/dsh-go-local.md)。
 

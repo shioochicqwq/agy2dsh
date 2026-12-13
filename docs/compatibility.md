@@ -1,19 +1,37 @@
 # 平台与版本兼容矩阵
 
-核验日期为 2026-12-12。实测分为包安装、配置组合、临时 Web 进程、合成 ACP 回归和官方 AGY 握手。各层证据分别列出。未调用线上模型。
+基线核验日期为 2026-12-12，2026-12-13 补测 Windows Optimized 和正式 Desktop 前置条件。各层证据分别列出。未调用线上模型。
 
 ## 宿主和客户端
 
 | 组合 | 证据 | 适用边界 |
 |---|---|---|
 | Linux x64 · Node 24.22.3 · DSH CLI/Web | 实测 CLI、临时 Web、Cordis、第三方工具及压缩器、原版 AGY 1.5.28 和受管 1.5.30 初始化 | 六模式以 Web 组合为准。图形浏览器渲染和 1.5.30 登录后推理未验 |
-| Windows x64 build 26100 · Node 26.13.1 · npm DSH CLI/Web | 真机实测 npm `.cmd`、pnpm、临时 Web、嵌套依赖、命名管道、SQLite、MCP 与 AGY 1.5.30 初始化 | Optimized 和历史 E2 共用 MCP，文件工具已测，依赖 `/bin/bash` 的命令与后台任务不支持。未验 Windows ARM64、Desktop 或真实登录后会话 |
+| Windows x64 build 26100 · Node 26.13.1 · npm DSH CLI/Web | 真机实测 npm `.cmd`、pnpm、临时 Web、嵌套依赖、命名管道、SQLite、MCP 与 AGY 1.5.30 初始化 | [Optimized 的 Git Bash](#windows-optimized) 仅显式无隔离对照通过，默认权限下启动失败。历史 E2 的 Bash 仍不可用。未验 Windows ARM64 或登录后会话 |
 | CLI 的 `headless`、`sdk`、`sdk-minimal`、`acp` | Linux 实测默认组合均无四个 Web 预设。headless 实测能安装和移除，但有四条缺失行告警 | 不支持作为完整六模式宿主。`tui` 在该安装中无随附模板。DSH 的 `acp` profile 与插件启动的 `agy acp` 是不同入口 |
-| DSH Desktop | 按 alpha.3 文档和源码静态审查，模拟 Electron 环境分支 | 只通过 Desktop 所属 profile 管理。Node 助手使用 `ELECTRON_RUN_AS_NODE=1`，仍需应用允许该模式、提供 SQLite 和可解析的宿主服务。应用打包路径、实际加载与界面未验 |
+| Windows 正式 DSH Desktop | [实机核对](#windows-desktop) 已运行的签名应用、内置 DSH 0.2.2-rc.3、Electron 44.7.0、Node 24.21.0 与插件管理命令 | 两项版本要求均不满足，独立 profile 未初始化。插件安装、加载、GUI、工具和回退均未验 |
 | macOS | 静态审查，查到 `darwin_arm64` manifest | 检查 GUI 的 PATH、可执行权限、`tar`、Unix 套接字和回环。未做 Apple Silicon 或 Intel 实测 |
 | Android / Termux 原生 | 平台映射与 `android_arm64` manifest 静态核对 | 须独立确认 Node、SQLite、DSH、可执行私有目录和 Android ABI。不能直接使用 GNU/Linux 包推断可用性，未真机验证 |
 | [DSH Go Local](research/dsh-go-local.md) | Ubuntu/PRoot 路径静态审查，已有预检脚本 | 在应用实际环境执行 `node scripts/dsh-go-local-preflight.mjs`，Linux ARM64 用来宾 ABI，不能以 Termux 结果替代。PRoot 不提供可依赖的外部沙箱。休眠、杀进程及恢复未验 |
 | [DSH Go Remote](research/dsh-go-remote.md) | 宿主 Web 接口实测。既有记录覆盖 Go v1.7.0 资料、Remote 0.6.9 声明及 0.6.10 的离线转发测试 | 在 DSH 宿主安装 bundle 和所需 Remote 插件。独立 Antigravity 后端不经过本插件。Remote 图片上传不代表能显示 Markdown 交付卡、版本或嵌入设置。未验手机配对、Relay 和重连 |
+
+## Windows Optimized
+
+dj-pc 的 SSH 环境中未找到已安装的 MSYS2、`ucrt64.exe` 或 PATH 中的 Bash。在另一用户安装位置找到 Git for Windows 2.56.1 的 `bin\bash.exe`，签名有效。只为测试进程显式指定该路径，实测 Bash 5.3.15。MSYS2 UCRT64 的路径选择有合成测试，实际启动未验。[配置方法](install.md#windows-上的-agy-optimized)。
+
+| 权限与入口 | 结果 |
+|---|---|
+| `workspace-write` | DSH 0.2.3-alpha.3 的 `windows-acl` 提供部分写限制，不限制读取和网络。Git Bash 的 `bin` 和 `usr\bin` 入口均报 `couldn't create signal pipe, Win32 error 5`，退出码 `3221225794`。命令未执行，未回退到无隔离执行 |
+| `read-only` | MCP 在启动前拒绝 Bash。AGY 的只读会话仍要求外部 bubblewrap，Windows 未提供这项能力 |
+| 单独的 `danger-full-access` 测试 | 无进程写隔离。通过实际生成的 MCP stdio 配置执行 `initialize`、`tools/list`、`write`、`edit`、`bash`、`job_list`、`job_output` 和 `job_kill`。中文空格工作区内 `pwd -W` 正确，`cat 'demo 文.txt'` 读回 `blue`，中文、stderr 和 `exit 17` 均如预期。前台超时、`notifications/cancelled`、后台取消后各检查一个 Node 子进程，三者均退出。随后 `echo recovered` 返回 0 |
+
+以上覆盖 MCP 与 DSH shell 的实际执行，不含登录后的 AGY 模型调度或 Desktop 操作。仅 Windows 正式 Optimized 使用独立的 MCP 启动模式，工具名单保留原六项。E2 启动参数、提示词和工具条件不变。进程树清理依赖 DSH 子进程服务，Job Object 本身不提供文件隔离。
+
+## Windows Desktop
+
+dj-pc 上正式 `DeepSeek Harness.exe` 的 Authenticode 签名有效。应用和打包的 DSH 均为 `0.2.2-rc.3`，随附 `resources\runtime\cli\bin\dsh.cmd --version` 返回相同版本。插件锁定 `0.2.3-alpha.3`，内置 Node 24.21.0 也低于要求。未找到匹配版本的本地安装包。
+
+现有应用在桌面会话 1，SSH 进程在非交互会话 0。独立空白 `DSH_HOME` 下，随附命令 `dsh.cmd plugin --profile desktop list --depth 0` 退出 1，要求先在 Desktop 初始化 profile 并完全退出应用。未操作现有窗口、profile 或会话，未申请版本豁免。待匹配版本和交互桌面可用后，仍须验证独立 profile 的安装、加载、开启编码工具后的六模式选择器、设置页、模型目录、普通工具、卸载和回退。
 
 ## 版本与公开接口
 

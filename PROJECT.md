@@ -39,3 +39,10 @@
 - Windows 实测基线 `dsh.cmd --version` 正常但 `check` 报空，MCP 入口初始化返回 0 字节，原生盘符直接动态导入报 `ERR_UNSUPPORTED_ESM_URL_SCHEME`，工作区内文件路径无法匹配硬编码的 `/`。改用 npm 包的 Node 入口、`import.meta.main`、文件 URL 和平台分隔符，补 Windows 环境、安装路径和命名管道。修复测试中模拟 ACP 依赖本机 AGY、进程退出前清理目录导致 `EPERM` 等问题。Optimized 与旧 E2 的 Bash 工具在 Windows 明确报不可用。生成 MCP 配置时保留其他服务和字段，拒绝覆盖无效配置。
 - pnpm 12.26.0 下，Linux 和 Windows 隔离 Web profile 分别完成基线包 → 候选包 → 回退 → 移除 → 重装 → 移除。检查实际包内容、provider、四个原生预设和卸载后保留的状态或受管程序。两包同为 0.2.0，尚未验证跨版本号升级。保存过插件设置的 profile 卸载后可能仍有对应 patch 行并产生告警。Linux headless 保持同一 HOME 和 store 后移除成功，组合仍有四条缺失预设告警。默认 sdk、sdk-minimal、acp 同样缺少四个 Web 预设。预设生成检查、Web 模块语法、打包预览与实包清单一致性通过，候选包 64 项。
 - 空白目录实测 Linux AGY 1.5.28、两端官方受管 AGY 1.5.30 的 ACP v1 初始化和正常退出。1.5.30 真实桥接探测在两端均因 `session/new` 返回 `agy-auth-required` 未通过，未验证登录后工具刷新。未使用现有凭据。Desktop 仅静态审查和 Electron 分支单测，macOS、Android、Termux、PRoot、DSH Go Local/Remote 设备与图形客户端待验。未改认证、授权、安全配置或遥测，未部署、推送、合并或发布。
+
+## 2026-12-13 · 从 dc3778b 补测 Windows Optimized 和正式 Desktop
+
+- Windows 正式 Optimized 单独选择 MCP 启动模式，权限取自实际 ACP 启动策略，包括保留审批时的限制。复用 DSH 0.2.3-alpha.3 的 `LocalBashExecutor`、`subprocess` 与 `sandbox`，用绝对路径传入 Bash。其他平台、原生预设和 E2 保持原有路径。无新运行时依赖，`npm pack` 实包 65 项。
+- dj-pc x64 build 26100、Node 26.13.1。未找到 MSYS2 UCRT64，路径解析仅合成测试。已装 Git for Windows 2.56.1 不在 SSH 用户 PATH，分别用测试进程的 `AGY2DSH_BASH` 和 Git `cmd` PATH 找到 Bash 5.3.15。只读调用被拒绝。`workspace-write` 经 DSH Windows ACL 启动时，两个 Bash 入口均报 `couldn't create signal pipe, Win32 error 5`，退出 `3221225794`，标记文件未生成，无权限回退。
+- 仅在单独显式 `danger-full-access` 的无隔离对照中，实测生成配置启动 MCP stdio，六个工具均可用。含空格和中文的工作目录、`write` → `edit` → `cat`、`pwd -W`、中文、stderr、退出 17、超时、前台取消、后台列出/读取/取消及后续退出 0 均通过。核实三类取消后的子进程 PID 均已退出。另从实包核对错误路径、受限执行失败、同批取消及 stdio 关闭清理后台子进程。Windows 七个现有测试文件 62/62 通过，Linux 五个文件 53/53 通过，均无跳过。
+- Windows 正式 Desktop 的应用签名有效，已运行于会话 1，SSH 在非交互会话 0。应用、内置 DSH 与随附 CLI 版本均为 0.2.2-rc.3，Electron 44.7.0、Node 24.21.0，不满足本包 DSH 和 Node 要求。空白测试 `DSH_HOME` 的 `dsh.cmd plugin --profile desktop list --depth 0` 返回 1，要求在 GUI 初始化并完全退出。未找到匹配安装包，未操作用户 profile、窗口和会话。安装、加载、六模式 GUI、设置页、模型目录、工具及卸载回退均未验证。未安装额外软件，未做线上模型调用、发布或部署。
