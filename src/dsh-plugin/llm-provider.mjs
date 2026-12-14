@@ -1,5 +1,5 @@
 /**
- * First-class DSH 0.3.0-rc.1 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
+ * First-class DSH 0.3.0-rc.2 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
  *
  * Powers:
  *   - All 4 DSH Native presets (`agy-dsh-standard`, `agy-dsh-ptc`, `agy-dsh-minimal`, `agy-dsh-cordis`)
@@ -28,6 +28,7 @@ import {
   getStandardActivatedTools,
 } from '../dsh-native/progressive-tools.mjs'
 import { AGY_PROVIDER_ID, nativeCheckpointBinary, resolveSharedConfig } from '../config.mjs'
+import { AGY2DSH_VERSION } from '../version.mjs'
 
 export const name = 'agy2dsh-llm-provider'
 export const inject = ['llm']
@@ -36,7 +37,7 @@ const CATALOG_TTL_MS = 5 * 60_000
 const INIT_PARAMS = {
   protocolVersion: 1,
   clientCapabilities: { elicitation: { form: {} } },
-  clientInfo: { name: 'agy2dsh', version: '0.2.1' },
+  clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
 }
 
 export const FALLBACK_AGY_MODELS = Object.freeze([
@@ -397,7 +398,7 @@ export function createAgyLlmAdapter(
   function projectToolsForSession(options) {
     const config = readConfig()
     if (!Array.isArray(options?.tools) || options.tools.length === 0) return options
-    // DSH 0.3.0-rc.1's `projectToolUpdates` strips `deferLoading: true` before
+    // DSH 0.3.0-rc.2's `projectToolUpdates` strips `deferLoading: true` before
     // invoking adapters whose `model.toolUpdate` is undefined (so active tool lists
     // reflect removals immediately). Rehydrate any explicit `deferLoading: true`
     // declared on registered DSH / third-party tools so AGY's native lazy MCP

@@ -43,6 +43,8 @@ export async function captureWebSettings({base,authCookie}) {
     await until(`(()=>{const b=[...document.querySelectorAll('button,[role=button]')].find(e=>e.offsetWidth&&[e.innerText,e.title,e.getAttribute('aria-label')].some(s=>/^(Plugins|插件)$/i.test(s?.trim())));if(b){b.click();return true}return false})()`,'Plugins sidebar entry')
     await until(click('[data-plugin-package="agy2dsh"] button:not([role="switch"])'),'Installed bundle card')
     await until("!!document.querySelector('[data-plugin-detail=\"agy2dsh\"] [data-plugin-config] [role=switch]')",'Actual bundle settings switch')
+    const fallback = '[data-plugin-config] button[id$="-fallback"]'
+    await until(`!!document.querySelector(${JSON.stringify(fallback)})`, 'Compaction fallback control')
     const dismiss=`(()=>{const b=[...document.querySelectorAll('button')].find(e=>e.offsetWidth&&/^(Continue|继续)$/.test(e.innerText.trim())); if(b)b.click(); return true})()`
     await evaluate(dismiss)
     await mkdir(out,{recursive:true})
@@ -59,6 +61,13 @@ export async function captureWebSettings({base,authCookie}) {
     await evaluate(dismiss)
     await evaluate("document.querySelector('[data-plugin-detail=\"agy2dsh\"] [data-plugin-config] [role=switch]').closest('[data-plugin-config]').scrollIntoView({block:'start'})")
     await screenshot('settings-mobile.png')
+    const gap = await evaluate(`(() => {
+      const control = document.querySelector(${JSON.stringify(fallback)})
+      const label = document.getElementById(control.id + '-label')
+      const help = label.parentElement.querySelector('button')
+      return control.getBoundingClientRect().left - help.getBoundingClientRect().right
+    })()`)
+    assert.ok(gap >= 8, `fallback picker should leave room for tooltip on mobile (${gap}px)`)
   }finally{
     child.kill('SIGKILL');await exited
     await rm(home,{recursive:true,force:true})

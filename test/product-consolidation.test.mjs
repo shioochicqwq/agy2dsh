@@ -51,7 +51,7 @@ test('the installed upstream preset sources regenerate the checked-in patch exac
   const root = process.env.AGY2DSH_DSH_DIR
   const web = root && [root, join(root, 'node_modules/@deepseek-ai/dsh')]
     .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh-web-app')).find(dir => existsSync(dir))
-  if (!web) return t.skip('stage DSH 0.3.0-rc.1 to verify exact roster parity')
+  if (!web) return t.skip('stage DSH 0.3.0-rc.2 to verify exact roster parity')
   const yml = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   assert.equal(buildPatch(yml, web), yml)
   assert.doesNotMatch(yml, /id: preset-(?:agy-dsh-)?chat\b/)

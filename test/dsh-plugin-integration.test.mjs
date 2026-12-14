@@ -1,14 +1,14 @@
 /**
- * Real @deepseek-ai/dsh@0.3.0-rc.1 integration & dsh-Go client wire
+ * Real @deepseek-ai/dsh@0.3.0-rc.2 integration & dsh-Go client wire
  * protocol smoke test.
  *
  * Uses an isolated temporary DSH_HOME so it NEVER touches the host's live
  * ~/.dsh profiles or running services:
  *   1. Packs agy2dsh (`npm pack`) into a real installable tarball.
- *   2. Installs it via real `dsh plugin --profile web add <tgz>` on 0.3.0-rc.1.
+ *   2. Installs it via real `dsh plugin --profile web add <tgz>` on 0.3.0-rc.2.
  *   3. Verifies `dsh --profile web --dump-config` loads all 3 harness groups,
  *      upstream canonical IDs, legacy IDs, and `agy2dsh/agent-factory`.
- *   4. Boots real `dsh web` (0.3.0-rc.1) on loopback, performs exact
+ *   4. Boots real `dsh web` (0.3.0-rc.2) on loopback, performs exact
  *      `ccch1mneyyy/dsh-Go` (`packages/dsh_client`) auth cookie login +
  *      Typert Remote HTTP RPC calls (`session/list`, `session/create`, `models/catalog` across
  *      AGY Native / DSH Native / Experimental E2 presets, model catalog check).
@@ -57,12 +57,12 @@ const standardProductProbe = standardOperation('generated-agents-bind', () => re
 earlyPhase('generated-agents-bind-verified')
 const DSH_BIN = [
   process.env.AGY2DSH_DSH_DIR,
-  join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app'),
-  join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.1'),
+  join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'),
+  join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.2'),
 ]
   .filter(Boolean)
   .map((dir) => join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
-  .find((p) => existsSync(p)) ?? join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app/node_modules/@deepseek-ai/dsh/lib/bin.js')
+  .find((p) => existsSync(p)) ?? join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app/node_modules/@deepseek-ai/dsh/lib/bin.js')
 
 function httpRequest(url, { method = 'GET', headers = {}, body, timeout = 40_000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -148,11 +148,11 @@ async function waitForWebLaunch(child, { diagnosticPort, timeoutMs = 35_000 } = 
   }
 }
 
-test('real DSH 0.3.0-rc.1 install, dump-config, remote wire protocol, and uninstall', { timeout: standardProductProbe?.stage === 'full' ? 600_000 : standardProductProbe ? 330_000 : productProbe ? 300_000 : 120_000 }, async (t) => {
+test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninstall', { timeout: standardProductProbe?.stage === 'full' ? 600_000 : standardProductProbe ? 330_000 : productProbe ? 300_000 : 120_000 }, async (t) => {
   if (!existsSync(DSH_BIN)) {
     if (standardProductProbe) console.log('STD_GATE=pinned-dsh-runtime-not-visible-inside-namespace')
-    if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.3.0-rc.1 runtime')
-    t.skip(`DSH 0.3.0-rc.1 runtime not staged at ${DSH_BIN}`)
+    if (productProbe) assert.fail('Explicit product probe requires the installed pinned DSH 0.3.0-rc.2 runtime')
+    t.skip(`DSH 0.3.0-rc.2 runtime not staged at ${DSH_BIN}`)
     return
   }
 
@@ -235,8 +235,8 @@ test('real DSH 0.3.0-rc.1 install, dump-config, remote wire protocol, and uninst
       earlyPhase('pnpm-store-path-verified')
     }
 
-    // Verify exact pinned version 0.3.0-rc.1
-    standardOperation('dsh-version', () => assert.equal(runDsh(['--version']).trim(), '0.3.0-rc.1'))
+    // Verify exact pinned version 0.3.0-rc.2
+    standardOperation('dsh-version', () => assert.equal(runDsh(['--version']).trim(), '0.3.0-rc.2'))
     earlyPhase('dsh-version-verified')
 
     // 1. Pack agy2dsh as a real npm tarball
@@ -290,7 +290,7 @@ test('real DSH 0.3.0-rc.1 install, dump-config, remote wire protocol, and uninst
     assert.match(siteOverride ?? '', /name: ["']?Site-specific Standard/)
     assert.doesNotMatch(siteOverride, /agy2dsh\/profile-fs|id: tool-fs/)
 
-    // 4. Start real DSH 0.3.0-rc.1 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
+    // 4. Start real DSH 0.3.0-rc.2 `dsh web` on ephemeral loopback port and verify dsh-Go wire protocol
     const codingFixture = standardProductProbe && join(workDir, 'coding-fixture')
     let fixtureTarget
     if (codingFixture) {
@@ -299,6 +299,11 @@ test('real DSH 0.3.0-rc.1 install, dump-config, remote wire protocol, and uninst
     }
     const port = 34000 + Math.floor(Math.random() * 4000)
     const liveOverlay = join(workDir, 'product-probe.patch.yml')
+    const browserProbe = !productProbe && env.AGY2DSH_TEST_CHROME && env.AGY2DSH_TEST_SCREENSHOTS
+    if (browserProbe) {
+      // Keep the browser's first-use workspace in the fixture, even without xdg-user-dir.
+      writeFileSync(liveOverlay, `- id: workspace-controller\n  config:\n    documentsDirectory: ${JSON.stringify(workDir)}\n`)
+    }
     if (productProbe) {
       const extra = standardProductProbe ? makeStandardProductOverlay(dump, standardProductProbe) : ''
       writeFileSync(liveOverlay, '- id: session-title-llm\n  disabled: true\n' + extra)
@@ -320,7 +325,7 @@ test('real DSH 0.3.0-rc.1 install, dump-config, remote wire protocol, and uninst
     const nativeKeyImport = standardProductProbe?.credentialsInMemory ?
       ['--import', new URL('./fixtures/standard-native-deepseek-key.mjs', import.meta.url).href] : []
     const child = spawn(process.execPath, [...nativeKeyImport, DSH_BIN, 'web',
-      ...(productProbe ? ['--patch', liveOverlay] : []),
+      ...(productProbe || browserProbe ? ['--patch', liveOverlay] : []),
       '--host', '127.0.0.1', '--port', String(port),
       '--no-open'], {
       cwd: workDir,
@@ -438,7 +443,7 @@ test('real DSH 0.3.0-rc.1 install, dump-config, remote wire protocol, and uninst
       assert.equal(listed.envelope.rpcId, listed.rpcId)
       assert.equal(listed.result?.ok, true, `session/list failed: ${JSON.stringify(listed.envelope)}`)
 
-      // Verify antigravity-acp provider and models appear in DSH 0.3.0-rc.1 model catalog
+      // Verify antigravity-acp provider and models appear in DSH 0.3.0-rc.2 model catalog
       const catalog = await rpc('models/catalog', {})
       assert.equal(catalog.status, 200)
       assert.equal(catalog.result?.ok, true, `models/catalog failed: ${JSON.stringify(catalog.envelope)}`)

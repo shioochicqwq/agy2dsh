@@ -14,7 +14,7 @@ node -e "const db=new (require('node:sqlite').DatabaseSync)(':memory:'); console
 agy --version
 ```
 
-- 只面向 DSH `0.3.0-rc.1`（npm `next` 通道，尚无 `0.3.0` 正式版）。Node 范围与宿主一致，`^24.22.3 || >=26.13.1`。包无额外 npm 运行时依赖，主机提供 Cordis、DSH 服务和 `node:sqlite`。CLI 将插件操作交给 pnpm，两端实测 `12.26.0`。
+- `agy2dsh@0.2.2` 只面向 DSH `0.3.0-rc.2`。Node 范围与宿主一致，`^24.22.3 || >=26.13.1`。包无额外 npm 运行时依赖，主机提供 Cordis、DSH 服务和 `node:sqlite`。CLI 将插件操作交给 pnpm，Linux 回归使用 `12.29.0`。
 - AGY 用宿主可执行文件。可设置 `acp.executable` 或 `AGY_BIN` 为绝对路径，兼容 `PI_AGY_PATH`。含空格路径作为单个参数传递，配置值中不要再嵌入 shell 引号或参数。Windows 指向真实 `agy.exe`，不要指向脚本。服务和图形应用的 PATH 可能与终端不同。
 - 自动查找依次检查 PATH、用户的 `.local/bin`、Windows 的 `%LOCALAPPDATA%\agy\bin\agy.exe` 和 `$DSH_HOME/agy2dsh/bin`。未配置 `DSH_HOME` 时，CLI 默认使用用户主目录下的 `.dsh`。不要混用不同 ABI 的受管目录。
 - 没有 AGY 时，可从源码目录显式执行 `node bin/agy2dsh.mjs install-agy`。它按平台查询 Google manifest、核对下载域名和 SHA-512。压缩包需要系统 `tar`，Windows x64 本次为直接下载的 exe。受管安装跟随上游版本，`--force` 刷新检查，不固定版本，也不替换 PATH 中的程序。需要固定版本时显式配置已验证的可执行文件。
@@ -30,15 +30,15 @@ agy --version
 
 ### Desktop 前置检查
 
-核对应用内置的 DSH 和 Node 版本，系统 npm CLI 的版本独立。用应用支持的方式先在可交互桌面初始化独立测试 profile。若使用随应用提供的 `dsh.cmd plugin --profile desktop`，按其提示完全退出应用后再操作，始终使用同一测试 `DSH_HOME`。当前 dj-pc 实测的 `0.2.2-rc.3` 不满足本包要求；官方 `0.3.0-rc.1` 安装包已核对签名与哈希，但在无交互桌面、无法确认无在途任务时未安装。没有匹配版本或无法单独初始化时停止，保留原 profile。下文 Web 命令仅用于 Web。
+核对应用内置的 DSH 和 Node 版本，系统 npm CLI 的版本独立。仅在应用内置 DSH 为 `0.3.0-rc.2` 时测试本包。先在可交互桌面初始化独立测试 profile。若使用随应用提供的 `dsh.cmd plugin --profile desktop`，按其提示完全退出应用后再操作，始终使用同一测试 `DSH_HOME`。旧版 Desktop 的实测记录见[兼容矩阵](compatibility.md#windows-desktop)。下文 Web 命令仅用于 Web。
 
 ## 2. 安装与核对
 
-从源码根目录打包，或直接使用已取得的候选包。以 `npm pack` 实际输出为准。以下路径仅为示例。
+从源码根目录打包，或直接使用已取得的候选包。以下示例使用 `npm pack` 的默认文件名。若收到的是 `agy2dsh.tgz`，直接使用该文件的绝对路径。
 
 ```sh
 npm pack
-dsh plugin --profile web add "/absolute/path/agy2dsh-0.2.1.tgz"
+dsh plugin --profile web add "/absolute/path/agy2dsh-0.2.2.tgz"
 dsh --profile web --dump-config
 ```
 
@@ -46,7 +46,7 @@ Windows PowerShell 使用原生 npm 启动器并传入完整路径。若当前�
 
 ```powershell
 npm.cmd pack
-$pkg = (Resolve-Path .\agy2dsh-0.2.1.tgz).Path
+$pkg = (Resolve-Path .\agy2dsh-0.2.2.tgz).Path
 & "$env:APPDATA\npm\dsh.cmd" plugin --profile web add $pkg
 & "$env:APPDATA\npm\dsh.cmd" --profile web --dump-config
 ```
@@ -58,6 +58,8 @@ $pkg = (Resolve-Path .\agy2dsh-0.2.1.tgz).Path
 ## 3. 升级、回退和卸载
 
 1. 保留上一个包、profile 依赖清单和锁文件、用户 patch 以及会话状态的备份。确认前后使用同一 pnpm store。若出现 `ERR_PNPM_UNEXPECTED_STORE`，先核对用户、HOME、XDG 路径和 `pnpm store path`，不要删除现有 store。
-2. 用 `dsh plugin --profile web add "<新包绝对路径>"` 更新。对本地同版本构建使用不同的包路径，检查实际安装内容，避免缓存复用。重新组合后核对目录、旧 ID 恢复、第三方工具和压缩器。回退时用相同命令装回保留的旧包并恢复对应配置。旧会话仍需其原始预设和状态。
+2. 用 `dsh plugin --profile web add "<新包绝对路径>"` 更新。检查实际安装内容，避免缓存复用。重新组合后核对目录、旧 ID 恢复、第三方工具和压缩器。回退到 DSH `0.3.0-rc.1` 时同时恢复 `agy2dsh@0.2.1` 及其配置。旧会话仍需其原始预设和状态。
 3. 卸载前把新会话默认值改回可用的原生预设和模型，核对自定义 patch 对插件的引用。执行 `dsh plugin --profile web remove agy2dsh`，重新组合后确认不再加载适配器。已卸载时无法保证依赖它的会话可运行。
 4. 卸载不会删除 `$DSH_HOME/agy2dsh` 下的状态和受管版本，也不会替用户清理 AGY 目录。若用过桥接或 Optimized，核对 `acp.geminiDir`（默认 `~/.gemini`）下的 `config/agents/agy2dsh-*` 和 `mcp_config.json` 中本插件生成的条目。仅在确认无需恢复且已有备份时按归属清理。保留其他 MCP 服务、原生会话和登录数据，切勿整目录删除。
+
+保存过设置后，卸载可能在用户 patch 中留下 `agy2dsh` 行，组合时提示 `entry "agy2dsh" not found`。先核对插件注册已移除、原生预设已还原。若不再使用该插件，备份用户 patch 后仅清理对应行。

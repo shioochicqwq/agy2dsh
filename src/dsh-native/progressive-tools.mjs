@@ -76,7 +76,7 @@ export function isDeferredInMode(modeId, toolName, { onlyKnownBuiltins = false }
 }
 
 /**
- * Annotate a list of DSH 0.3.0-rc.1 ToolSchema entries with `deferLoading: true`
+ * Annotate a list of DSH 0.3.0-rc.2 ToolSchema entries with `deferLoading: true`
  * for Standard mode progressive disclosure. Non-Standard modes pass through unchanged
  * (preserving any explicit `deferLoading: true` declared by the preset or third-party tool).
  */
@@ -179,7 +179,7 @@ export function clearStandardActivatedTools(sessionId) {
 }
 
 /**
- * DSH 0.3.0-rc.1 Cordis plugin opt-in inside `standard`.
+ * DSH 0.3.0-rc.2 Cordis plugin opt-in inside `standard`.
  *
  * Modes:
  *   - `mode: 'native'` (default): delegates progressive disclosure to Antigravity's

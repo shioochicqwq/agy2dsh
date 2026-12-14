@@ -1,7 +1,7 @@
 /**
- * REAL @deepseek-ai/dsh@0.3.0-rc.1 Ecosystem Compatibility Test Suite.
+ * REAL @deepseek-ai/dsh@0.3.0-rc.2 Ecosystem Compatibility Test Suite.
  *
- * Mounts REAL DSH 0.3.0-rc.1 Cordis services (`PersistedSessionDataService`, `SessionStore`, `LlmRuntime`,
+ * Mounts REAL DSH 0.3.0-rc.2 Cordis services (`PersistedSessionDataService`, `SessionStore`, `LlmRuntime`,
  * `SystemPrompt`, `ToolService`, `NativeToolRegistry`, `AgentRegistry`,
  * `AgentPresetRegistry`, `AgentLoop`/`ReactLoopAgent`) together with `agy2dsh`
  * and THREE independent standard-DSH third-party test plugins that have ZERO
@@ -37,13 +37,13 @@ import { createAcmeCompactionEngine } from './fixtures/acme-third-party-compacto
 
 const DSH_ROOT = process.env.AGY2DSH_DSH_DIR
   ? resolve(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh')
-  : [join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app'), join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.1')]
+  : [join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'), join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.2')]
       .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh'))
       .find(dir => existsSync(join(dir, 'package.json')))
 
 async function loadDshModules() {
   const manifest = join(DSH_ROOT, 'package.json')
-  assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '0.3.0-rc.1')
+  assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '0.3.0-rc.2')
   // Resolve from the pinned CLI even when the workspace has its own DSH peer.
   const host = createRequire(manifest)
   const load = spec => import(pathToFileURL(host.resolve(spec)).href)
@@ -379,8 +379,8 @@ async function bootRealDshContext(mods, { startTransport, adapterConfig = {} }) 
   return { ctx, adapter, workDir, factory }
 }
 
-test('DSH 0.3.0-rc.1 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+test('DSH 0.3.0-rc.2 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
@@ -540,8 +540,8 @@ test('DSH 0.3.0-rc.1 ecosystem: third-party tools (calc, error, multimodal image
   }
 })
 
-test('DSH 0.3.0-rc.1 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+test('DSH 0.3.0-rc.2 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
@@ -661,8 +661,8 @@ test('DSH 0.3.0-rc.1 ecosystem: third-party preset inherits custom prompt & tool
   }
 })
 
-test('DSH 0.3.0-rc.1 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+test('DSH 0.3.0-rc.2 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()
   const oldText = 'Bulk context that should be shadowed. '.repeat(200)
   const summaryText = 'DSH_CHECKPOINT_FROM_SIDE_ROUTE'
@@ -743,7 +743,7 @@ test('DSH 0.3.0-rc.1 Basic compacts between DSH tool steps and continues the sam
 })
 
 test('Standard-only native AGY progressive disclosure routes deferred tools to dsh-deferred (zero discover_tools, zero restarts) while respecting explicit third-party deferLoading', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()
   const executedTools = []
 
@@ -897,7 +897,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
 })
 
 test('Explicit fallback progressiveDisclosure mode preserves legacy discover_tools behavior', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
@@ -969,8 +969,8 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
   }
 })
 
-test('pinned DSH 0.3.0-rc.1 marks the actual upstream todo registration, not its name', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+test('pinned DSH 0.3.0-rc.2 marks the actual upstream todo registration, not its name', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()
   const ctx = new mods.Context()
   const anchor = join(DSH_ROOT, 'lib', 'bin.js')
@@ -993,7 +993,7 @@ test('pinned DSH 0.3.0-rc.1 marks the actual upstream todo registration, not its
 })
 
 test('agent factory routes resume by recorded preset without claiming a write handle first', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.1 not available')
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()
   const { startTransport } = createRealMcpScriptedTransport(async ({ emitUpdate }) => {
     emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } })

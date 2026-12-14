@@ -1,5 +1,5 @@
 /**
- * Stateful Antigravity ACP bridge host driving DSH 0.3.0-rc.1 `LlmAdapter.stream()`.
+ * Stateful Antigravity ACP bridge host driving DSH 0.3.0-rc.2 `LlmAdapter.stream()`.
  *
  * Adapted from Oh My Pi (`can1357/oh-my-pi` @ 0ccf0de6d7a5766a464e1987cb825b541eb26795,
  * `packages/ai/src/providers/antigravity-cli/host.ts`, MIT) for Node 24 and DSH's
@@ -18,6 +18,7 @@
  *     fork (`node:sqlite` checkpoint + `VACUUM INTO`), compaction reseed, and restart.
  */
 import { randomUUID } from 'node:crypto'
+import { AGY2DSH_VERSION } from '../version.mjs'
 import { withAgyIdentity } from '../dsh-native/agy-identity.mjs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
@@ -1357,7 +1358,7 @@ export class AgyBridgeHost {
       agy.connection.initialize({
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { compaction: {} } },
-        clientInfo: { name: 'agy2dsh', version: '0.2.1' },
+        clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
       }),
     )
   }

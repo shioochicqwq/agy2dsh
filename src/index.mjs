@@ -1,14 +1,15 @@
 import { installStandardToolOrigins } from './dsh-native/standard-tool-origins.mjs'
 /**
- * agy2dsh — Official DSH 0.3.0-rc.1 plugin entry.
+ * agy2dsh — Official DSH 0.3.0-rc.2 plugin entry.
  *
- * Converges Antigravity ACP, DSH 0.3.0-rc.1 Native modes, scoped Pareto
+ * Converges Antigravity ACP, DSH 0.3.0-rc.2 Native modes, scoped Pareto
  * improvements (Pi edits[], no observation tax, Standard-only progressive
  * disclosure), frozen Experimental E2, external turn-boundary compactor,
  * OMP-referenced DSH permission presets, and unmodified upstream `dsh-Go`
  * remote compatibility into one installable DSH bundle.
  */
 import { createRequire } from 'node:module'
+import { AGY2DSH_VERSION } from './version.mjs'
 import { createHostActionHandler, HOST_ACTION_PATH } from './webui/host-actions.mjs'
 import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
@@ -32,7 +33,7 @@ function loadHostSchema() {
 const schema = loadHostSchema()
 export const Config = schema && settingsSchema(schema)
 
-// 0.3.0-rc.1 has no visibility flag. Scope the picker view to Cordis's public
+// 0.3.0-rc.2 has no visibility flag. Scope the picker view to Cordis's public
 // member accessors. Keep the full host registry and its resume path intact.
 function installPresetRoster(ctx) {
   ctx.accessor('agentPresets.remoteExportList', {
@@ -61,7 +62,7 @@ export function apply(ctx, rawConfig = {}) {
   const observedContextWindows = new Map()
 
   const api = {
-    version: '0.2.1',
+    version: AGY2DSH_VERSION,
     dshPinnedVersion: DSH_PINNED_VERSION,
     providerId: AGY_PROVIDER_ID,
     get config() { return current() },
@@ -80,7 +81,7 @@ export function apply(ctx, rawConfig = {}) {
     status() {
       const config = current()
       return {
-        version: '0.2.1',
+        version: AGY2DSH_VERSION,
         dshPinnedVersion: DSH_PINNED_VERSION,
         defaultPreset: config.defaultPreset,
         permission: config.permission,

@@ -1,15 +1,19 @@
 # 平台与版本兼容矩阵
 
-基线核验日期为 2026-12-12，2026-12-13 补测 Windows Optimized、正式 Desktop 前置条件并迁移到 `0.3.0-rc.1`。各层证据分别列出。未调用线上模型。
+`agy2dsh@0.2.2` 仅支持 DSH `0.3.0-rc.2`。2026-12-14 在 Linux x64、Node 24.22.3、pnpm 12.29.0 上使用独立 HOME 和真实 rc.2 CLI/Web 回归。已验证本地包安装、预设与模型目录、历史 ID 恢复、第三方工具与压缩器、设置读写及卸载。Chromium 验证了桌面和窄屏下的 Web 设置页。使用合成 ACP 和本地摘要路由，未登录 AGY 或调用线上模型。
 
-## 宿主和客户端
+rc.1 到 rc.2 的升级指南涉及电脑操作插件内置化，本包不声明该插件。核对 rc.2 的 AgentLoop、预设、模型目录、压缩器和设置页接口后，现有插件可以沿用原调用方式。四个编码预设从 rc.2 重新生成，`chat` 仍归上游管理。
+
+## 宿主和客户端历史记录
+
+下表与 Windows 专节保留之前的测试环境和结论。rc.2 在其他系统、Desktop、手机及真实 AGY 账号上的表现尚未验证。
 
 | 组合 | 证据 | 适用边界 |
 |---|---|---|
 | Linux x64 · Node 24.22.3 · DSH `0.3.0-rc.1` CLI/Web | 实测 CLI、临时 Web、真实 Cordis 服务与第三方工具/压缩器、原版 AGY 1.5.28 和受管 1.5.30 初始化 | 六模式以 Web 组合为准。图形浏览器渲染和 1.5.30 登录后推理未验 |
 | Windows x64 build 26100 · Node 26.13.1 · DSH `0.3.0-rc.1` npm CLI/Web | 真机实测 npm `.cmd`、pnpm、临时 Web、嵌套依赖、命名管道、SQLite、MCP 与 AGY 1.5.30 初始化；[Optimized 的 PowerShell](#windows-optimized) 在默认 `workspace-write` 下读写、取消和后台任务通过 | 仅 Windows PowerShell 5.1 可用，无 PowerShell 7；历史 E2 的 Bash 仍不可用。未验 Windows ARM64 或登录后会话 |
 | CLI 的 `headless`、`sdk`、`sdk-minimal`、`acp` | Linux 实测默认组合均无四个 Web 预设。headless 实测能安装和移除，但有四条缺失行告警 | 不支持作为完整六模式宿主。`tui` 在该安装中无随附模板。DSH 的 `acp` profile 与插件启动的 `agy acp` 是不同入口 |
-| Windows 正式 DSH Desktop | [实机核对](#windows-desktop) 已运行的签名应用、内置 DSH 0.2.2-rc.3、Electron 44.7.0、Node 24.21.0；`0.3.0-rc.1` 安装包已核对签名与哈希但未安装 | 非交互 SSH 无可用 GUI 通道确认无在途任务，未替换。插件安装、加载、GUI、工具和回退均未验 |
+| Windows 正式 DSH Desktop | [实机核对](#windows-desktop) 升级到 `0.3.0-rc.1` 并验收插件 `0.2.1` | 当时未安装 AGY，未完成真实 AGY 推理和 Desktop 回退 |
 | macOS | 静态审查，查到 `darwin_arm64` manifest | 检查 GUI 的 PATH、可执行权限、`tar`、Unix 套接字和回环。未做 Apple Silicon 或 Intel 实测 |
 | Android / Termux 原生 | 平台映射与 `android_arm64` manifest 静态核对 | 须独立确认 Node、SQLite、DSH、可执行私有目录和 Android ABI。不能直接使用 GNU/Linux 包推断可用性，未真机验证 |
 | [DSH Go Local](research/dsh-go-local.md) | Ubuntu/PRoot 路径静态审查，已有预检脚本 | 在应用实际环境执行 `node scripts/dsh-go-local-preflight.mjs`，Linux ARM64 用来宾 ABI，不能以 Termux 结果替代。PRoot 不提供可依赖的外部沙箱。休眠、杀进程及恢复未验 |
@@ -63,7 +67,7 @@ dj-pc 上只安装了 Windows PowerShell 5.1（`%SystemRoot%\System32\WindowsPow
 
 | 版本 | 处理方式 |
 |---|---|
-| DSH `0.3.0-rc.1` | `engines.dsh` 精确匹配（npm `next` 通道，尚未发布 `0.3.0` 正式版）。`dsh.bundle.patch` 经宿主组合，浏览器模块声明 `platform: web`。`models/catalog`、`ctx.sessionData`、`ctx.sessions.prepare(data, {mode})`、`ctx.agents.create/resume/createFromData` 是实际使用的公开接口。预设仍无隐藏字段，目录过滤依赖当版 Cordis accessor。上游新增 `chat` 预设，本插件不接管 |
+| DSH `0.3.0-rc.2` | `engines.dsh` 与可选 peer 精确匹配。`dsh.bundle.patch` 经宿主组合，浏览器模块声明 `platform: web`。`models/catalog`、`ctx.sessionData`、`ctx.sessions.prepare(data, {mode})`、`ctx.agents.create/resume/createFromData` 是实际使用的公开接口。预设仍无隐藏字段，目录过滤依赖当版 Cordis accessor。`plugins.bundle.config` 按包名注册，压缩回退设置经 `settings/mutate` 成对保存 |
 | 其他 DSH 版本 | 不声明支持。先对照目标安装文档、预设、导出和生命周期，重跑生成器与测试，再决定是否移动版本锁 |
 | AGY 1.5.25 / 1.5.26 | 仓库保留历史双通道和单通道记录。本轮用合成用例检查分流。`auto` 对无法解析的版本也回退双通道，急切工具要求 `nc` |
 | AGY 1.5.28 / 1.5.30 | 实测上表系统的 `initialize` 和退出。均报告 ACP v1、`loadSession`、resume、fork、close、图片和音频输入能力。两端 1.5.30 空白目录在 `session/new` 返回 `agy-auth-required`，未验证登录后热刷新、工具执行或模型质量 |
@@ -78,4 +82,4 @@ dj-pc 上只安装了 Windows PowerShell 5.1（`%SystemRoot%\System32\WindowsPow
 - ACP 采用子进程 stdio、UTF-8 换行 JSON，MCP 助手还需回环 TCP。会话恢复依赖 SQLite、WAL 和 `VACUUM INTO`，历史不匹配或压缩后按既有规则重建。保留 150,000 字节重放保护。勿让多个进程争用同一个 AGY 状态目录。
 - 图片需要模型能力与 DSH 附件读回。原生 Markdown 只接受当前会话、面向用户且符合大小与文件类型约束的快照。音频声明不代表适配器支持音频重放。计划预览不构成批准。
 
-参见 [AGY 安装](https://antigravity.google/docs/cli/install)、[ACP](https://antigravity.google/docs/ide/extensions/acp)、[DSH 指定版本](https://www.npmjs.com/package/@deepseek-ai/dsh/v/0.3.0-rc.1) 及该安装随附的中文 CLI 文档。Go 的客户端和服务端依据见上表所链接的固定提交记录。
+参见 [AGY 安装](https://antigravity.google/docs/cli/install)、[ACP](https://antigravity.google/docs/ide/extensions/acp)、[DSH 指定版本](https://www.npmjs.com/package/@deepseek-ai/dsh/v/0.3.0-rc.2) 及该安装随附的中文 CLI 文档。Go 的客户端和服务端依据见上表所链接的固定提交记录。

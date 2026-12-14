@@ -18,8 +18,9 @@ import {
 } from './acp/agy-pressure-hint.mjs'
 import { DEFAULT_APP_DATA_DIR } from './acp/agy-auth.mjs'
 import { DSH_NATIVE_MODES, isValidPresetId, newSessionPresetId, parsePresetId } from './harness-groups.mjs'
+import { DSH_PINNED_VERSION } from './version.mjs'
 
-export const DSH_PINNED_VERSION = '0.3.0-rc.1'
+export { DSH_PINNED_VERSION }
 export const AGY_PROVIDER_ID = 'antigravity-acp'
 
 export const PROGRESSIVE_DISCLOSURE_MODES = Object.freeze(['native', 'fallback'])

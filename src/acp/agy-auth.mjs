@@ -13,6 +13,7 @@ import { homedir } from 'node:os'
 import * as path from 'node:path'
 import { openAgyAcp } from './agy-acp.mjs'
 import { resolveAgyBinary } from './agy-binary.mjs'
+import { AGY2DSH_VERSION } from '../version.mjs'
 
 export const DEFAULT_APP_DATA_DIR = 'antigravity-cli'
 export const NATIVE_TOKEN_FILENAME = 'antigravity-oauth-token'
@@ -119,7 +120,7 @@ export async function probeAgyAuthMethods({ executable, geminiDir, connect = ope
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'agy2dsh', version: '0.2.1' },
+        clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
       },
       15_000,
     )
@@ -161,7 +162,7 @@ export async function logoutAgy({ executable, geminiDir, connect = openAgyAcp } 
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'agy2dsh', version: '0.2.1' },
+        clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
       },
       15_000,
     )

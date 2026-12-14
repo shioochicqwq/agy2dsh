@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AGY2DSH_VERSION } from '../src/version.mjs'
 import {
   ALL_PRESETS,
   DSH_NATIVE_MODES,
@@ -61,8 +62,8 @@ test('offers six product modes, preserving exact historical identities outside t
 test('DSH Native covers the four coding presets and leaves upstream chat untouched', () => {
   const candidates = [
     process.env.AGY2DSH_DSH_DIR,
-    join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.1/app'),
-    join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.1'),
+    join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'),
+    join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.2'),
   ].filter(Boolean)
   const presetsDir = candidates
     .flatMap(dir => [dir, join(dir, 'node_modules/@deepseek-ai/dsh')])
@@ -127,14 +128,21 @@ test('parsePresetId resolves canonical IDs and shorthands cleanly', () => {
   assert.throws(() => parsePresetId('e4'), /unknown harness preset/)
 })
 
-test('package.json and cordis.patch.yml pin DSH 0.3.0-rc.1 and declare compatible presets', () => {
+test('package.json and cordis.patch.yml pin DSH 0.3.0-rc.2 and declare compatible presets', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.engines.dsh, '0.3.0-rc.1')
+  assert.equal(pkg.version, '0.2.2')
+  assert.equal(AGY2DSH_VERSION, pkg.version)
+  assert.equal(pkg.engines.dsh, '0.3.0-rc.2')
   assert.equal(pkg.engines.dsh, DSH_PINNED_VERSION)
   assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], DSH_PINNED_VERSION)
   assert.equal(pkg.engines.node, '^24.22.3 || >=26.13.1')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.ok(pkg.files.includes('docs/*.md'))
+  assert.ok(pkg.description.includes(DSH_PINNED_VERSION))
+  for (const lang of ['en', 'zh']) {
+    const { meta } = JSON.parse(readFileSync(join(ROOT, 'locale', lang + '.json'), 'utf8'))
+    assert.ok(meta.description.includes(DSH_PINNED_VERSION), lang)
+  }
 
   const yml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.doesNotMatch(yml, /includeHarnessIdentity/)

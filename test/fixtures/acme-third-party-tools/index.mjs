@@ -1,6 +1,6 @@
 /**
  * Independent third-party DSH tool plugin (ZERO agy2dsh-specific code).
- * Uses only standard DSH 0.3.0-rc.1 `ctx.tools.register(...)` contracts.
+ * Uses only standard DSH 0.3.0-rc.2 `ctx.tools.register(...)` contracts.
  */
 export const name = 'acme-third-party-tools'
 export const inject = ['tools']

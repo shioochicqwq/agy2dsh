@@ -33,7 +33,7 @@ async function loadPinnedParser(bin, routeMode) {
   let credentialParser, routeParser
   try {
     const manifest = runtimeRequire(BASIS + '/package.json')
-    if (manifest.version !== '0.3.0-rc.1') throw gate('credential-parser-version')
+    if (manifest.version !== '0.3.0-rc.2') throw gate('credential-parser-version')
     credentialParser = await import(pathToFileURL(runtimeRequire.resolve(BASIS)).href)
   } catch (error) {
     throw gate(error?.reason === 'credential-parser-version' ? error.reason : 'credential-parser-unavailable')

@@ -81,7 +81,7 @@ export function renderNativePresetPatch(webRoot) {
 }
 
 /** Emit a post-bundle profile overlay for hosts that want stock edit. The
- *  whole row is necessary under 0.3.0-rc.1's replace-only config semantics. */
+ *  whole row is necessary under 0.3.0-rc.2's replace-only config semantics. */
 export function renderStockEditOverlay(webRoot) {
   renderNativePresetPatch(webRoot) // validate the pinned mode shape first
   return ['standard', 'ptc', 'cordis'].map((mode) => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.1 commands,
+ * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.2 commands,
  * official `agy` binary inspection/managed installation, native Google OAuth
  * status/login, and orthogonal profile configuration snippets).
  */
@@ -26,6 +26,7 @@ import {
 } from '../src/config.mjs'
 import { HARNESS_GROUPS, parsePresetId } from '../src/harness-groups.mjs'
 import { UPSTREAM_DSH_GO } from '../src/dsh-plugin/remote-compat.mjs'
+import { AGY2DSH_VERSION } from '../src/version.mjs'
 
 function runVersion(bin) {
   try {
@@ -174,7 +175,7 @@ function cmdPatchSnippet(flags) {
 
 function cmdRemoteGuide() {
   console.log(`Upstream dsh-Go Remote Compatibility (${UPSTREAM_DSH_GO.repo} ${UPSTREAM_DSH_GO.verifiedRelease})
-No custom protocol is required. DSH 0.3.0-rc.1 serves the catalog as models/catalog;
+No custom protocol is required. DSH 0.3.0-rc.2 serves the catalog as models/catalog;
 update any client that still calls session/modelCatalog:
 
 Option A — SSH Tunnel to dsh web:
@@ -190,11 +191,11 @@ Option B — DSH Remote (Noise_IK E2EE Relay / WebRTC via ds-harness-remote):
 }
 
 function cmdHelp() {
-  console.log(`agy2dsh v0.2.1 (pinned to DSH ${DSH_PINNED_VERSION})
+  console.log(`agy2dsh v${AGY2DSH_VERSION} (pinned to DSH ${DSH_PINNED_VERSION})
 
 Usage:
   agy2dsh groups                        List the 3 Harness Groups, 6 selectable presets, and third-party preset support
-  agy2dsh check [--dsh-bin ...]         Check DSH 0.3.0-rc.1 pin, agy CLI, Google auth status, nc, and bubblewrap
+  agy2dsh check [--dsh-bin ...]         Check DSH 0.3.0-rc.2 pin, agy CLI, Google auth status, nc, and bubblewrap
   agy2dsh install-agy [--dir ...]       Install official SHA-512-verified agy binary into isolated managed directory
   agy2dsh auth status|login|logout      Inspect native AGY auth metadata or launch official \`agy acp --login\`
   agy2dsh patch-snippet [options]       Print orthogonal cordis.patch.yml override snippet

@@ -1,4 +1,4 @@
-// Official DSH browser module ABI (0.3.0-rc.1). No bundled React, CSS or renderer.
+// Official DSH browser module ABI (0.3.0-rc.2). No bundled React, CSS or renderer.
 window.__ModuleLoader__.load({
   id: 'agy2dsh',
   factory(require) {
@@ -176,10 +176,11 @@ window.__ModuleLoader__.load({
         fontSize: 13,
         fontWeight: 500,
         lineHeight: 1.5,
+        overflowWrap: 'anywhere',
         color: 'var(--dsw-alias-label-primary)',
       },
       controlWrap: {
-        flex: '0 1 auto',
+        flex: '0 0 auto',
         minWidth: 0,
         maxWidth: '60%',
         display: 'flex',
@@ -200,7 +201,7 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         justifyContent: 'space-between',
         gap: 8,
-        minWidth: 164,
+        minWidth: 'min(164px, 100%)',
         maxWidth: '100%',
         height: 34,
         padding: '0 10px 0 12px',

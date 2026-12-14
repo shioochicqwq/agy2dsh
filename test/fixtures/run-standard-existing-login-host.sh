@@ -159,7 +159,7 @@ bwrap "${isolation[@]}" -- env -u DEEPSEEK_API_KEY -u DEEPSEEK_BASE_URL \
       { printf "%s\n" STD_GATE=pnpm-shim-version-mismatch >&2; exit 2; }
     printf "%s\n" STD_EARLY=pnpm-shim-ready
     exec "$@"
-  ' agy2dsh-standard "$node_bin" --test --test-name-pattern='real DSH 0.3.0-rc.1 install' test/dsh-plugin-integration.test.mjs || status=$?
+  ' agy2dsh-standard "$node_bin" --test --test-name-pattern='real DSH 0.3.0-rc.2 install' test/dsh-plugin-integration.test.mjs || status=$?
 
 if [[ -n $receipt_output ]]; then
   printf 'STD_RECEIPT_EXPORTED=1\n'

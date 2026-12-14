@@ -1,12 +1,12 @@
 # agy2dsh
 
-**agy2dsh** 将官方 `agy acp` 接入 DeepSeek Harness (DSH) 的 `LlmAdapter` 和 Agent 体系。目标是 DSH `0.3.0-rc.1` 的 **Web profile**，包括保留四个原生编码预设的派生 profile。
+**agy2dsh** 将官方 `agy acp` 接入 DeepSeek Harness (DSH) 的 `LlmAdapter` 和 Agent 体系。目标是 DSH `0.3.0-rc.2` 的 **Web profile**，包括保留四个原生编码预设的派生 profile。
 
 [安装、升级与卸载](docs/install.md) · [平台和版本兼容矩阵](docs/compatibility.md) · [发布清单](docs/release-checklist.md)
 
-- **版本钉死**：仅面向 **`@deepseek-ai/dsh@0.3.0-rc.1`**（不提供跨版本抽象层）。该版本仍是 npm `next` 通道的候选版，尚无 `0.3.0` 正式版。
+- **版本要求**　`agy2dsh@0.2.2` 仅支持 **`@deepseek-ai/dsh@0.3.0-rc.2`**。升级和回退都需要将插件与宿主配对。
 - **运行条件**：Node `^24.22.3 || >=26.13.1`，需 `node:sqlite`、子进程、stdio 和本机回环。无额外 npm 运行时依赖。CLI 插件安装需要 pnpm，推理需要 AGY。卸载保留会话和受管二进制。
-- **实测边界**：Linux x64、Windows x64 已测 DSH 组合和 AGY 1.5.30 的 ACP 初始化。空白目录新建真实会话需要登录。Windows Optimized 在 Windows 使用上游 DSH 的 PowerShell 工具（`pwsh`），默认 `workspace-write` 下读写、取消和后台任务实测通过；不要求 MSYS2 或 Git Bash，`read-only` 拒绝执行且不自动放宽。[配置与限制](docs/install.md#windows-上的-agy-optimized)。dj-pc 现有 Desktop `0.2.2-rc.3` 已在运行，非交互 SSH 无法完成安装器或 GUI 初始化，未替换。macOS、Android 和 DSH Go 真机待验。
+- **验证范围**　rc.2 的离线回归针对 Linux x64。此前 Windows x64 的 [PowerShell 工具](docs/install.md#windows-上的-agy-optimized)、Desktop 和 AGY 1.5.30 初始化记录对应旧版本。rc.2 的真实 AGY 推理、Windows、macOS、Android 和 DSH Go 真机仍待验。
 - **shell 跟随宿主**：AGY Optimized 读取 DSH 公开的 `ctx.shell.program` 决定工具名、提示词和执行器；Windows 上暴露 `pwsh` 并复用上游 PowerShell 执行器，Unix 仍是 Bash，冻结 E2 工具面不变。
 - **两条执行路径，共用 DSH 会话和前端**：DSH Native 保留原生 ReactLoopAgent、工具注册和执行；经 Antigravity 推理时，由 AgyBridgeHost 用 ACP 和原生 MCP 的挂起点交换工具调用与结果，不是直连模型 API。AGY Native 和 AGY Optimized 仍由 AGY 执行循环；DSH 承担正式模式的宿主管理。
 - **不实现新远程协议**：上游 DSH Go Remote 与手机 PRoot Local 是独立链路。见 [Remote 验收及限制](docs/research/dsh-go-remote.md) 和 [Local 预检及限制](docs/research/dsh-go-local.md)。
@@ -20,13 +20,13 @@
 | AGY Optimized | `agy-optimized-preview` | AGY 循环加候选提示词和工具；不宣称优于原版 | 同 AGY Native |
 | 实验对照 | `agy-optimized-e2` 等 | 不作为正式产品模式；E2 实验源码冻结 | 不以产品策略改写对照条件 |
 
-**新建会话。** 正式目录提供 Standard、PTC、Minimal、Creator（`cordis`）、AGY Native 和 AGY Optimized。前四项沿用 DSH 本地化和模型默认值，在模型选择器中选 `antigravity-acp` 即可接入 AGY。Web 开启“编码工具”时可选六项，关闭时 DSH 会隐藏 PTC 和 Minimal。第三方预设照常追加。`0.3.0-rc.1` 新增上游 `chat` 预设，本插件不接管、不复制，保留其原生组合。DSH 设置页仍按上游规则把四个原生预设归为内置，两个 AGY 预设归为自定义。
+**新建会话。** 正式目录提供 Standard、PTC、Minimal、Creator（`cordis`）、AGY Native 和 AGY Optimized。前四项沿用 DSH 本地化和模型默认值，在模型选择器中选 `antigravity-acp` 即可接入 AGY。Web 开启“编码工具”时可选六项，关闭时 DSH 会隐藏 PTC 和 Minimal。另有上游原生 `chat`，第三方预设照常追加。DSH 设置页按上游规则把四个原生预设归为内置，两个 AGY 预设归为自定义。
 
-**历史兼容。** `0.3.0-rc.1` 的预设声明仍没有 `hidden` 或别名字段。[插件入口](src/index.mjs)继续用 Cordis `ctx.accessor` 在 `agentPresets/list` 返回前排除 `agy-dsh-standard`、`agy-dsh-ptc`、`agy-dsh-minimal`、`agy-dsh-cordis` 和 `agy-optimized-e2`。若旧默认值指向这些 ID，仅在读取默认值时映射到对应原生模式或 `agy-optimized-preview`，不写回配置。完整注册表、显式 ID 解析和挂载仍可用，按原会话的预设投影恢复。旧会话可回显原始 ID。显式指定兼容 ID 的客户端仍可调用它们，目录过滤不承担访问控制。
+**历史兼容。** `0.3.0-rc.2` 的预设声明仍没有 `hidden` 或别名字段。[插件入口](src/index.mjs)继续用 Cordis `ctx.accessor` 在 `agentPresets/list` 返回前排除 `agy-dsh-standard`、`agy-dsh-ptc`、`agy-dsh-minimal`、`agy-dsh-cordis` 和 `agy-optimized-e2`。若旧默认值指向这些 ID，仅在读取默认值时映射到对应原生模式或 `agy-optimized-preview`，不写回配置。完整注册表、显式 ID 解析和挂载仍可用，按原会话的预设投影恢复。旧会话可回显原始 ID。显式指定兼容 ID 的客户端仍可调用它们，目录过滤不承担访问控制。
 
 **RCM 目录。** 独立的 `rcm-dev-agent-bridge` 读取宿主 `agentPresets.list()` 全表并与 `config.presets` 取交集，RCM 服务端再按自己的 `bridge.presets` 过滤。同步正式新建目录需在 RCM 侧单独核对两处配置，保留获准的第三方项和已有会话绑定。此 bundle 不会修改这些配置。
 
-**第三方插件。** Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。同作用域已有同名 `edit` 时，在设置选择 **第三方 edit**，重载配置后由该插件独立注册；也可选 Pi 或 DSH 原生。三种模式均保留 stock `apply_patch`，Minimal 与独立第三方预设不变。`0.3.0-rc.1` 的公开工具接口仍不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
+**第三方插件。** Cordis 不合并嵌套插件列表，`profile`、`DSH_HOME` 和 `--patch` 仍可整体替换 canonical 配置。同作用域已有同名 `edit` 时，在设置选择 **第三方 edit**，重载配置后由该插件独立注册；也可选 Pi 或 DSH 原生。三种模式均保留 stock `apply_patch`，Minimal 与独立第三方预设不变。`0.3.0-rc.2` 的公开工具接口仍不提供注册来源。插件记录固定上游组件注册的实际定义；Standard 默认延迟其中的次要工具，自定义同名工具不继承该默认。显式 `deferLoading` 优先，`acp.standardAutoDefer: false` 可关闭默认。不会自动接管同名第三方 edit。恢复 stock edit 可用 `node scripts/generate-presets.mjs <dsh-web-app-package-dir> --stock-edit-overlay` 生成覆盖。
 
 **模型身份。** DSH 经 `antigravity-acp` 调用任何模型（包括 Gemini、Claude）时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider；没有默认 persona 的辅助调用保持原样，AGY Native 保留原生身份；可在统一插件配置的 `prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
 
@@ -37,6 +37,8 @@
 ## 官方 WebUI 设置
 
 在 DSH Web 的已安装插件列表打开 **Antigravity 适配器**。页面显示宿主 CLI 安装状态、可用版本、本机 Google 登录状态和预计 MCP 通道；压缩模型沿用 DSH 模型目录。Pi / 原生 / 第三方 edit 选择需重载配置，独立第三方预设仍各自管理。管理安装、更新和交互登录默认关闭，需宿主明确授予动作和浏览器 Origin；没有交互式宿主终端时只能在宿主终端发起官方登录。详情见[宿主管理与安全边界](docs/host-actions.md)。
+
+**压缩回退模型。** 当 `antigravity-acp` 的摘要请求超过 AGY 重放预算时，适配器会把同一份待摘要历史交给回退模型。设置中可选择非 AGY 模型，保存时一起写入 `compactor.fallbackProvider` 和 `compactor.fallbackModel`。选“宿主默认模型”会清除两项，使用宿主默认路由。若默认路由也是 AGY 或不可用，则保留超限错误。该行为不更改会话主模型。使用前请确认回退提供商可以处理这些历史数据。
 
 ## AGY 二进制管理、原生 Google 登录与会话一致性
 
@@ -72,7 +74,7 @@ node bin/agy2dsh.mjs auth logout
 ### 3. 模型动态发现、Thinking Level 与历史/状态一致性
 - **动态发现**：自动探测 `agy acp` 实时暴露的模型列表、图像多模态能力（`inputModalities`）及 `thought_level`（`low` / `medium` / `high` / `xhigh`），同时兼容裸模型 ID + `thought_level` 与带档位后缀的模型 ID（如 `gemini-4-hydrogen-high`），并注册到 DSH `registerConfigurableProviders` / `registerModelDiscovery`。
 - **历史一致性与 Checkpoint/Fork/Rewind**（[src/acp/reconcile.mjs](./src/acp/reconcile.mjs)、[src/acp/conversation-store.mjs](./src/acp/conversation-store.mjs)）：
-  - 在 `end_turn` 通过 Node 24 内置 `node:sqlite` 只读读取 AGY 会话高水位标记与 `v2:` 前缀指纹，写入 DSH 持久 `AssistantMessage.source.replayState`（不修改 AGY SQLite schema）。
+  - 在工具调用挂起时和 `end_turn` 时通过 Node 24 内置 `node:sqlite` 只读读取 AGY 会话高水位标记与 `v2:` 前缀指纹，写入 DSH 持久 `AssistantMessage.source.replayState`。AGY 在轮末返回独占末行的 HTTP 错误时，轮次标记为失败，已提交的工具检查点可用于后续恢复。
   - 正常续写/工具返回/模型或 Thinking Level 切换走实时 `resume`（保留 prompt cache）；
   - DSH 会话分支/回溯/编辑/进程重启后，自动匹配最近一致的 `replayState` checkpoint 并通过 `VACUUM INTO` 复制截断出新 UUID 分支会话（`restore`），若不可用则退回带 150 KB 安全上限的 `<conversation-checkpoint>` 重放（`fresh`）；
   - DSH 压缩（内置或第三方 `CompactionEngine`）改写表面历史后，自动感知前缀变化并开启干净新原生会话承接摘要；
@@ -85,7 +87,7 @@ node bin/agy2dsh.mjs auth logout
 
 ## 第三方 DSH 插件生态使用方式
 
-第三方插件开发者**不需要知道 `agy2dsh` 的存在**，只需遵循标准 DSH `0.3.0-rc.1` 插件规范发布：
+第三方插件开发者**不需要知道 `agy2dsh` 的存在**，只需遵循标准 DSH `0.3.0-rc.2` 插件规范发布：
 
 ```bash
 # 1. 安装 agy2dsh
@@ -120,7 +122,7 @@ compactor:
 
 ### 轮内压缩：交接执行器，不改写模型请求
 
-- **DSH Native（包括 Standard）**：由 `0.3.0-rc.1` 的 `BasicCompactionEngine` 监听 `agent/pre-step`，在 DSH 已提交工具结果、准备下一步时压缩。[同轮回归](test/dsh-ecosystem-compat.test.mjs)用真实 DSH 引擎和 token meter、隔离的摘要 fixture 路由及 ACP/MCP 测试 worker，验证主 ACP prompt 仍停在工具挂起点时只调用一次摘要；主桥接根据改写后的 DSH 历史旋转 ACP 会话，保留工具结果并继续**同一个 DSH turn**。它没有改写 AGY 的 HTTP 请求，也不证明同 profile 的第二个 AGY 进程能绕开 presence lock。
+- **DSH Native（包括 Standard）**：由 `0.3.0-rc.2` 的 `BasicCompactionEngine` 监听 `agent/pre-step`，在 DSH 已提交工具结果、准备下一步时压缩。[同轮回归](test/dsh-ecosystem-compat.test.mjs)用真实 DSH 引擎和 token meter、隔离的摘要 fixture 路由及 ACP/MCP 测试 worker，验证主 ACP prompt 仍停在工具挂起点时只调用一次摘要；主桥接根据改写后的 DSH 历史旋转 ACP 会话，保留工具结果并继续**同一个 DSH turn**。它没有改写 AGY 的 HTTP 请求，也不证明同 profile 的第二个 AGY 进程能绕开 presence lock。
 - **AGY Native / Optimized（默认关闭）**：宿主管理员可设置 `acp.nativeStepEndpoint: http://127.0.0.1:<port>`，并为 `acp.geminiDir` 指定独立的绝对路径，预先在该 profile 的 `antigravity-cli/settings.json` 选定 `modelProvider: "gemini"`。端点须是宿主明确提供的、无需客户端凭据的 Gemini 兼容本地网关；不是任意 URL、OAuth 或云端 Google API。插件只向专用 worker 传入自建回环地址和固定非密钥占位符，relay 不转发占位符，不读取真实凭据。为 preset 配置现有、独立的非 AGY 摘要 provider/model；未配置时不启动轮内压缩。关闭或移除 `nativeStepEndpoint` 并重载即可恢复原路径。冻结 E2 不读取该设置。
 
 **交接顺序：**[`openStepLoopback`](src/acp/step-loopback.mjs) 比对生成请求末尾 `functionResponse` 的 `run_command` ID 与当前 ACP prompt 已登记的 `toolCallId`；标题、目录、计量和其它不匹配请求不触发压缩。不按请求次数触发、不改写 `contents`。匹配后由目前 preset 的 `compactIfNeeded('pressure')` 决定是否压缩；未达到阈值时原样释放。达到阈值时，旧会话继续持有原生工具；新的 ACP 会话使用压缩后历史和待完成任务 ID 先做一次确认，旧请求始终不转发。等所有已登记命令从旧 ACP 会话获得带 `exit_code` 的真实终态，检查后台状态，再取消并关闭旧 prompt，向新会话交付明确标注的结果并完成同一个 DSH turn。状态消息属于历史/上下文，不会伪造跨会话 `functionResponse`，也不重新提交命令。候选 prompt 使用受支持的 ACP 输入携带一次性标记，以便共享 worker 的 relay 只放行该候选请求；标记不是授权凭据。
@@ -196,11 +198,11 @@ dsh plugin --profile web remove agy2dsh
 
 ## 已知限制与不适用边界（诚实标注）
 
-1. **版本锁定**：目标及离线测试为 `@deepseek-ai/dsh@0.3.0-rc.1`；不承诺兼容 `0.2.3-alpha.3` 或未来版本。`0.3.0` 正式版发布后须重新比对生成器和测试。
+1. **版本锁定**　`engines.dsh` 和可选 peer 都精确匹配 `0.3.0-rc.2`。更换宿主版本前须重新比对生成器和测试。
 2. **原版 AGY 内部压缩不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Optimized 由 DSH 计量可见历史并决定压缩，候选会话准备成功后持久化待重放状态，在下一次真实用户请求中重放保留历史与图片，不额外发起 bootstrap 推理，不把旧工具结果提升成系统指令。收到 ACP 原生压缩通知时标记执行上下文失同步，而不是覆盖 DSH 历史；上述 A/B 计数不证明 ACP 通知或历史对账。旧 Native 会话及其私有状态在确认完整迁移前保留。
    - 传输限制：1.5.28 的隔离回环实测中，240,080 字节分为三个 ACP 文本块仍发生主模型出站截断（第三块仅剩 31,929 个填充字符，末尾标记丢失），PNG 完整转发；因此保留 150,000 字节保守传输拒绝保护，不截断 DSH 持久化历史，也不保证该保护阈值对所有版本/模型都充分。
 3. **双通道依赖**：自动模式识别到 AGY `>= 1.5.26` 时走单通道。低版本、版本无法识别或显式 `dual` 时，急切工具通道要求 `PATH` 中有 `nc`。
-4. **不能通用兼容的插件类型（DSH `0.3.0-rc.1` / ACP 边界）**：
+4. **不能通用兼容的插件类型（DSH `0.3.0-rc.2` / ACP 边界）**：
    - 直接假设底层 provider 是原生 HTTP SDK（如拦截 `fetch`、强依赖 OpenAI/Anthropic 专属 wire 字段或 vendor-specific `providerOptions` / `toolUpdate: 'addition-only'` wire 协议）的插件；
    - 依赖在 `AGY Native`（原生 AGY 工具循环）内部注入 DSH 工具/提示词的插件——`AGY Native` 保留原生工具循环，需要 DSH 工具生态请使用 DSH Native 或第三方 DSH 预设；
    - 需要模型输出非文本/非工具块（例如原生音频流或提供商私有 server-side tool 协议）的插件（`agy 1.5.26` 声明 `promptCapabilities: { image: true, audio: false, embeddedContext: true }`）。
@@ -223,12 +225,11 @@ dsh plugin --profile web remove agy2dsh
 
 ## 维护者：重新生成与离线验证
 
-本插件应装在带上游四个编码预设的 DSH 0.3.0-rc.1 profile，且位于 Web bundle 后。生成器以已安装的 `@deepseek-ai/dsh-web-app` 为源，保留上游 `order`（`chat` 占第 2 位），只改有冲突的 edit 行，保留完整上游配置（包括 `!!js`、分组、提示词与平台开关）。升级宿主时先审阅生成差异，再打包：
+本插件应装在带上游四个编码预设的 DSH 0.3.0-rc.2 profile，且位于 Web bundle 后。生成器以已安装的 `@deepseek-ai/dsh-web-app` 为源，保留上游 `order`（`chat` 占第 2 位）、`!!js`、分组、提示词与平台开关。四项均替换压缩命令，除 Minimal 外还替换文件工具注册行。升级宿主时先审阅生成差异，再打包。
 
 ```sh
 node scripts/generate-presets.mjs /path/to/node_modules/@deepseek-ai/dsh-web-app
 node scripts/generate-presets.mjs /path/to/node_modules/@deepseek-ai/dsh-web-app --check
-AGY_BIN=/nonexistent npm test
-# 真实 DSH 0.3.0-rc.1 运行时 + 合成 ACP；直接 HTTP/Typert 不等于 DSH Go Remote 真机。
-AGY2DSH_DSH_DIR=/path/to/0.3.0-rc.1-runtime AGY_BIN=/nonexistent AGY2DSH_DISABLE_LIVE_PROBE=1 npm test
+# 在空白 HOME 下运行，指定含 node_modules 的 DSH 安装目录。集成测试会短暂启动回环 Web 进程。
+AGY2DSH_DSH_DIR=/path/to/0.3.0-rc.2/app AGY_BIN=/nonexistent AGY2DSH_DISABLE_LIVE_PROBE=1 node --test --test-concurrency=1 test/*.test.mjs
 ```

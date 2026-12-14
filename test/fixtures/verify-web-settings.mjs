@@ -29,5 +29,17 @@ export async function verifyWebSettings({rpc,httpRequest,base,authCookie}) {
   const enabled=await read()
   assert.equal(enabled.value.compactor.interceptNativeAutoCheckpoint,true)
   assert.equal((await write([{op:'unset',path:checkpoint}],enabled.revision)).result?.ok,true)
-  assert.equal((await read()).value.compactor.interceptNativeAutoCheckpoint,false)
+  const restored=await read()
+  assert.equal(restored.value.compactor.interceptNativeAutoCheckpoint,false)
+
+  // Exercise the actual volatile settings schema with a pair, without invoking a model.
+  const pair = { fallbackProvider: 'fixture', fallbackModel: 'offline-summary' }
+  const setPair = Object.entries(pair).map(([key, value]) => ({ op: 'set', path: ['compactor', key], value }))
+  assert.equal((await write(setPair, restored.revision)).result?.ok, true)
+  const configured = await read()
+  for (const [key, value] of Object.entries(pair)) assert.equal(configured.value.compactor[key], value)
+  const unsetPair = setPair.map(({ path }) => ({ op: 'unset', path }))
+  assert.equal((await write(unsetPair, configured.revision)).result?.ok, true)
+  const cleared = await read()
+  for (const key of Object.keys(pair)) assert.equal(cleared.value.compactor[key], restored.value.compactor[key])
 }
