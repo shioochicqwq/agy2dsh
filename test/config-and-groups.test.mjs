@@ -96,10 +96,18 @@ test('Frozen E2 is strictly E2 (never E4) and clearly labeled Experimental', () 
 test('product modes share DSH compaction while the E2 control stays frozen', () => {
   const cfg = normalizeConfig({ compactor: {
     summarizationProvider: 'deepseek', summarizationModel: 'deepseek-flash',
+    fallbackProvider: 'deepseek-official', fallbackModel: 'deepseek-flash',
   } })
   assert.equal(cfg.dshPinnedVersion, DSH_PINNED_VERSION)
   assert.equal(cfg.compactor.summarizationProvider, 'deepseek')
   assert.equal(cfg.compactor.summarizationModel, 'deepseek-flash')
+  assert.equal(cfg.compactor.fallbackProvider, 'deepseek-official')
+  assert.equal(cfg.compactor.fallbackModel, 'deepseek-flash')
+  // A fallback route is a pair: half a route means "unset", not a broken request.
+  const half = normalizeConfig({ compactor: { fallbackProvider: 'deepseek-official' } })
+  assert.equal(half.compactor.fallbackProvider, '')
+  assert.equal(half.compactor.fallbackModel, '')
+  assert.equal(normalizeConfig({}).compactor.fallbackProvider, '')
   for (const presetId of ['agy-native', 'standard', 'agy-optimized-preview']) {
     assert.equal(resolveEffectiveSessionPolicy(cfg, { presetId }).compactor.mode, 'dsh')
   }

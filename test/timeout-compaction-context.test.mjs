@@ -286,3 +286,107 @@ test('AGY auxiliary compaction resolves DSH request image data, not byte length'
   assert.deepEqual(disposals, [{ deleteOwned: true }])
   assert.equal(adapter.getSessionHost('summary-test'), undefined)
 })
+
+test('AGY compaction that overflows the replay budget is summarized by the fallback route', async () => {
+  const overflow = {
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: {
+        code: 'CONTEXT_WINDOW_EXCEEDED',
+        message: 'Antigravity CLI conversation replay is 154629 bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.',
+      },
+    },
+  }
+  const delegated = []
+  const disposals = []
+  const summary = [
+    { type: 'text-delta', text: '<compacted-summary>' },
+    { type: 'text-delta', text: 'work so far' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+  const makeAdapter = (config, { defaultSelection } = {}) => createAgyLlmAdapter(config, {
+    enableLiveProbe: false,
+    ctx: {
+      get: (key) => key === 'agentDefaultModel' && defaultSelection
+        ? { currentSelection: () => defaultSelection }
+        : undefined,
+      llm: {
+        async *stream(request) {
+          delegated.push(request)
+          yield* summary
+        },
+      },
+    },
+    createHost: () => ({
+      async *stream() {
+        yield overflow
+      },
+      async dispose(options) { disposals.push(options) },
+    }),
+  })
+  const request = {
+    sessionId: 'conv-overflow',
+    provider: 'antigravity-acp',
+    model: 'claude-opus-5-5',
+    purpose: 'compaction',
+    system: 'system prompt',
+    maxTokens: 4096,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'long history' }] }],
+  }
+  const collect = async (adapter, options = request) => {
+    const chunks = []
+    for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+    return chunks
+  }
+
+  // 1. Configured fallback route replaces the failed AGY summary, not the error.
+  const configured = makeAdapter({ compactor: { fallbackProvider: 'deepseek-official', fallbackModel: 'deepseek-flash' } })
+  assert.deepEqual(await collect(configured), summary)
+  assert.equal(delegated.length, 1)
+  assert.equal(delegated[0].provider, 'deepseek-official')
+  assert.equal(delegated[0].model, 'deepseek-flash')
+  assert.equal(delegated[0].purpose, 'compaction')
+  assert.equal(delegated[0].sessionId, undefined, 'an auxiliary summary must not inherit the AGY session')
+  assert.equal(delegated[0].system, 'system prompt')
+  assert.equal(delegated[0].maxTokens, 4096)
+  assert.deepEqual(delegated[0].messages, request.messages)
+  assert.deepEqual(disposals, [{ deleteOwned: true }])
+  await configured.disposeAll()
+
+  // 2. Unset falls back to the deployment default model, not to AGY.
+  delegated.length = 0
+  const auto = makeAdapter({}, { defaultSelection: { provider: 'deepseek-official', model: 'deepseek-flash' } })
+  assert.deepEqual(await collect(auto), summary)
+  assert.equal(delegated[0].provider, 'deepseek-official')
+  await auto.disposeAll()
+
+  // 3. A default that is still AGY changes nothing: the error surfaces as before.
+  delegated.length = 0
+  const sameRoute = makeAdapter({}, { defaultSelection: { provider: 'antigravity-acp', model: 'claude-opus-5-5' } })
+  assert.deepEqual(await collect(sameRoute), [overflow])
+  assert.equal(delegated.length, 0)
+  await sameRoute.disposeAll()
+
+  // 4. A broken fallback route must not hide the original overflow.
+  delegated.length = 0
+  const broken = createAgyLlmAdapter({ compactor: { fallbackProvider: 'missing', fallbackModel: 'missing' } }, {
+    enableLiveProbe: false,
+    ctx: {
+      get: () => undefined,
+      llm: { async *stream() { throw new Error('unknown provider: missing') } },
+    },
+    createHost: () => ({
+      async *stream() { yield overflow },
+      async dispose() {},
+    }),
+  })
+  assert.deepEqual(await collect(broken), [overflow])
+  await broken.disposeAll()
+
+  // 5. A normal turn is never rerouted; only compaction may borrow another route.
+  const sessionTurn = makeAdapter({ compactor: { fallbackProvider: 'deepseek-official', fallbackModel: 'deepseek-flash' } })
+  assert.deepEqual(await collect(sessionTurn, { ...request, purpose: undefined }), [overflow])
+  assert.equal(delegated.length, 0)
+  await sessionTurn.disposeAll()
+})

@@ -64,6 +64,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     interceptNativeAutoCheckpoint: false,
     summarizationProvider: '',
     summarizationModel: '',
+    // Route used to summarize when the AGY replay budget rejects the history.
+    // Empty means "the deployment default model", read from the host.
+    fallbackProvider: '',
+    fallbackModel: '',
   }),
   remote: Object.freeze({
     // Upstream ccch1mneyyy/dsh-Go connects via native dsh web HTTP/WS or ds-harness-remote plugin.
@@ -141,6 +145,8 @@ export function normalizeConfig(raw = {}) {
     : (isValidAutoCompactOverride(rawComp.nativeAutoCompactOverride) ? rawComp.nativeAutoCompactOverride.trim() : DEFAULT_CONFIG.compactor.nativeAutoCompactOverride)
   const summarizeProvider = typeof rawComp.summarizationProvider === 'string' ? rawComp.summarizationProvider.trim() : ''
   const summarizeModel = typeof rawComp.summarizationModel === 'string' ? rawComp.summarizationModel.trim() : ''
+  const fallbackProvider = typeof rawComp.fallbackProvider === 'string' ? rawComp.fallbackProvider.trim() : ''
+  const fallbackModel = typeof rawComp.fallbackModel === 'string' ? rawComp.fallbackModel.trim() : ''
   const compactor = {
     nativeAutoCompactOverride,
     interceptNativeAutoCheckpoint: rawComp.interceptNativeAutoCheckpoint === true,
@@ -148,6 +154,8 @@ export function normalizeConfig(raw = {}) {
     nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
     summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',
     summarizationModel: summarizeProvider && summarizeModel ? summarizeModel : '',
+    fallbackProvider: fallbackProvider && fallbackModel ? fallbackProvider : '',
+    fallbackModel: fallbackProvider && fallbackModel ? fallbackModel : '',
   }
 
   const rawRemote = input.remote && typeof input.remote === 'object' ? input.remote : {}

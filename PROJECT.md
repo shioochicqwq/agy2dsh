@@ -110,3 +110,13 @@
 - 可观测性：`AgyBridgeHost` 新增 `onCheckpointError`，`llm-provider.mjs` 接到 `ctx.logger.warn`；原先 `#turnEnded` 里静默吞掉异常的 `catch` 已删除，改为经该回调上报。
 - 回归：`test/omp-acp-capabilities.test.mjs` 新增 2 项——park 阶段记录 checkpoint 且宿主中断后走 fork（提示词不含历史、suffix < 1000 字节、fork UUID 与源不同），以及快照回退读取与非可写 sidecar 的具名报错。临时移除 park 处的 checkpoint 记录，新测试即失败，确认不是空测试。Linux x64：除安装型 e2e `dsh-plugin-integration.test.mjs` 外 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；该 e2e 因本会话沙箱对 `~/.npm`、corepack 与 pnpm store 只读而无法执行，与本改动无关。
 - 成本：6.1 MB 真实 AGY 库上一次 checkpoint 读取约 9.6 ms，常规小库更快；频率为每个工具调用一次。
+
+## 2026-12-14 · 压缩撞 AGY 重放预算时自动改用回退模型
+
+- 现象：AGY 会话的历史超过 150 KB 后，普通轮次报 `CONTEXT_WINDOW_EXCEEDED`，DSH 随即触发自动压缩，而压缩请求仍走同一条 AGY 路由，被同一个预算拒收；用户把会话模型切到 `deepseek-official/deepseek-flash` 后手动 `/compact` 依旧报同一错误（会话 `3f8a351a`，seq 253-257）。
+- 原因：`@deepseek-ai/dsh-compaction-basic` 的 `conversationTarget()` 依次取“最后一条 assistant 消息的路由 → 会话请求头 → agent 选项”；切换模型只影响下一轮请求，不改变已存在的 assistant 消息。该会话最后一条 assistant 消息仍是 `antigravity-acp/claude-opus-5-5`，因此压缩始终回到 AGY，形成“要先压缩才能继续、压缩又需要越过预算”的死锁。
+- 实现：AGY 适配器在一次压缩请求（`purpose === 'compaction'`）收到重放预算失败时，把同一份 `messages` 委派给回退路由重新生成摘要，并转发其流式分块；调用方仍以为摘要来自原路由，DSH 的压缩流程无需改动，Standard 预设与 AGY 预设都覆盖。
+- 配置：新增成对的 `compactor.fallbackProvider` / `compactor.fallbackModel`（空 = 未设置）。两者都为空时自动使用宿主 `agentDefaultModel.currentSelection()` 的模型，即“非 AGY 模式下的默认模型”；若该默认模型本身是 `antigravity-acp` 则视为无回退，维持原有报错。
+- 边界：回退路由绝不接受 `antigravity-acp`（同预算再试一次没有意义）；委派请求不带 `sessionId`，避免回退适配器继承它没有产生过的 AGY 会话状态；回退路由自身失败时只记录日志并照常抛出原始溢出错误，不掩盖真实原因；普通轮次不会被改写路由。
+- 设置页：新增“压缩回退模型”选择器（首位“宿主默认模型”＝清空两个键），模型来自目录且过滤掉 `antigravity-acp` 组；`src/webui/schema.mjs` 同步暴露两个可写键，README 速查同步更新。
+- 回归：`test/timeout-compaction-context.test.mjs` 新增 1 项覆盖五种情形（配置回退、自动回退、默认模型仍是 AGY、回退路由损坏、普通轮次不改路由）；`test/config-and-groups.test.mjs` 覆盖成对归一化，`test/webui-settings.test.mjs` 覆盖设置页选项过滤与提交。去掉委派分支后新测试失败，确认非空测试。Linux x64：除安装型 e2e 外 122 项，120 通过、0 失败、2 项本机 AGY 认证探测跳过。未在真实 AGY 上复验端到端压缩，未部署、未推送、未动生产配置。

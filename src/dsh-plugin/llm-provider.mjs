@@ -268,6 +268,84 @@ export function createAgyLlmAdapter(
     return ctx[key]
   }
 
+  /**
+   * The AGY replay budget rejects a history the CLI would silently truncate. A
+   * summarization request cannot shrink below the history it must read, so the
+   * summary has to come from a route that is not bound by that budget — otherwise
+   * the session deadlocks: it needs compaction, and compaction needs the budget.
+   */
+  const COMPACTION_REPLAY_OVERFLOW = /conversation replay is \d+ bytes, above the \d+-byte limit/i
+
+  function resolveCompactionFallback(config) {
+    const provider = config.compactor.fallbackProvider
+    const model = config.compactor.fallbackModel
+    if (provider && model) return provider === AGY_PROVIDER_ID ? undefined : { provider, model }
+    // Unset means "whatever a fresh agent would start on", as long as that route
+    // is not AGY itself — falling back to the same budget would change nothing.
+    let selection
+    try {
+      selection = getService('agentDefaultModel')?.currentSelection?.()
+    } catch {
+      selection = undefined
+    }
+    const defaultProvider = selection?.provider
+    const defaultModel = selection?.model
+    if (typeof defaultProvider !== 'string' || typeof defaultModel !== 'string') return undefined
+    if (!defaultProvider || !defaultModel || defaultProvider === AGY_PROVIDER_ID) return undefined
+    return { provider: defaultProvider, model: defaultModel }
+  }
+
+  function compactionFallbackFor(chunk, options, config) {
+    if (options.purpose !== 'compaction') return undefined
+    if (chunk?.type !== 'finish' || chunk.reason?.kind !== 'error') return undefined
+    const message = chunk.reason?.failure?.message
+    if (typeof message !== 'string' || !COMPACTION_REPLAY_OVERFLOW.test(message)) return undefined
+    return resolveCompactionFallback(config)
+  }
+
+  function reportCompactionFallback(route, failure) {
+    const message = `agy2dsh compaction replay exceeded the AGY budget; summarizing with ${route.provider}/${route.model}: ${failure?.message ?? ''}`
+    try {
+      if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+      else if (typeof ctx?.logger?.debug === 'function') ctx.logger.debug(message)
+    } catch {
+      /* diagnostics must never break a request */
+    }
+  }
+
+  function reportCompactionFallbackFailure(route, error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    const message = `agy2dsh compaction fallback ${route.provider}/${route.model} failed: ${detail}`
+    try {
+      if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+      else if (typeof ctx?.logger?.debug === 'function') ctx.logger.debug(message)
+    } catch {
+      /* diagnostics must never break a request */
+    }
+  }
+
+  /**
+   * Re-run the same summarization request on a route that accepts the history.
+   * `sessionId` is deliberately dropped: this is an auxiliary one-shot call, and
+   * carrying the session id would let the fallback adapter inherit AGY session
+   * state it never produced.
+   */
+  async function* delegateSummary(route, options) {
+    const llm = ctx?.llm ?? getService('llm')
+    if (typeof llm?.stream !== 'function') {
+      throw new Error('No LLM service is available for the configured compaction fallback model')
+    }
+    yield* llm.stream({
+      provider: route.provider,
+      model: route.model,
+      messages: options.messages,
+      ...(typeof options.system === 'string' && options.system ? { system: options.system } : {}),
+      ...(Number.isFinite(options.maxTokens) && options.maxTokens > 0 ? { maxTokens: options.maxTokens } : {}),
+      purpose: 'compaction',
+      signal: options.signal,
+    })
+  }
+
   function resolveSessionCwd(sessionId) {
     const sessions = getService('sessions')
     if (sessionId && typeof sessions?.get === 'function') {
@@ -474,6 +552,19 @@ export function createAgyLlmAdapter(
           const nativeState = effectiveOptions.sessionId && getService('agy2dsh')?.stateStore?.get?.(effectiveOptions.sessionId)
           const handoff = planCompactionHandoff(effectiveOptions, session, nativeState)
           for await (const chunk of ephemeral.stream(effectiveOptions, { cwd, resolveImage, ...(handoff ? { handoff } : {}) })) {
+            const fallback = compactionFallbackFor(chunk, effectiveOptions, config)
+            if (fallback) {
+              reportCompactionFallback(fallback, chunk.reason?.failure)
+              try {
+                yield* delegateSummary(fallback, effectiveOptions)
+              } catch (error) {
+                // A misconfigured fallback must not hide the original failure:
+                // report why the detour failed, then surface the real cause.
+                reportCompactionFallbackFailure(fallback, error)
+                yield chunk
+              }
+              return
+            }
             yield chunk
           }
         } finally {

@@ -13,7 +13,10 @@ test('native bundle page registers only while served; stages a version-fenced mo
   const mod=manifest.factory(id=>id==='react'?react:id==='@deepseek-ai/dsh-client-ui-primitives/client'?components:assert.fail(id))
   const value={defaultPreset:'agy-optimized-e2'}
   const form={getSnapshot:()=>({status:'ready',value,writable:true,revision:11}),mutate:async(...args)=>{ops.push(args);return true}}
-  const catalog={ok:true,value:{groups:[]}}
+  const catalog={ok:true,value:{groups:[
+    {id:'antigravity-acp',name:'Antigravity',models:[{id:'claude-opus-5-5',name:'Opus 5.5'}]},
+    {id:'deepseek-official',name:'DeepSeek',models:[{id:'deepseek-flash',name:'Flash'}]},
+  ]}}
   const ctx={locale:{register:()=>()=>{}},remote:{models:{catalog:async()=>catalog},settings:{}},configForms:{get:()=>form,whileServed:(ids,fn)=>{assert.equal(ids.join(), 'agy2dsh');return fn()}},slots:{inject:(_n,fn)=>fn(),register:(s,p)=>{assert.equal(s.key,'agy2dsh');assert.equal(s.name,'plugins.bundle.config');page=p;props=s.inject();return()=>{page=null}}},effect:fn=>disposers.push(fn())}
   mod.apply(ctx)
   assert.ok(mod.inject.includes('remote.models'))
@@ -35,6 +38,19 @@ test('native bundle page registers only while served; stages a version-fenced mo
   assert.equal(ops.length,0)
   await render().props.onSave()
   assert.deepEqual(JSON.parse(JSON.stringify(ops)),[[[{op:'set',path:['compactor','interceptNativeAutoCheckpoint'],value:true},{op:'set',path:['compactor','summarizationProvider'],value:'other'},{op:'set',path:['compactor','summarizationModel'],value:'example'}],11]])
+  // The compaction fallback offers the host default plus non-AGY routes only:
+  // falling back to AGY would hit the same replay budget again.
+  state[3]=catalog.value.groups
+  const fallbackPicker=render().children.find(x=>x?.props?.label==='fallback').props
+  assert.equal(fallbackPicker.value,'')
+  assert.deepEqual(JSON.parse(JSON.stringify(fallbackPicker.options)), [{id:'',label:'fallbackAuto'},{id:JSON.stringify(['deepseek-official','deepseek-flash']),label:'DeepSeek / Flash'}])
+  fallbackPicker.pick(JSON.stringify(['deepseek-official','deepseek-flash']))
+  await render().props.onSave()
+  assert.deepEqual(JSON.parse(JSON.stringify(ops.at(-1))),[[{op:'set',path:['compactor','fallbackProvider'],value:'deepseek-official'},{op:'set',path:['compactor','fallbackModel'],value:'deepseek-flash'}],11])
+  // Choosing the host default again clears both halves of the pair.
+  render().children.find(x=>x?.props?.label==='fallback').props.pick('')
+  await render().props.onSave()
+  assert.deepEqual(JSON.parse(JSON.stringify(ops.at(-1))),[[{op:'unset',path:['compactor','fallbackProvider']},{op:'unset',path:['compactor','fallbackModel']}],11])
   disposers.reverse().forEach(fn=>fn());assert.equal(page,null)
 })
 test('host read samples current volatile values without dropping unedited host-only config',()=>{
