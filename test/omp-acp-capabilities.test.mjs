@@ -12,10 +12,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import {
@@ -36,6 +36,7 @@ import {
   deleteConversation,
   forkConversation,
   readConversationCheckpoint,
+  readStoreSnapshot,
 } from '../src/acp/conversation-store.mjs'
 import {
   REPLAY_TEXT_LIMIT,
@@ -603,6 +604,172 @@ test('conversation-store reads WAL-safe node:sqlite checkpoints, forks with VACU
 
     await deleteConversation(dir, forkId)
     assert.equal(existsSync(conversationStorePath(dir, forkId)), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('conversation-store retries an unopenable store on a private snapshot and names a sidecar failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-snapshot-'))
+  try {
+    const sourceId = randomUUID()
+    const storePath = createFakeAgySqliteDb(dir, sourceId, { steps: 2, generations: 1, executions: 1 })
+    const conversations = dirname(storePath)
+
+    // The live store refuses the connection; the snapshot of the same bytes reads.
+    const seen = []
+    const rows = readStoreSnapshot(storePath, (file) => {
+      seen.push(file)
+      if (file === storePath) {
+        throw Object.assign(new Error('unable to open database file'), { errcode: 14 })
+      }
+      const db = new DatabaseSync(file, { readOnly: true })
+      try {
+        return db.prepare('SELECT count(*) AS c FROM steps').get().c
+      } finally {
+        db.close()
+      }
+    })
+    assert.equal(rows, 2, 'snapshot must expose the same rows')
+    assert.equal(seen.length, 2)
+    assert.notEqual(seen[1], storePath)
+    assert.equal(existsSync(seen[1]), false, 'snapshot is removed after the read')
+    assert.equal(existsSync(storePath), true, 'the live store is never moved or rewritten')
+
+    // A real non-openable connection is not retried into a wrong answer.
+    assert.throws(
+      () => readStoreSnapshot(storePath, () => {
+        throw new Error('Antigravity CLI conversation identity mismatch')
+      }),
+      /identity mismatch/,
+      'a non-open failure must surface unchanged',
+    )
+
+    // Refusing to record the digest->fingerprint sidecar is reported by name,
+    // because a later restore cannot verify a fork without it.
+    chmodSync(conversations, 0o500)
+    try {
+      assert.throws(
+        () => readConversationCheckpoint(dir, sourceId, createHash('sha256').update('sidecar').digest('hex')),
+        /checkpoint sidecar is not writable/,
+      )
+    } finally {
+      chmodSync(conversations, 0o700)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a parked tool call records a checkpoint so a host lost mid-turn restores instead of replaying', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-park-cp-'))
+  try {
+    const prompts = []
+    const loadedIds = []
+    const startTransport = async (opts) => {
+      let currentSid = null
+      let resolveExited
+      const exited = new Promise((r) => { resolveExited = r })
+      const connection = {
+        async initialize() {
+          return { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' } }
+        },
+        async newSession() {
+          currentSid = randomUUID()
+          createFakeAgySqliteDb(dir, currentSid, { steps: 2, generations: 1, executions: 1 })
+          return {
+            sessionId: currentSid,
+            configOptions: [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }],
+          }
+        },
+        async loadSession(params) {
+          loadedIds.push(params.sessionId)
+          currentSid = params.sessionId
+          return {
+            configOptions: [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }],
+          }
+        },
+        async closeSession() { return {} },
+        async setSessionConfigOption() { return { configOptions: [] } },
+        async cancel() {},
+        prompt(params) {
+          const text = params.prompt.map((b) => b.text || '').join('\n')
+          prompts.push(text)
+          return new Promise((resolve) => {
+            queueMicrotask(async () => {
+              if (text.includes('USE_TOOL')) {
+                opts.onUpdate({
+                  sessionId: currentSid,
+                  update: { sessionUpdate: 'tool_call', title: 'mcp_ide-tools_acme_calc' },
+                })
+                const reply = await opts
+                  .onCall('acme_calc', { a: 1, b: 2 }, currentSid)
+                  .catch(() => ({ content: [{ text: 'dropped' }] }))
+                opts.onUpdate({
+                  sessionId: currentSid,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `RESULT=${reply.content[0].text}` } },
+                })
+              } else {
+                opts.onUpdate({
+                  sessionId: currentSid,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RESUMED' } },
+                })
+              }
+              resolve({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } })
+            })
+          })
+        },
+      }
+      return { connection, exited, close() { resolveExited(0) } }
+    }
+    const tools = [
+      { name: 'acme_calc', description: 'Add two numbers', parameters: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } } },
+    ]
+    const collect = async (stream) => {
+      const out = []
+      for await (const c of stream) out.push(c)
+      return out
+    }
+
+    const hostA = new AgyBridgeHost({ geminiDir: dir, startTransport })
+    const u1 = { role: 'user', content: [{ type: 'text', text: 'USE_TOOL' }] }
+    const s1 = await collect(hostA.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1], tools }))
+    const finish1 = s1.at(-1)
+    assert.equal(finish1.reason.kind, 'tool-calls')
+    // The parked message is the last one DSH commits, so it must carry the
+    // checkpoint: a turn that dies afterwards has no end_turn message to anchor on.
+    assert.deepEqual(finish1.replayState?.response?.checkpoint, { steps: 2, generations: 1, executions: 1 })
+    const conversationId = finish1.replayState.response.conversationId
+
+    // The host is lost mid-turn: the parked tool call never receives a result,
+    // which is how a quota 429, an abort, or a killed host all end.
+    await hostA.dispose({ deleteOwned: false })
+
+    const tc = s1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const a1 = {
+      role: 'assistant',
+      // Exactly the blocks the bridge emitted: the digest binds DSH's transcript
+      // to the checkpoint, so an invented extra block would break the match.
+      content: [tc],
+      source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-neon', replayState: finish1.replayState },
+    }
+    const tr1 = { role: 'tool', toolCallId: tc.id, isError: false, content: [{ type: 'text', text: '3' }] }
+    const u2 = { role: 'user', content: [{ type: 'text', text: 'continue after the host died' }] }
+
+    const hostB = new AgyBridgeHost({ geminiDir: dir, startTransport })
+    const s2 = await collect(
+      hostB.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, tr1, u2], tools }),
+    )
+    assert.equal(s2.at(-1).reason.kind, 'stop')
+    assert.equal(loadedIds.length, 1, 'the parked checkpoint must be forked, not reopened as a new session')
+    assert.notEqual(loadedIds[0], conversationId, 'a fork is a new conversation UUID')
+    const resumed = prompts.at(-1)
+    // The fork carries the history; only the tools result and the new input go
+    // over the wire, so the 150 KB replay budget is never reached.
+    assert.ok(!resumed.includes('USE_TOOL'), 'the forked checkpoint already holds the earlier history')
+    assert.ok(resumed.length < 1000, `replayed suffix stays tiny, got ${resumed.length} bytes`)
+    assert.ok(resumed.includes('continue after the host died'), 'only the new input is sent')
+    await hostB.dispose({ deleteOwned: false })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

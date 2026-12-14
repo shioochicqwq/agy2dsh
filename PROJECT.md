@@ -100,3 +100,13 @@
 - 继续排查客户端模块 404：`__DSH_BOOT__.entries` 含 `agy2dsh`；实际启动批次 URL 含 `agy2dsh/client.js`，请求返回 200。此前用单模块组合 `/plugins/??agy2dsh/client.js&rev=...` 得到 404 属于无效探测，不代表模块未加载。
 - 插件详情页 DOM 中 `[data-plugin-config]` 存在，包含适配器回退模式、MCP 通道、Pi 批量编辑、AGY 默认身份、Standard 渐进披露、AGY 自动 checkpoint、压缩模型、打开宿主配置及宿主 AGY CLI 状态。设置页只是位于长 README 下方，需要滚动。截图 `delivery/screenshots/06-plugin-settings-page.png`。
 - 因此前一轮“设置页缺失”的结论作废；Desktop 设置页通过。AGY CLI 未安装、Google 未登录仍是真实推理阻塞；包描述仍写 0.2.3-alpha.3 的文案问题仍在。
+
+## 2026-12-14 · AGY SQLite checkpoint 在异常结束时仍可恢复
+
+- 现象：会话 `3f8a351a`（provider `antigravity-acp`，`claude-opus-5-5` → `gemini-4-neon`）连续报 `Antigravity CLI conversation replay is 154629 bytes, above the 150000-byte limit`，手动 `/compact` 同样失败：压缩摘要请求走同一 provider，被同一道上限拦住，错误提示“先压缩”但压缩自己进不去，形成死锁。
+- 根因：`planTurn` 的 `restore` 档只认 assistant 消息 `source.replayState` 里的 SQLite checkpoint，而 checkpoint 原本只在 `end_turn` 收尾时读取（`#turnEnded`）。该会话 turn 1 以限流错误结束（`turn/end` `QUOTA` 429），没有 end_turn 消息；整份会话 32 条带 `replayState` 的 assistant 消息 checkpoint 全为 `undefined`。用户随后切换模型，`parkedTurnMoves` 又作废了 live ledger，于是只剩 `fresh` 全量文本重放（220283 字节）→ 撞 150000 字节预算被拒发。
+- 修复 1：新增 `#recordCheckpoint`，在 tool-call park 边界也为即将提交的 assistant 消息记录 checkpoint（受 `nativeCompacted`、`summaryOnly` 保护，同一会话同一原因只上报一次）。park 消息是失败轮里 DSH 唯一已提交的锚点，因此限流、abort、宿主丢失之后，下一轮可以 fork 该 checkpoint 只发后缀，不再整段重放。
+- 修复 2：`conversation-store.mjs` 读取改为 `readStoreSnapshot`——先直连只读打开；遇到 `SQLITE_CANTOPEN` 或 `SQLITE_READONLY`（WAL 库要在不可写目录里建 `-shm`）时，把库与 `-wal`/`-shm` 复制到临时目录读快照，读完删除，绝不改动原库；fork 的源库读取走同一路径。sidecar `.checkpoints` 写不进去时抛出带完整路径的错误，而不是留到后来表现为“没有 checkpoint”。
+- 可观测性：`AgyBridgeHost` 新增 `onCheckpointError`，`llm-provider.mjs` 接到 `ctx.logger.warn`；原先 `#turnEnded` 里静默吞掉异常的 `catch` 已删除，改为经该回调上报。
+- 回归：`test/omp-acp-capabilities.test.mjs` 新增 2 项——park 阶段记录 checkpoint 且宿主中断后走 fork（提示词不含历史、suffix < 1000 字节、fork UUID 与源不同），以及快照回退读取与非可写 sidecar 的具名报错。临时移除 park 处的 checkpoint 记录，新测试即失败，确认不是空测试。Linux x64：除安装型 e2e `dsh-plugin-integration.test.mjs` 外 121 项，119 通过、0 失败、2 项本机 AGY 认证探测跳过；该 e2e 因本会话沙箱对 `~/.npm`、corepack 与 pnpm store 只读而无法执行，与本改动无关。
+- 成本：6.1 MB 真实 AGY 库上一次 checkpoint 读取约 9.6 ms，常规小库更快；频率为每个工具调用一次。

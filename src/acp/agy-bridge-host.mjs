@@ -828,6 +828,7 @@ export class AgyBridgeHost {
   #announcementWaiters = new Set()
   #processStarts = 0
   #listChangedRefreshes = 0
+  #checkpointFailures = new Set()
 
   constructor({
     geminiDir,
@@ -840,6 +841,7 @@ export class AgyBridgeHost {
     nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
     nativeCheckpointCopy,
     onModelContextWindow,
+    onCheckpointError,
     startTransport,
     resolveImage,
     holdLimitMs = HOLD_LIMIT_MS,
@@ -863,6 +865,7 @@ export class AgyBridgeHost {
       nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
       nativeCheckpointCopy,
       onModelContextWindow: typeof onModelContextWindow === 'function' ? onModelContextWindow : undefined,
+      onCheckpointError: typeof onCheckpointError === 'function' ? onCheckpointError : undefined,
       startTransport: startTransport ?? startDefaultBridgeTransport,
       resolveImage,
       holdLimitMs,
@@ -1600,6 +1603,37 @@ export class AgyBridgeHost {
     return await result.promise
   }
 
+  /**
+   * Record the AGY SQLite checkpoint for a message DSH is about to commit.
+   *
+   * Called at every safe boundary, not only at `end_turn`: a turn that later dies
+   * (quota 429, abort, host loss) leaves the committed assistant message behind,
+   * so the next request can fork that checkpoint instead of replaying the whole
+   * transcript as text under the 150 KB budget. A missing checkpoint is not an
+   * error here, but its cause is reported once per conversation.
+   */
+  #recordCheckpoint(conversationId, digest, step) {
+    if (this.#conversation?.nativeCompacted === true || step?.summaryOnly) return undefined
+    try {
+      return this.#options.readCheckpoint(this.#geminiDir, conversationId, digest, this.#appDataDir) ?? undefined
+    } catch (error) {
+      this.#reportCheckpointError(error, conversationId)
+      return undefined
+    }
+  }
+
+  #reportCheckpointError(error, conversationId) {
+    const message = error?.message ?? String(error)
+    const key = `${conversationId}\u0000${message}`
+    if (this.#checkpointFailures.has(key)) return
+    this.#checkpointFailures.add(key)
+    try {
+      this.#options.onCheckpointError?.(error, { conversationId, message })
+    } catch {
+      /* diagnostics must never break the turn */
+    }
+  }
+
   #park(pending, step) {
     const conversationId = this.#conversation?.id
     if (!conversationId) throw new Error('Antigravity CLI conversation is unavailable')
@@ -1610,7 +1644,8 @@ export class AgyBridgeHost {
     const assistantMsg = step.emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
-    const payload = { type: 'antigravityCli', conversationId, digest }
+    const checkpoint = this.#recordCheckpoint(conversationId, digest, step)
+    const payload = { type: 'antigravityCli', conversationId, digest, ...(checkpoint ? { checkpoint } : {}) }
     step.emitter.finish('tool-calls', payload)
     this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id }
     step.done.resolve()
@@ -1767,15 +1802,11 @@ export class AgyBridgeHost {
     const assistantMsg = emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
-    let checkpoint
     const nativeCompacted = this.#conversation?.nativeCompacted === true
-    if (response?.stopReason === 'end_turn' && !nativeCompacted && !step.summaryOnly) {
-      try {
-        checkpoint = this.#options.readCheckpoint(this.#geminiDir, turn.conversationId, digest, this.#appDataDir)
-      } catch {
-        /* no local SQLite checkpoint (e.g. mock transport); live continuation stays active */
-      }
-    }
+    const checkpoint =
+      response?.stopReason === 'end_turn'
+        ? this.#recordCheckpoint(turn.conversationId, digest, step)
+        : undefined
     const payload = {
       type: 'antigravityCli',
       conversationId: turn.conversationId,

@@ -224,6 +224,21 @@ export function createAgyLlmAdapter(
     }
   }
 
+  /**
+   * A missing SQLite checkpoint silently degrades every later request to a full
+   * transcript replay, which is exactly where the 150 KB budget fails. Surface the
+   * cause once per conversation instead of dropping it in a catch block.
+   */
+  function reportCheckpointError(error, info) {
+    const message = `agy2dsh checkpoint unavailable for ${info?.conversationId ?? 'conversation'}: ${info?.message ?? error?.message ?? error}`
+    try {
+      if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+      else if (typeof ctx?.logger?.debug === 'function') ctx.logger.debug(message)
+    } catch {
+      /* diagnostics must never break a request */
+    }
+  }
+
   async function resolveCatalog() {
     const config = readConfig()
     if (cachedModels && Date.now() - cachedAt < CATALOG_TTL_MS) {
@@ -383,6 +398,7 @@ export function createAgyLlmAdapter(
       nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
       nativeCheckpointCopy: primary ? nativeCheckpointBinary(config) : undefined,
       onModelContextWindow: recordObservedContextWindow,
+      onCheckpointError: reportCheckpointError,
       progressiveDisclosure: config.acp.progressiveDisclosure,
       mcpChannelMode: config.acp.mcpChannelMode,
       ...(startTransport ? { startTransport } : {}),

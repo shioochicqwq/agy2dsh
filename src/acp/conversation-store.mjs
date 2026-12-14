@@ -10,8 +10,9 @@
  * operate exclusively on a fresh `VACUUM INTO` copy with a new UUID.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_APP_DATA_DIR } from './agy-auth.mjs'
@@ -19,6 +20,7 @@ import { DEFAULT_APP_DATA_DIR } from './agy-auth.mjs'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const DIGEST_RE = /^[0-9a-f]{64}$/
 const FINGERPRINT_PREFIX = 'v2:'
+const STORE_SIDECARS = ['-wal', '-shm']
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -92,6 +94,80 @@ function prefixFingerprint(db, checkpoint) {
   return FINGERPRINT_PREFIX + hash.digest('hex')
 }
 
+/**
+ * SQLite reports an unopenable WAL store either as SQLITE_CANTOPEN (14) or, when
+ * it needs to create the `-shm` index in a directory it cannot write, as
+ * SQLITE_READONLY (8) — "attempt to write a readonly database". Nothing in this
+ * module writes to the live store, so both mean "retry on a snapshot".
+ */
+const isStoreOpenFailure = (error) => {
+  const primary = Number(error?.errcode) & 0xff
+  if (primary === 14 || primary === 8) return true
+  return /unable to open database file|attempt to write a readonly database/i.test(error?.message ?? '')
+}
+
+/**
+ * Read the live AGY store, and fall back to a private snapshot when it cannot be
+ * opened. A WAL database creates its `-shm` index beside the file, so a host that
+ * may read the store but not write its directory (read-only mount, restricted
+ * data dir, sandboxed host) fails even for a read-only connection. The snapshot
+ * is copied with its sidecars, read, and removed; the live store is never written.
+ */
+export function readStoreSnapshot(store, read) {
+  try {
+    return read(store)
+  } catch (error) {
+    // A store that does not exist is reported as such; only an unreadable one
+    // is worth a snapshot.
+    if (!isStoreOpenFailure(error) || !existsSync(store)) throw error
+    const dir = mkdtempSync(path.join(tmpdir(), 'agy2dsh-store-'))
+    try {
+      const snapshot = path.join(dir, path.basename(store))
+      copyFileSync(store, snapshot)
+      for (const suffix of STORE_SIDECARS) {
+        try {
+          copyFileSync(`${store}${suffix}`, `${snapshot}${suffix}`)
+        } catch {
+          /* a WAL or shared-memory file that does not exist yet */
+        }
+      }
+      try {
+        return read(snapshot)
+      } catch (copyError) {
+        copyError.message = `Antigravity CLI conversation store is unreadable (${error.message}); snapshot read failed: ${copyError.message}`
+        throw copyError
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'EACCES') {
+        error.message = `Antigravity CLI conversation store is unreadable (${error.message})`
+      }
+      throw error
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+}
+
+function inspectStore(file, id) {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.exec('BEGIN')
+    try {
+      assertIdentity(db, id)
+      const checkpoint = highWaterMarks(db)
+      assertCheckpoint(checkpoint)
+      const fingerprint = prefixFingerprint(db, checkpoint)
+      db.exec('COMMIT')
+      return { checkpoint, fingerprint }
+    } catch (err) {
+      try { db.exec('ROLLBACK') } catch { /* ignore */ }
+      throw err
+    }
+  } finally {
+    db.close()
+  }
+}
+
 function recordedFingerprint(store, checkpoint, digest) {
   let records
   try {
@@ -136,29 +212,21 @@ export function readConversationCheckpoint(geminiDir, id, digest, appDataDir = D
     throw new Error('Invalid Antigravity CLI transcript digest')
   }
   const store = conversationStorePath(geminiDir, id, appDataDir)
-  const db = new DatabaseSync(store, { readOnly: true })
-  let checkpoint
-  let fingerprint
+  const { checkpoint, fingerprint } = readStoreSnapshot(store, (file) => inspectStore(file, id))
   try {
-    db.exec('BEGIN')
-    try {
-      assertIdentity(db, id)
-      checkpoint = highWaterMarks(db)
-      assertCheckpoint(checkpoint)
-      fingerprint = prefixFingerprint(db, checkpoint)
-      db.exec('COMMIT')
-    } catch (err) {
-      try { db.exec('ROLLBACK') } catch { /* ignore */ }
-      throw err
-    }
-  } finally {
-    db.close()
+    appendFileSync(
+      `${store}.checkpoints`,
+      `${JSON.stringify({ digest, checkpoint, fingerprint })}\n`,
+      { mode: 0o600 },
+    )
+  } catch (error) {
+    // The sidecar binds digest to fingerprint, and a fork cannot be verified
+    // without it. Say so instead of failing later as an unexplained replay.
+    throw Object.assign(
+      new Error(`Antigravity CLI checkpoint sidecar is not writable: ${store}.checkpoints (${error.code ?? error.message})`),
+      { cause: error },
+    )
   }
-  appendFileSync(
-    `${store}.checkpoints`,
-    `${JSON.stringify({ digest, checkpoint, fingerprint })}\n`,
-    { mode: 0o600 },
-  )
   return checkpoint
 }
 
@@ -176,13 +244,15 @@ export function forkConversation(geminiDir, sourceId, checkpoint, digest, appDat
   const forkId = randomUUID()
   const target = conversationStorePath(geminiDir, forkId, appDataDir)
   try {
-    const source = new DatabaseSync(store, { readOnly: true })
-    try {
-      assertIdentity(source, sourceId)
-      source.prepare('VACUUM INTO ?').run(target)
-    } finally {
-      source.close()
-    }
+    readStoreSnapshot(store, (file) => {
+      const source = new DatabaseSync(file, { readOnly: true })
+      try {
+        assertIdentity(source, sourceId)
+        source.prepare('VACUUM INTO ?').run(target)
+      } finally {
+        source.close()
+      }
+    })
     const fork = new DatabaseSync(target)
     try {
       fork.exec('BEGIN IMMEDIATE')
