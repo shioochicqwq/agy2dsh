@@ -29,7 +29,7 @@ export function permissionCatalog(sandbox = {}) {
 }
 
 /** Official ACP child arguments. Full access is the only mode that removes --sandbox. */
-export function agyAcpArgs({ geminiDir, logFile, permissionPreset = 'workspace-write', agent, ideMcpPort } = {}) {
+export function agyAcpArgs({ geminiDir, appDataDir, logFile, permissionPreset = 'workspace-write', agent, ideMcpPort } = {}) {
 	if (!isValidPermissionPreset(permissionPreset)) throw new Error('agy-permission-preset-unknown');
 	const full = permissionPreset === 'danger-full-access';
 	return [
@@ -39,6 +39,7 @@ export function agyAcpArgs({ geminiDir, logFile, permissionPreset = 'workspace-w
 		'--disable-telemetry',
 		...(agent ? ['--agent', agent] : []),
 		...(geminiDir ? ['--gemini-dir', geminiDir] : []),
+		...(appDataDir ? ['--app-data-dir', appDataDir] : []),
 		...(ideMcpPort ? ['--ide-mcp-port', String(ideMcpPort)] : []),
 		...(logFile ? ['--log-file', logFile] : []),
 	];

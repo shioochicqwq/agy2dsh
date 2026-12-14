@@ -1,16 +1,16 @@
 /**
  * DSH Agent implementation backed by official Antigravity ACP v1.
  *
- * Bridges all 3 harness groups (AGY Native, DSH Native [Standard/PTC/Minimal/Creator],
- * AGY Optimized [Experimental · Frozen E2]) onto DSH's native Session, Agent,
+ * Bridges AGY Native and Optimized Preview onto DSH's native Session, Agent,
  * Approval, UserQuestions, Permission, and Compaction seams so BOTH DSH Web UI
  * and unmodified upstream `ccch1mneyyy/dsh-Go` (via SSH or `ds-harness-remote`)
  * work seamlessly with zero new protocols.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { importHostModule } from '../node-runtime.mjs'
 import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
 import { resolveHostShell } from '../dsh-native/host-shell.mjs'
 import { deleteConversation, readConversationCheckpoint } from '../acp/conversation-store.mjs'
@@ -20,6 +20,7 @@ import { isNativePlanPermission, reviewNativePlan } from './plan-review.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
 import { openInvocationHooks } from '../acp/invocation-hooks.mjs'
 import { LOCAL_GEMINI_MARKER, openStepLoopback } from '../acp/step-loopback.mjs'
+import { DSH_APP_DATA, ensureDshProfile, markGeneration, openDshGeneration, prepareGeneration } from '../acp/dsh-generation.mjs'
 import { defaultGeminiDir, resolveAgyBinary, verifyNativeCheckpointBinary } from '../acp/agy-binary.mjs'
 import { formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
@@ -50,11 +51,12 @@ import {
   resolveHarnessAcpOverlay,
 } from '../dsh-native/agent-bundle.mjs'
 import { AGY_PROVIDER_ID, nativeCheckpointBinary, resolveEffectiveSessionPolicy } from '../config.mjs'
+import { AGY2DSH_VERSION } from '../version.mjs'
 
 const INIT_PARAMS = {
   protocolVersion: 1,
   clientCapabilities: { elicitation: { form: {} }, session: { compaction: {} } },
-  clientInfo: { name: 'agy2dsh', version: '0.1.0' },
+  clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
 }
 const CANCEL_OUTCOME = { outcome: { outcome: 'cancelled' } }
 const CANCEL_ELICITATION = { action: 'cancel' }
@@ -185,12 +187,14 @@ export class AgyAcpAgent {
     this.disposed = false
     this.pendingPermissions = new Map()
     this.pendingQuestions = new Map()
+    this.previewJobs = new Set()
     this._lastContextWindow = undefined
     this.nativeStatus = saved?.nativeStatus ?? {}
     this.historyIncomplete = saved?.historyIncomplete === true
     this._cancelTimer = null
 
-    const lastSelection = this.session.snapshotEvents?.().findLast((e) => e.type === 'model/selection')?.data
+    const lastSelection = this.session.snapshotEvents?.().findLast((e) => e.type === 'model/selection')?.data ??
+      this.session.requestHeader?.()?.config
     this._hasExplicitModel = Boolean(lastSelection?.provider && lastSelection?.model) || typeof options.model === 'string'
     this._selectedModel = lastSelection?.provider && lastSelection?.model ? lastSelection : {
       provider: this.options.provider || AGY_PROVIDER_ID,
@@ -198,6 +202,10 @@ export class AgyAcpAgent {
       ...(this.options.reasoningEffort ? { reasoningEffort: this.options.reasoningEffort } : {}),
     }
 
+    // Pre-routing state files always refer to the original AGY login profile.
+    const lastUsed = this.session.requestHeader?.()?.config
+    this.binding = saved?.binding ?? this._bindingFor(this.nativeId && this.policy.compactor.enabled
+      ? (lastUsed?.provider === AGY_PROVIDER_ID ? lastUsed : { provider: AGY_PROVIDER_ID }) : this._selectedModel)
     this._nextTurn = []
     this._nextStep = []
     this._idleWaiters = []
@@ -205,15 +213,10 @@ export class AgyAcpAgent {
     this.model = {
       current: () => ({ ...this._selectedModel }),
       select: (selection) => {
-        if (this.policy.presetId === 'agy-optimized-preview' && this.nativeId &&
-            this._previewIdentityFor(this._selectedModel) !== this._previewIdentityFor(selection)) {
-          throw new Error('Start a new Optimized Preview session to change the identity family')
-        }
+        if (!selection?.provider || !selection.model) throw new Error('Select a provider and model together')
+        this.session.append('model/selection', { ...selection })
         this._hasExplicitModel = true
         this._selectedModel = { ...selection }
-        try {
-          this.session.append('model/selection', { ...selection })
-        } catch { /* ignore if session closed */ }
       },
     }
 
@@ -275,6 +278,7 @@ export class AgyAcpAgent {
   _persistState() {
     this.stateStore.set(this.id, {
       nativeId: this.nativeId,
+      binding: this.binding,
       presetId: this.policy.presetId,
       group: this.policy.group,
       dshNativeMode: this.policy.dshNativeMode,
@@ -502,8 +506,78 @@ export class AgyAcpAgent {
     return antigravityIdentityFor({ ...selection, enabled: this.config.prompt.identity.enabled }) ?? ''
   }
 
+  _bindingFor(selected, persona) {
+    if (!this.policy.compactor.enabled) return { provider: AGY_PROVIDER_ID }
+    const { provider, model, reasoningEffort } = selected
+    return { provider, model, reasoningEffort,
+      identity: this.policy.presetId === 'agy-optimized-preview' && Boolean(this._previewIdentityFor(selected)),
+      personaHash: persona ? createHash('sha256').update(persona).digest('hex') : undefined }
+  }
+
+  // The deployment and scoped persona are the only DSH system sections that
+  // belong in an AGY loop. Never append DSH tools or its runtime instructions.
+  async _persona(selection, signal) {
+    const prompt = this._service('systemPrompt')
+    if (!this.policy.compactor.enabled || !prompt?.assemble) return ''
+    const { renderPrompt, PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION } = await importHostModule('@deepseek-ai/dsh-system-prompt')
+    const assembly = await prompt.assemble({ agent: this, scope: this, signal, modelSelection: selection })
+    const sections = assembly.sections.filter(s => s.name === PERSONA_PREFIX_SECTION || s.name === PERSONA_SUFFIX_SECTION)
+    return renderPrompt({ ...assembly, sections, variables: { ...assembly.variables, model: selection.model } })
+  }
+
+  _sessionParams(cwd, overlay) {
+    const append = this._activeTurn?.persona ?? this.workerPersona
+    return { cwd, mcpServers: overlay?.acpMcpServers ?? [],
+      ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}) }
+  }
+
+  _appDataDir() {
+    return this.binding.provider === AGY_PROVIDER_ID ? this.config.acp.appDataDir : DSH_APP_DATA
+  }
+
+  // Change the worker only between prompts. Replaying the committed DSH
+  // surface keeps prior tool results as history, never executable requests.
+  async _prepareProjection(ts, userMessage, signal, { missing = false } = {}) {
+    if (!this.policy.compactor.enabled) {
+      if (ts.selectedModel.provider !== AGY_PROVIDER_ID) throw new Error('Frozen E2 only supports its original AGY provider')
+      return
+    }
+    ts.persona = await this._persona(ts.selectedModel, signal)
+    const next = this._bindingFor(ts.selectedModel, ts.persona)
+    const changed = next.provider !== this.binding.provider || (ts.external && next.model !== this.binding.model) ||
+      next.identity !== this.binding.identity || next.personaHash !== this.binding.personaHash
+    if (this.nativeId && !changed && !missing) return
+    if (this.previewJobs.size) throw new Error('Collect the final Preview job_output on the current model before switching')
+    if (this.historyIncomplete || (this.nativeId && this._nativeHasRunningTasks()) || this.pendingPermissions.size || this.pendingQuestions.size) {
+      throw new Error('AGY cannot switch models until the current tools and history have settled')
+    }
+    const retained = this.session.deriveMessages?.()
+    if ((this.nativeId || this.turnNumber > 1) && !retained) throw new Error('DSH history unavailable for the selected model')
+    if (missing && !retained?.length) throw new Error('AGY session is missing and DSH has no history to restore')
+    if (retained?.length) ts.replay = await nativeReplayPrompt(retained, userMessage, this._imageResolver(signal))
+    signal.throwIfAborted()
+    if (this.nativeId) {
+      ts.previous = { nativeId: this.nativeId, binding: this.binding, generation: this.generation,
+        previousNativeIds: this.previousNativeIds, appliedCompactionId: this.appliedCompactionId,
+        nativeCheckpoint: this.nativeCheckpoint, nativeReplayPending: this.nativeReplayPending,
+        nativeStatus: this.nativeStatus, workerPersona: this.workerPersona, _lastContextWindow: this._lastContextWindow }
+      await this._closeAcp()
+      this.previousNativeIds = [...this.previousNativeIds, { nativeId: this.nativeId, generation: this.generation,
+        binding: this.binding, compactionId: this.appliedCompactionId }]
+      this.generation++
+      this.nativeId = null
+      this.nativeStatus = {}
+      this._lastContextWindow = undefined
+    }
+    this.binding = next
+    this.nativeCheckpoint = null
+    this.appliedCompactionId = latestNativeCheckpoint(this.session)?.id ?? null
+    this.nativeReplayPending = Boolean(ts.replay)
+    this.nativeContextDirty = false
+  }
+
   _buildOverlay({ cwd, mode }) {
-    const selected = this._activeTurn?.selectedModel ?? this._selectedModel
+    const selected = this._activeTurn?.selectedModel ?? this.binding
     // The host's mounted executor is the one shell fact the plugin reads;
     // everything AGY needs (tool name, prompt, executor) follows it.
     const shell = resolveHostShell(this.ctx)
@@ -511,7 +585,7 @@ export class AgyAcpAgent {
       cwd,
       dshHome: process.env.DSH_HOME,
       // Use the effective launch mode, including the host's approval constraints.
-      permissionPreset: shell.dialect === 'pwsh' && this.policy.presetId === 'agy-optimized-preview'
+      permissionPreset: this.policy.presetId === 'agy-optimized-preview'
         ? mode : this.policy.permissionPreset,
       model: selected.model,
       optimizedIdentity: this._previewIdentityFor(selected),
@@ -520,7 +594,7 @@ export class AgyAcpAgent {
     if (overlay) {
       const bundleBase = this.config.acp.geminiDir || defaultGeminiDir()
       mkdirSync(bundleBase, { recursive: true })
-      materializeAgentBundle(overlay, { baseDir: bundleBase })
+      materializeAgentBundle(overlay, { baseDir: bundleBase, sessionMcp: this.policy.presetId === 'agy-optimized-preview' })
     }
     return overlay
   }
@@ -545,37 +619,47 @@ export class AgyAcpAgent {
         ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: this.policy.compactor.nativeAutoCompactOverride } : {}),
       ...(patched ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}),
     }
-    let relay, hooks
-    if (this.policy.compactor.enabled && this.config.acp.nativeInvocationHooks) {
-      if (this.config.acp.nativeStepEndpoint) throw new Error('Choose only one AGY step handoff mechanism')
-      hooks = await openInvocationHooks()
-      this.invocationHooks = hooks
-      extraEnv.AGY2DSH_INVOCATION = hooks.path
-    } else if (this.policy.compactor.enabled && this.config.acp.nativeStepEndpoint) {
-      const { geminiDir, appDataDir } = this.config.acp
-      if (!geminiDir || !isAbsolute(geminiDir) || resolve(geminiDir) === defaultGeminiDir() || appDataDir !== 'antigravity-cli') {
-        throw new Error('Native step handoff requires a dedicated Gemini profile')
-      }
-      let provider
-      try { provider = JSON.parse(readFileSync(resolve(geminiDir, appDataDir, 'settings.json'), 'utf8')).modelProvider } catch { /* opt-in requires an existing profile */ }
-      if (provider !== 'gemini') throw new Error('Native step handoff requires a configured local Gemini provider profile')
-      relay = await openStepLoopback({ upstream: this.config.acp.nativeStepEndpoint, ownerLocal: true })
-      this.stepLoopback = relay
-      Object.assign(extraEnv, { GOOGLE_GEMINI_BASE_URL: relay.origin, GEMINI_API_KEY: LOCAL_GEMINI_MARKER })
-    }
-    let conn
+    let relay, hooks, conn
+    const external = this.binding.provider !== AGY_PROVIDER_ID
+    if (!this._activeTurn) this.workerPersona = await this._persona(this.binding, this.activeAbort?.signal)
     try {
+      if (external) {
+        ensureDshProfile(this.config.acp.geminiDir || defaultGeminiDir())
+        relay = await openDshGeneration({ sessionId: this.id, preview: this.policy.presetId === 'agy-optimized-preview',
+          activeTurn: () => this._activeTurn, attachments: this._service('attachments'),
+          onUsage: (turn, usage, context) => this._observeExternalUsage(turn, usage, context) })
+        this.stepLoopback = relay
+        Object.assign(extraEnv, { GOOGLE_GEMINI_BASE_URL: relay.origin, GEMINI_API_KEY: relay.key, AGY_CLI_DISABLE_AUTO_UPDATE: '1' })
+      }
+      if (this.policy.compactor.enabled && this.config.acp.nativeInvocationHooks) {
+        if (this.config.acp.nativeStepEndpoint) throw new Error('Choose only one AGY step handoff mechanism')
+        hooks = await openInvocationHooks()
+        this.invocationHooks = hooks
+        extraEnv.AGY2DSH_INVOCATION = hooks.path
+      } else if (!external && this.policy.compactor.enabled && this.config.acp.nativeStepEndpoint) {
+        const { geminiDir, appDataDir } = this.config.acp
+        if (!geminiDir || !isAbsolute(geminiDir) || resolve(geminiDir) === defaultGeminiDir() || appDataDir !== 'antigravity-cli') {
+          throw new Error('Native step handoff requires a dedicated Gemini profile')
+        }
+        let provider
+        try { provider = JSON.parse(readFileSync(resolve(geminiDir, appDataDir, 'settings.json'), 'utf8')).modelProvider } catch { /* opt-in requires an existing profile */ }
+        if (provider !== 'gemini') throw new Error('Native step handoff requires a configured local Gemini provider profile')
+        relay = await openStepLoopback({ upstream: this.config.acp.nativeStepEndpoint, ownerLocal: true })
+        this.stepLoopback = relay
+        Object.assign(extraEnv, { GOOGLE_GEMINI_BASE_URL: relay.origin, GEMINI_API_KEY: LOCAL_GEMINI_MARKER })
+      }
       if (this.disposed) throw new Error('agy2dsh: agent disposed during connection setup')
       conn = this.connect({
         executable,
         cwd: launch.cwd,
         geminiDir: this.config.acp.geminiDir,
+        ...(external ? { appDataDir: DSH_APP_DATA } : {}),
         agent: overlay?.agentName,
         permissionPreset: launch.mode,
         sandbox: launch.sandbox,
         ...(Object.keys(extraEnv).length ? { extraEnv } : {}),
-        onUpdate: (params) => this._onAcpUpdate(params),
-        onRequest: (msg) => this._onAcpRequest(msg),
+        onUpdate: (params) => { if (this.conn === conn) this._onAcpUpdate(params) },
+        onRequest: (msg) => this.conn === conn && this._onAcpRequest(msg),
         onClose: () => {
           if (this.conn === conn) this.conn = null
           if (this.stepLoopback === relay) this.stepLoopback = null
@@ -599,41 +683,42 @@ export class AgyAcpAgent {
         throw new Error('agy2dsh: incompatible Antigravity ACP server')
       }
       this.acpCaps = hello.agentCapabilities ?? {}
-      const mcpServers = overlay?.acpMcpServers ?? []
+      const params = this._sessionParams(launch.cwd, overlay)
+      if (params._meta && !this.acpCaps._meta?.antigravity?.systemPrompt?.append) {
+        throw new Error('AGY did not advertise support for appending the configured persona')
+      }
       let sessionRes
       const parentSessionId = this.session?.header?.parentSessionId
       const parentSaved = parentSessionId ? this.stateStore.get(parentSessionId) : null
       if (this.nativeId && this.acpCaps?.sessionCapabilities?.resume) {
         sessionRes = await conn.request('session/resume', {
           sessionId: this.nativeId,
-          cwd: launch.cwd,
-          mcpServers,
+          ...params,
         }, 30_000)
       } else if (this.nativeId && this.acpCaps.loadSession === true) {
         sessionRes = await conn.request('session/load', {
           sessionId: this.nativeId,
-          cwd: launch.cwd,
-          mcpServers,
+          ...params,
         }, 30_000)
       } else if (this.nativeId) {
         throw new Error('AGY ACP cannot safely reopen the existing session')
-      } else if (!this.nativeId && parentSaved?.nativeId && this.acpCaps?.sessionCapabilities?.fork) {
+      } else if (!this.nativeReplayPending && !this._activeTurn?.previous && parentSaved?.nativeId &&
+          (parentSaved.binding?.provider ?? AGY_PROVIDER_ID) === this.binding.provider && this.acpCaps?.sessionCapabilities?.fork) {
         sessionRes = await conn.request('session/fork', {
           sessionId: parentSaved.nativeId,
-          cwd: launch.cwd,
-          mcpServers,
+          ...params,
         }, 30_000)
         this.nativeId = sessionRes.sessionId
         this._persistState()
       } else {
-        sessionRes = await conn.request('session/new', {
-          cwd: launch.cwd,
-          mcpServers,
-        }, 30_000)
+        sessionRes = await conn.request('session/new', params, 30_000)
+        if (!sessionRes?.sessionId || sessionRes.sessionId === this._activeTurn?.previous?.nativeId) {
+          throw new Error('AGY did not create a distinct native session')
+        }
         this.nativeId = sessionRes.sessionId
-        this._persistState()
+        if (!this._activeTurn?.previous) this._persistState()
       }
-      this.configOptions = normalizeConfigOptions(sessionRes?.configOptions, sessionRes?.modes)
+      this.configOptions = external ? [] : normalizeConfigOptions(sessionRes?.configOptions, sessionRes?.modes)
       return conn
     } catch (err) {
       this.conn = null
@@ -650,7 +735,7 @@ export class AgyAcpAgent {
     return readNativeArtifacts({
       nativeId,
       geminiDir: this.config.acp.geminiDir || defaultGeminiDir(),
-      appDataDir: this.config.acp.appDataDir,
+      appDataDir: this._appDataDir(),
     })
   }
 
@@ -717,10 +802,14 @@ export class AgyAcpAgent {
 
   async _syncModelToLiveAcp(conn = this.conn, nativeId = this.nativeId, configOptions = this.configOptions, { strict = false, requestTimeout = 15_000 } = {}) {
     if (!conn || !nativeId) return
+    if (this.binding.provider !== AGY_PROVIDER_ID) {
+      if (!this.stepLoopback?.key) throw new Error('DSH model worker disconnected')
+      return // The Gemini selector here only identifies the private ACP transport.
+    }
     const modelOpt = configOptions.find((o) => o.category === 'model')
-    const selected = this._activeTurn?.selectedModel ?? this._selectedModel
+    const selected = this._activeTurn?.selectedModel ?? (this.binding.model ? this.binding : this._selectedModel)
     const explicit = this._activeTurn?.hasExplicitModel ?? this._hasExplicitModel
-    const effortOpt = configOptions.find((o) => o.category === 'thought_level')
+    let effortOpt = configOptions.find((o) => o.category === 'thought_level')
     if (strict && !modelOpt) throw new Error('AGY did not advertise a model selector for the replacement session')
     let bundledEffort = false
     if (modelOpt && selected.model) {
@@ -736,11 +825,12 @@ export class AgyAcpAgent {
           sessionId: nativeId, configId: modelOpt.id, value: resolvedModel,
         }, requestTimeout)
         const current = currentAgyModel(result?.configOptions)
-        if (current !== undefined && current !== resolvedModel) throw new Error('Antigravity ACP reported a different active model')
-        modelOpt.currentValue = resolvedModel
+        if (current !== resolvedModel) throw new Error('Antigravity ACP did not confirm the selected model')
+        configOptions.splice(0, configOptions.length, ...normalizeConfigOptions(result.configOptions))
+        effortOpt = configOptions.find(o => o.category === 'thought_level')
       }
       bundledEffort = Boolean(selected.reasoningEffort && resolvedModel === `${selected.model}-${selected.reasoningEffort}`)
-    } else if (explicit && selected.model !== 'gemini-4-neon') {
+    } else if (explicit) {
       // Some resume responses omit the catalogue. Do not infer a route
       // from the CLI default for a different user-selected model.
       const result = await conn.request('session/set_config_option', {
@@ -749,27 +839,34 @@ export class AgyAcpAgent {
       if (currentAgyModel(result?.configOptions) !== selected.model) {
         throw new Error('Antigravity ACP did not confirm the selected model')
       }
+      configOptions.splice(0, configOptions.length, ...normalizeConfigOptions(result.configOptions))
+      effortOpt = configOptions.find(o => o.category === 'thought_level')
     }
-    if (strict && selected.reasoningEffort && !bundledEffort && (!effortOpt ||
+    if (selected.reasoningEffort && !bundledEffort && (!effortOpt ||
         !effortOpt.options.some((o) => o.value === selected.reasoningEffort))) {
       throw new Error('AGY could not preserve the original reasoning effort')
     }
-    if (!bundledEffort && effortOpt && selected.reasoningEffort && effortOpt.currentValue !== selected.reasoningEffort &&
-        effortOpt.options.some((o) => o.value === selected.reasoningEffort)) {
-      await conn.request('session/set_config_option', {
+    if (!bundledEffort && selected.reasoningEffort && effortOpt.currentValue !== selected.reasoningEffort) {
+      const result = await conn.request('session/set_config_option', {
         sessionId: nativeId, configId: effortOpt.id, value: selected.reasoningEffort,
       }, requestTimeout)
-      effortOpt.currentValue = selected.reasoningEffort
+      const options = normalizeConfigOptions(result?.configOptions)
+      if (options.find(o => o.category === 'thought_level')?.currentValue !== selected.reasoningEffort ||
+          currentAgyModel(options) !== currentAgyModel(configOptions)) {
+        throw new Error('Antigravity ACP did not confirm the selected reasoning effort')
+      }
+      configOptions.splice(0, configOptions.length, ...options)
     }
   }
 
   async _closeAcp() {
     const conn = this.conn
-    const relay = this.stepLoopback ?? this.invocationHooks
+    const relay = this.stepLoopback
+    const hooks = this.invocationHooks
     this.stepLoopback = null
     this.invocationHooks = null
     this.conn = null
-    if (!conn) { await relay?.close(); return }
+    if (!conn) { await Promise.all([relay?.close(), hooks?.close()]); return }
     try {
       if (this.nativeId) await conn.request('session/close', { sessionId: this.nativeId }, 3000)
     } catch { /* ignore */ }
@@ -778,7 +875,7 @@ export class AgyAcpAgent {
     } catch {
       try { conn.close() } catch { /* ignore */ }
     }
-    await relay?.close()
+    await Promise.all([relay?.close(), hooks?.close()])
   }
 
   async _wakeDriver() {
@@ -826,7 +923,7 @@ export class AgyAcpAgent {
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
       const prompt = conn.request('session/prompt', {
         sessionId: nativeId,
-        prompt: blocks,
+        prompt: markGeneration(blocks, owner),
       }, promptTimeout, { resetOnActivity: promptTimeout !== null })
       owner.steerPrompts.add(prompt)
       await prompt
@@ -877,22 +974,37 @@ export class AgyAcpAgent {
     let stopTrackingArtifacts
     let admitted = false
     try {
-      const conn = await this._ensureConnected()
+      // Resolve the destination before the compactor inspects its context
+      // window. A bad provider selection is a routing failure, not a summary.
+      if (this.policy.compactor.enabled && turnState.selectedModel.provider !== AGY_PROVIDER_ID) {
+        turnState.external = await prepareGeneration(this._service('llm'), turnState.selectedModel, abort.signal)
+      }
       const committed = this.policy.compactor.enabled ? latestNativeCheckpoint(this.session) : null
       // A checkpoint already committed by DSH must hand off first. Retrying
       // a failed rebind must not rerun the summary on that same history.
       if (!this.nativeReplayPending && this.session.requestHeader?.() && (!committed || committed.id === this.appliedCompactionId)) {
         await this._considerDshCompaction(abort.signal, { beforeTurn: true })
       }
+      await this._prepareProjection(turnState, userMessage, abort.signal)
+      let conn
+      try { conn = await this._ensureConnected() } catch (error) {
+        // Only an explicit missing-session response before any prompt is safe
+        // to recover here. Never retry an inference or authentication error.
+        if (!this.nativeId || !this.policy.compactor.enabled || error.code !== 'agy-native-session-not-found') throw error
+        await this._prepareProjection(turnState, userMessage, abort.signal, { missing: true })
+        conn = await this._ensureConnected()
+      }
       await this._rebindCompactedSession(conn, abort.signal)
       await this._syncModelToLiveAcp()
       abort.signal.throwIfAborted()
+      this.binding = this._bindingFor(turnState.selectedModel, turnState.persona)
+      this.workerPersona = turnState.persona
       this.session.append('step/start', { turn, step })
       stepOpen = true
       this._recordRequestHeader()
       const replaying = this.nativeReplayPending
       const blocks = replaying
-        ? await nativeReplayPrompt(this.session.deriveMessages(), userMessage, this._imageResolver(abort.signal))
+        ? turnState.replay ?? await nativeReplayPrompt(this.session.deriveMessages(), userMessage, this._imageResolver(abort.signal))
         : await toAcpPromptBlocks(userMessage, this._service('attachments'), abort.signal)
       abort.signal.throwIfAborted()
       this.session.append('user/message', userMessage, { surfaceOp: 'append' })
@@ -913,7 +1025,7 @@ export class AgyAcpAgent {
       const promptTimeout = this.config.acp.turnTimeoutMs > 0 ? this.config.acp.turnTimeoutMs : null
       const prompt = conn.request('session/prompt', {
         sessionId: this.nativeId,
-        prompt: blocks,
+        prompt: markGeneration(blocks, turnState),
       }, promptTimeout, { resetOnActivity: promptTimeout !== null })
       const res = stepBarrier && this.policy.compactor.enabled
         ? await this._continueAtGeneration({ conn, turnState, prompt, stepBarrier, eventOffset, ownerSeq: mySeq, signal: abort.signal, promptTimeout })
@@ -924,7 +1036,13 @@ export class AgyAcpAgent {
       }
       stopReason = res?.stopReason || 'end_turn'
     } catch (err) {
-      if (!admitted) this.session.append('user/message', userMessage, { surfaceOp: 'append' })
+      if (!admitted) {
+        this.session.append('user/message', userMessage, { surfaceOp: 'append' })
+        if (!abort.signal.aborted && this.nativeId && this.policy.compactor.enabled && !turnState.previous && !this._nativeHasRunningTasks()) {
+          this.nativeContextDirty = true
+          this._persistState()
+        }
+      }
       stopReason = abort.signal.aborted ? 'cancelled' : 'error'
       turnState.error = err
     } finally {
@@ -945,6 +1063,15 @@ export class AgyAcpAgent {
       }
       turnState.acceptingUpdates = false
       await turnState.updateTail
+      const external = turnState.external
+      if (external) {
+        turnState.usage = external.usage
+        if (external.error) turnState.error = external.error
+        else if (external.maxTokens) stopReason = 'max_tokens'
+        else if (admitted && !external.calls && !turnState.error && !abort.signal.aborted) {
+          turnState.error = new Error('AGY did not issue a recognized main generation to the selected DSH provider')
+        }
+      }
       if (!turnState.error && !abort.signal.aborted) {
         if (stopReason === 'end_turn') turnState.error = finalApiError(turnState.pendingWarning)
         if (turnState.error) turnState.pendingWarning = ''
@@ -962,6 +1089,15 @@ export class AgyAcpAgent {
         }
         this.session.append('step/end', { turn, step: turnState.step })
       }
+      if (turnState.previous && ['error', 'cancelled', 'blocked'].includes(stopReason) && !turnState.handoffCommitted &&
+          !turnState.toolTracker.size() && (!this.nativeId || !this._nativeHasRunningTasks())) {
+        await this._closeAcp()
+        Object.assign(this, turnState.previous)
+        // The failed input is now in DSH. Rebuild before the next prompt,
+        // even if the user explicitly reselects the old route.
+        this.nativeContextDirty = true
+        this._persistState()
+      }
       if (turnState.handoffCommitted && stopReason !== 'end_turn') {
         // Results can arrive after the checkpoint flush, even when candidate
         // creation failed. Include them in the durable recovery history.
@@ -975,7 +1111,7 @@ export class AgyAcpAgent {
         this.nativeReplayPending = false
         this.nativeContextDirty = turnState.nativeCompacted === true
         this.nativeCheckpoint = null
-        if (!this.nativeContextDirty && !this.historyIncomplete && !this._nativeHasRunningTasks() &&
+        if (!external && !this.nativeContextDirty && !this.historyIncomplete && !this._nativeHasRunningTasks() &&
             typeof this.session.deriveMessages === 'function') {
           try {
             const { messages } = splitSystemAndConversation({ messages: this.session.deriveMessages() })
@@ -1097,7 +1233,7 @@ export class AgyAcpAgent {
       const prepareCandidate = async () => {
         const binding = this.launchPolicy
         const overlay = this._buildOverlay(binding)
-        const create = conn.request('session/new', { cwd: binding.cwd, mcpServers: overlay?.acpMcpServers ?? [] }, overlapped ? null : 3_000)
+        const create = conn.request('session/new', this._sessionParams(binding.cwd, overlay), overlapped ? null : 3_000)
         const candidate = overlapped ? await waitForHandoff(create, 3_000, signal) : await create
         if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) throw new Error('AGY did not create a distinct continuation session')
         candidateId = candidate.sessionId
@@ -1131,7 +1267,7 @@ export class AgyAcpAgent {
         ts.candidateWaiting = candidateId
         ts.candidateTool = false
         ts.candidateText = ''
-        const early = conn.request('session/prompt', { sessionId: candidateId, prompt: pendingReplay }, null)
+        const early = conn.request('session/prompt', { sessionId: candidateId, prompt: markGeneration(pendingReplay, ts) }, null)
         const ack = await waitForHandoff(early, 10_000, signal)
         if (!ack) {
           gate.blockCandidate()
@@ -1271,11 +1407,11 @@ export class AgyAcpAgent {
       this.generation++
       this.appliedCompactionId = checkpoint?.id ?? this.appliedCompactionId
       this.previousNativeIds = this.stateStore.get(this.id).previousNativeIds
-      this.configOptions = options
+      this.configOptions = this.binding.provider === AGY_PROVIDER_ID ? options : []
       this.nativeReplayPending = true
       this.nativeCheckpoint = null
       switched = true
-      return await conn.request('session/prompt', { sessionId: candidateId, prompt: replay }, promptTimeout,
+      return await conn.request('session/prompt', { sessionId: candidateId, prompt: markGeneration(replay, ts) }, promptTimeout,
         { resetOnActivity: promptTimeout !== null })
     } catch (error) {
       committed ||= before !== undefined && this.session.surface.replaceGeneration !== before
@@ -1461,6 +1597,19 @@ export class AgyAcpAgent {
       }
     }
     if (!content.length) content.push({ type: 'text', text })
+    // Preview MCP jobs live in the workspace-specific stdio server, outside
+    // AGY's own tasks directory. Keep that worker until its output is read.
+    if (!isError && this.policy.presetId === 'agy-optimized-preview') {
+      const name = toolEvent.meta?.agy?.name ?? toolEvent.name
+      const tool = /^mcp_e2_(?:[a-f0-9]+_)?(bash|pwsh|job_output)$/.exec(name)?.[1]
+      if (tool) for (const part of content) {
+        if (part.type !== 'text') continue
+        let job
+        try { job = JSON.parse(part.text) } catch { continue }
+        if (tool === 'job_output' && job?.running === false) this.previewJobs.delete(job.id)
+        else if (job?.status === 'running' && job.jobId) this.previewJobs.add(job.jobId)
+      }
+    }
     if (unresolved.length) this._persistState()
     this.session.append('tool/result', {
       turn: ts.turn,
@@ -1477,6 +1626,19 @@ export class AgyAcpAgent {
       ...(isError ? { error: { name: 'ToolError', code: toolEvent.errorCode || 'TOOL_FAILED', reason: text } } : {}),
       ...(toolEvent.meta || unresolved.length ? { meta: { ...toolEvent.meta, ...(unresolved.length ? { unresolvedAcpImages: unresolved } : {}) } } : {}),
     }, { surfaceOp: 'append' })
+  }
+
+  _observeExternalUsage(turn, usage, context) {
+    if (turn !== this._activeTurn || !turn.acceptingUpdates) return
+    const totals = turn.external.usage ??= {}
+    for (const [key, value] of Object.entries(usage)) {
+      if (Number.isFinite(value)) totals[key] = (totals[key] ?? 0) + value
+    }
+    const { provider, model } = turn.selectedModel
+    const usedTokens = usage.totalTokens ?? usage.inputTokens + (usage.cacheReadTokens ?? 0) +
+      (usage.cacheWriteTokens ?? 0) + usage.outputTokens
+    this.nativeStatus = { ...this.nativeStatus, provider, model, usedTokens,
+      contextWindow: context?.contextWindow, updatedAt: Date.now() }
   }
 
   _onAcpUpdate(params) {
@@ -1501,6 +1663,7 @@ export class AgyAcpAgent {
     }
 
     if (update.sessionUpdate === 'usage_update') {
+      if (this.binding.provider !== AGY_PROVIDER_ID) return
       const used = Number(update.used)
       const size = Number(update.size)
       if (Number.isInteger(size) && size > 0) {
@@ -1508,7 +1671,7 @@ export class AgyAcpAgent {
       }
       const effectiveWindow = Number.isInteger(size) && size > 0 ? size : this._lastContextWindow
       if (Number.isFinite(used) && used >= 0 && Number.isInteger(effectiveWindow) && effectiveWindow > 0) {
-        const selected = ts?.selectedModel ?? this._selectedModel
+        const selected = ts?.selectedModel ?? (this.binding.model ? this.binding : this._selectedModel)
         this._service('agy2dsh')?.observeContextWindow?.(selected.model, effectiveWindow)
         this.nativeStatus = { ...this.nativeStatus, provider: selected.provider, model: selected.model,
           usedTokens: Math.round(used), contextWindow: effectiveWindow, updatedAt: Date.now() }
@@ -1523,6 +1686,7 @@ export class AgyAcpAgent {
     }
 
     if (update.sessionUpdate === 'config_option_update') {
+      if (this.binding.provider !== AGY_PROVIDER_ID) return
       this.configOptions = normalizeConfigOptions(update.configOptions)
       return
     }
@@ -1740,18 +1904,27 @@ export class AgyAcpAgent {
 
   _recordRequestHeader() {
     const current = this.session.requestHeader?.()
-    const selected = this._activeTurn?.selectedModel ?? this._selectedModel
+    const external = this._activeTurn?.external
+    const selected = external?.resolved ?? this._activeTurn?.selectedModel ?? this._selectedModel
     const config = {
       provider: selected.provider,
       model: selected.model,
       ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}),
     }
-    if (current?.config?.provider === config.provider && current.config.model === config.model &&
-        current.config.reasoningEffort === config.reasoningEffort) return
-    this.session.append('request/header', {
-      header: { config },
-      reason: current ? 'change' : 'initial',
-    })
+    const defaultEffort = external?.adapterDefaults?.reasoningEffort === true
+    if (current?.config?.provider !== config.provider || current.config.model !== config.model ||
+        current.config.reasoningEffort !== config.reasoningEffort || Boolean(current.adapterDefaults?.reasoningEffort) !== defaultEffort) {
+      this.session.append('request/header', {
+        header: { config, ...(defaultEffort ? { adapterDefaults: { reasoningEffort: true } } : {}) },
+        reason: current ? 'change' : 'initial',
+      })
+    }
+    if (external?.contextWindow) {
+      const route = { provider: config.provider, model: config.model, contextWindow: external.contextWindow }
+      const key = JSON.stringify(route)
+      if (this._contextRouteKey !== key) this.session.append('request/context', route)
+      this._contextRouteKey = key
+    }
   }
 
   _imageResolver(signal) {
@@ -1790,10 +1963,7 @@ export class AgyAcpAgent {
       await nativeReplayPrompt(this.session.deriveMessages(), null, this._imageResolver(signal))
       const cwd = this.launchPolicy.cwd
       const overlay = this._buildOverlay(this.launchPolicy)
-      const candidate = await conn.request('session/new', {
-        cwd,
-        mcpServers: overlay?.acpMcpServers ?? [],
-      }, 30_000)
+      const candidate = await conn.request('session/new', this._sessionParams(cwd, overlay), 30_000)
       if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) {
         throw new Error('AGY did not return a distinct rebind candidate')
       }
@@ -1812,7 +1982,7 @@ export class AgyAcpAgent {
       this.nativeReplayPending = true
       this.nativeContextDirty = false
       this.previousNativeIds = [...oldPrevious, { nativeId: oldId, generation: oldGeneration, compactionId: checkpoint?.id ?? null }]
-      this.configOptions = options
+      this.configOptions = this.binding.provider === AGY_PROVIDER_ID ? options : []
       this._persistState()
       // Closing the old ACP handle does not delete its persisted conversation.
       try { await conn.request('session/close', { sessionId: oldId }, 3_000) } catch { /* inert historic session */ }
@@ -1830,7 +2000,7 @@ export class AgyAcpAgent {
           await conn.request('session/close', { sessionId: candidateId }, 3_000)
           // This candidate was never prompted or committed. No authoritative
           // history is stored in it. The storage helper validates the UUID.
-          await deleteConversation(this.config.acp.geminiDir || defaultGeminiDir(), candidateId, this.config.acp.appDataDir)
+          await deleteConversation(this.config.acp.geminiDir || defaultGeminiDir(), candidateId, this._appDataDir())
         } catch { /* keep an unconfirmed candidate rather than deleting it */ }
       }
       throw await compactionFailure(error, engine, this, 'Compacted history could not be restored')
@@ -1838,8 +2008,9 @@ export class AgyAcpAgent {
   }
 
   _nativeHasRunningTasks() {
+    if (this.previewJobs.size) return true
     try {
-      return inspectNativeBackgroundTasks(this.nativeId, { geminiDir: this.config.acp.geminiDir, appDataDir: this.config.acp.appDataDir, strict: true })
+      return inspectNativeBackgroundTasks(this.nativeId, { geminiDir: this.config.acp.geminiDir, appDataDir: this._appDataDir(), strict: true })
         .some((task) => ['running', 'stopping'].includes(task.status))
     } catch { return true }
   }

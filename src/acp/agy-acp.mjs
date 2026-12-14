@@ -35,12 +35,12 @@ export function agyEnv(env = process.env, platform = process.platform) {
 	}));
 }
 
-export function openAgyAcp({ executable, cwd, geminiDir, logFile, agent, ideMcpPort, extraEnv, permissionPreset = 'workspace-write', sandbox = {}, spawnChild = spawn, onUpdate, onRequest, onClose }) {
+export function openAgyAcp({ executable, cwd, geminiDir, appDataDir, logFile, agent, ideMcpPort, extraEnv, permissionPreset = 'workspace-write', sandbox = {}, spawnChild = spawn, onUpdate, onRequest, onClose }) {
 	if (!isValidPermissionPreset(permissionPreset)) throw failure(400, 'agy-permission-preset-unknown');
 	// Preserve the existing native ACP launch for the default preset. External
 	// filesystem confinement is optional for workspace-write, mandatory for read-only.
 	const useBwrap = permissionPreset === 'read-only' || (permissionPreset === 'workspace-write' && sandbox?.enabled === true);
-	const acpArgs = agyAcpArgs({ geminiDir, logFile, permissionPreset, agent, ideMcpPort });
+	const acpArgs = agyAcpArgs({ geminiDir, appDataDir, logFile, permissionPreset, agent, ideMcpPort });
 	let command = executable;
 	let commandArgs = acpArgs;
 	let bwrap;

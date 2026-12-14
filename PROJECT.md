@@ -134,3 +134,16 @@
 - `agy2dsh@0.2.2` 的 `engines.dsh` 和可选 peer 均精确锁定 `0.3.0-rc.2`。宿主状态、CLI、ACP/MCP 从同一份清单取版本。修正中英文包描述，交付包排除旧版交付记录与内部设置页任务说明，仓库保留历史。rc.1 升级指南中的电脑操作插件迁移与本包无关。对照 rc.2 实装的 AgentLoop、预设、压缩器、工具、插件设置槽位与表单接口，重新生成四个编码预设，只有来源版本注释变化，`chat` 仍由宿主管理。
 - Linux x64、Node 24.22.3、pnpm 12.29.0，隔离 HOME、关闭联网探测、指定 rc.2 CLI，`node --test --test-concurrency=1 test/*.test.mjs` 共 131 项，129 通过，0 失败，2 项真实 AGY 探测跳过。包含临时 Web 安装、目录、第三方工具和预设、历史恢复、设置成对读写和卸载。Chromium 在 1280×850 与 390×844 下实测设置页，检查开关和窄屏回退菜单间距。预设生成一致性及 `git diff --check` 通过。
 - 卸载后若用户层保留 `agy2dsh` 设置行，组合会提示该行找不到，原生预设已还原。未验证生产组合、真实模型、跨版本升级回退、Windows Desktop 或移动真机。未部署或推送。
+
+## 2026-12-14 · 同一 DSH 会话内独立切换推理模型
+
+- 在原工作分支保留 `backup/agy-before-orthogonal-78fdbc0`，快进到本机 `compat/agy-rc2` 的 `c25566b`。沿用 0.2.2 及 DSH 0.3.0-rc.2。要单独撤销本轮源码变更可对本次提交执行 `git revert`，保留 rc.2 基线。没有部署、推送、发布、重载或修改运行中服务的配置。
+- 模式固定执行循环、系统提示和工具集合。DSH Native 复用上游 `ReactLoopAgent`。两个 AGY 产品预设锁定当前轮的 provider、model 和 reasoning effort。原 AGY 路由核对 ACP selector，外部路由通过独立 `--app-data-dir` 和逐进程本机回环，调用 DSH `llm.prepareCall` 和流式适配器。只接受有本轮标记及对应系统段和工具的主推理，标题等请求在本地拒绝。外部模型密钥由 DSH 持有。保留真实终止原因、用量、缓存、思考块及工具结果配对。
+- 以 DSH 事件、摘要、保留消息、附件和审批为准。跨 provider、外部模型或身份切换在轮次边界内部重建 ACP 会话。已完成工具作为历史，供应商专属思考和签名限制在相符的调用链内。恢复时只有明确的会话丢失错误允许自动重建。Native 的 artifacts 从当前绑定目录读取。Preview 使用 `optimized` MCP host，限当前会话注册，沿用工具名前缀 `mcp_e2_`。冻结预设 `agy-optimized-e2` 没有参与切换。
+- 实测环境为 Linux x64、Node 24.22.3、AGY 1.5.28、独立 Cordis 和临时 DSH 会话。`test/fixtures/orthogonal-live.mjs` 通过实际 agent factory、官方 DeepSeek 和 PI-AI 适配器运行。每组独立创建一个 DSH ID，组内校验相同 ID、请求头、回答来源、ACP 选项或 `llm/stream`、随机口令、文件内容及每次调用唯一的配对结果。外部模型的多步输出用量与 DSH 记录一致。没有在生产 Web 界面操作。
+- A 通过。`agy-native` 的 Gemini 4 Neon 读取，DeepSeek Flash 和 Magpie GPT-6.3 Astra 各编辑一次，Gemini 再读。文件阶段依次为 0、1、2。两个外部模型均收到 Native 系统段、persona 和 15 个工具，先返回 `tool-calls`，再返回 `stop`。
+- B 通过。`agy-optimized-preview` 从 Gemini 切到 Flash，收到 Preview 策略、persona 和 10 个工具。在 Flash 发出 `mcp_e2_edit` 时选择 Gemini，本轮仍由 Flash 一次性审批后编辑并处理结果，下一轮切回 Gemini。补测 `B --compact`，DeepSeek 摘要覆盖 12 条事件，Gemini 无工具读回归档码和口令。
+- C 通过。Standard 的 Flash → Gemini → Flash 依次执行 `read`、`edit`、`read`。三轮均经过真实 `ReactLoopAgent` 与 DSH 工具注册表。测试进程只注册限定到单个临时文件的两个工具，Gemini 走 `antigravity-acp` 的 MCP 挂起与恢复路径。
+- D 通过。Native 从 Flash low 启动，关闭并重连测试 ACP 进程后沿用原内部 ID，未调用工具即可答出文件随机值。切到 Gemini 编辑，再回 Flash 读取。`BasicCompactionEngine` 只发出一次 `purpose=compaction`，覆盖 15 条事件。确认归档码保留、原填充已移除，再无工具读回。下一轮在首个文本或思考增量取消，适配器信号中止，DSH 记录 `aborted`。未注册的测试 provider 返回 `NO_ADAPTER` 并且没有发出推理。改选 Flash high 后同一会话恢复。
+- 早期 B 压缩样例中摘要只声称保存了归档码，实际省略了值。核对 DSH 保留内容和 ACP 输入后，把“摘要包含原值”和“接手模型能读回”拆成独立断言。摘要依然可能丢失细节。未调整 150,000 字节重放保护。主请求识别依赖 1.5.28 传输格式。402 和 `max-tokens` 使用真实 AGY 搭配受控适配器验证。未验证 Windows 实机、在线 AGY 计划审批、任意第三方模型和超长历史。
+- `node --test --test-concurrency=1 test/*.test.mjs` 共 143 项。隔离 HOME 通过 141 项，0 失败，含 rc.2 临时 Web profile 安装、配置、远程协议和卸载。该环境跳过的两个 AGY 探测在独立登录目录补跑，2 项通过。预设生成校验、`git diff --check` 和 `npm pack --dry-run --ignore-scripts` 通过，打包预览共 69 项。已移除三个测试登录符号链接，确认原文件仍在。

@@ -126,8 +126,12 @@ export function nativeTaskHandoffMessage(tasks, id, { marker, pending = false } 
  * surface ends in a user message. Use the same multimodal ACP codec as the
  * DSH-native provider; never elevate old user/tool text into a system prompt. */
 export async function nativeReplayPrompt(messages, next, resolveImage) {
-  return replayPrompt(next ? [...messages, next] : messages, {
-    historyLength: messages.length,
+  // Reasoning belongs to the original provider. Never serialize it into a
+  // user prompt when a different worker takes over the visible transcript.
+  const history = messages.map(message => message.role === 'assistant' && Array.isArray(message.content)
+    ? { ...message, content: message.content.filter(block => block.type !== 'reasoning') } : message)
+  return replayPrompt(next ? [...history, next] : history, {
+    historyLength: history.length,
     resolveImage,
   })
 }

@@ -1,4 +1,4 @@
-# Native ACP agents on the DSH alpha.3 host
+# Native ACP agents on DSH 0.3.0-rc.2
 
 ## Product ownership
 
@@ -11,9 +11,9 @@
 
 ### Compaction
 
-Product ACP agents mirror DSH user/assistant messages, tool calls/results, and the selected request route into the canonical DSH session. The preset scope mounts the actual `BasicCompactionEngine` and upstream `/compact`, not a reimplemented summarizer. The completed native step calls scoped `compactIfNeeded(agent, "pressure", signal)` while the owning DSH turn is still open. The official manual entry uses `compactNow` and the agent's idle maintenance fence. DSH determines token pressure and retention from the *mirrored* surface, not hidden AGY instructions. Independent provider/model configuration reuses upstream `summarizationProvider` and `summarizationModel` (native preset mount defaults from the root config; configuring DSH Native/independent presets still uses the official engine's own config). Alpha.3 has no supported summarizer reasoning-effort field or generic stream middleware; no separate route was invented.
+Product ACP agents mirror messages, tool calls and results, and the selected route into the DSH session. The preset scope mounts the upstream `BasicCompactionEngine`. A completed native step calls scoped `compactIfNeeded(agent, "pressure", signal)` while the owning DSH turn is open. Manual compaction uses `compactNow` and the agent's idle maintenance fence. DSH measures pressure from the visible history. The engine selects its own `summarizationProvider` and `summarizationModel` independently of the main route.
 
-A successful DSH compaction writes its surface and durable history first. On the next turn, only an explicit ACP capability for system append enables rotation: bootstrap a distinct candidate without a model turn, quote the DSH checkpoint and retained history as old data, sync the original AGY model and effort, then atomically persist the new native ID. Failure keeps the original ID and reopens/retries normally; candidate cleanup closes its ACP handle, not data. The DSH compaction remains discoverable in its own log. The safety cap, retained media, unavailable protocol support, active native background jobs, or failed candidate setup/persistence all prevent replacing the native ID. The measured occupancy is not artificially reset to zero. AGY's internal limit hint `100%` remains **unverified on real ACP**, and DSH cannot guarantee that its own pressure policy always triggers first.
+After DSH commits a replacement surface, the agent validates the retained history and attachments before switching to a distinct ACP session. The next real prompt carries the checkpoint as history. No bootstrap model turn is needed. A failed candidate setup keeps the previous binding. Once tools have run, DSH keeps their results and rebuilds from that history. AGY's `100%` internal limit hint remains **unverified on real ACP**. DSH cannot guarantee that its own pressure policy always triggers first.
 
 ### Permissions
 
@@ -25,8 +25,10 @@ The canonical preset generation stays byte-for-byte unchanged from the first tas
 
 ### Native Artifacts and identity
 
-Snapshots and history continue using DSH attachments, deliverables, and stored event IDs. A plan authorization must originate in the current native ACP session and match the exact plan text or an explicit named artifact; marking a file as requesting feedback never grants consent. A disappeared/updated artifact or cancelled request invalidates the decision before the upstream reply. No fabricated plan approval, mode-entry or comment wire command. Preview applies the pinned identity to Antigravity Gemini, never Claude, and requires a new session to cross identity families safely; DSH Native still applies its exact-persona replacement only at the provider boundary. The E2 fixture is untouched.
+Snapshots and history use DSH attachments, deliverables, and stored event IDs. A plan authorization must originate in the current ACP session and match the exact plan text or an explicit named artifact. A changed artifact or cancelled request invalidates the decision before the upstream reply. The active worker's data directory determines where to look for its artifacts and tasks.
+
+Preview applies the configured generic identity for `antigravity-acp` and its own opening for other providers. A change of identity rotates the internal ACP projection at the turn boundary. The DSH session stays open. Both AGY modes append the scoped DSH persona through ACP. DSH Native applies its exact-persona replacement at the provider boundary. Frozen E2 retains its original launch path.
 
 ### Verification limits
 
-Offline tests cover late/missing permission answers, the native request mapping, conditional model hint, scoped pressure dispatch, candidate commit and persistence rollback, explicit tool deferral, and artifact binding. The real AGY ACP permission/plan frames, exact handling of the append metadata, host filesystem isolation, and internal auto-compaction need binary/device checks. None are represented by mock success.
+With AGY 1.5.28 and DSH rc.2, the opt-in live fixture verified persona delivery at the external adapter, a real Preview edit approval, tool results, manual compaction, cancellation and route selection. Native plan review, Windows host confinement and AGY internal auto-compaction still require separate checks.

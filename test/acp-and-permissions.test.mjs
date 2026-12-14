@@ -62,12 +62,13 @@ function createFakeAcpConnector(behavior = {}) {
           return {
             sessionId: behavior.nativeId || `native-${launches.length}`,
             configOptions: behavior.modelOptions ?? [
-              { id: 'model', category: 'model', name: 'Model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
-              { id: 'thought_level', category: 'thought_level', name: 'Effort', currentValue: 'high', options: [{ value: 'high', name: 'High' }, { value: 'low', name: 'Low' }] },
+              { type: 'select', id: 'model', category: 'model', name: 'Model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+              { type: 'select', id: 'thought_level', category: 'thought_level', name: 'Effort', currentValue: 'high', options: [{ value: 'high', name: 'High' }, { value: 'low', name: 'Low' }] },
             ],
           }
         }
         if (method === 'session/resume') {
+          if (behavior.missing) throw Object.assign(new Error('missing'), { code: 'agy-native-session-not-found' })
           if (behavior.failResume) throw new Error('resume-failed')
           return { sessionId: params.sessionId, configOptions: [] }
         }
@@ -748,4 +749,141 @@ test('an unavailable or incorrectly acknowledged native model never sends an ACP
     assert.equal(session.events.findLast((event) => event.type === 'turn/end').data.reason.kind, 'error')
     await agent.dispose()
   }
+})
+
+test('Preview routes only admitted generation, defers a switch through tool completion and rolls back a rejected candidate', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-orthogonal-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const session = makeFakeSession('orthogonal', cwd)
+  session.deriveMessages = () => session.events.flatMap(e => e.type === 'user/message' ? [e.data]
+    : e.type === 'assistant/message' || e.type === 'tool/result' ? [e.data.message] : [])
+  const native = { provider: 'antigravity-acp', model: 'gemini-4-neon' }
+  const external = { provider: 'test', model: 'a', reasoningEffort: 'low' }
+  const failure = { code: 'HTTP_402', status: 402, message: 'Rejected by second adapter' }
+  const requests = []
+  const llm = { async prepareCall(config) {
+    return { config, context: { contextWindow: 64000 }, async *stream(req) {
+      requests.push(req)
+      if (config.model === 'b') return yield { type: 'finish', reason: { kind: 'error', failure } }
+      yield { type: 'text-delta', index: 0, text: 'delivered' }
+      yield { type: 'usage', usage: { inputTokens: 9, outputTokens: 1 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } }
+  } }
+  const prompts = []
+  const { connect, launches } = createFakeAcpConnector({ async onPrompt({ opts, params }) {
+    const update = update => opts.onUpdate({ sessionId: params.sessionId, update })
+    const text = params.prompt.map(p => p.text).join('\n')
+    prompts.push(text)
+    if (prompts.length === 1) {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'original', title: 'read_file', status: 'in_progress', rawInput: { Path: 'x' } })
+      agent.model.select(external)
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'original', status: 'completed', rawOutput: 'retained-result' })
+    }
+    if (opts.appDataDir) {
+      const { GOOGLE_GEMINI_BASE_URL: origin, GEMINI_API_KEY: key } = opts.extraEnv
+      const post = (tools, secret = key, content = text) => fetch(origin + '/v1beta/models/carrier:streamGenerateContent?alt=sse', {
+        method: 'POST', headers: { 'x-goog-api-key': secret, 'content-type': 'application/json' },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: '<System Prompt>\nYou are a software engineering assistant working with the user in a shared project.\n\n## Work from evidence\nCustom persona' }] },
+          tools, contents: [{ role: 'user', parts: [{ text: `<USER_REQUEST>\n${content}\n</USER_REQUEST>` }] }] }),
+      })
+      const tools = [{ functionDeclarations: [{ name: 'read_file' }] }]
+      assert.equal((await post(tools, 'other-worker')).status, 404)
+      assert.equal((await post([])).status, 400)
+      assert.equal((await post(tools, key, 'stale prompt')).status, 400)
+      assert.equal((await post(tools, key, `quoted prompt: ${text}`)).status, 400)
+      const response = await post(tools)
+      if (response.ok) {
+        assert.match(await response.text(), /delivered/)
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'delivered' } })
+      }
+    }
+    return { stopReason: 'end_turn' }
+  } })
+  const store = new AgyStateStore(join(cwd, 'state'))
+  const agent = new AgyAcpAgent({ ctx: { get: key => key === 'llm' ? llm : undefined }, session,
+    presetId: 'agy-optimized-preview', stateStore: store, config: normalizeConfig({ acp: { executable: '/unused', geminiDir: cwd } }), connect })
+  t.after(() => agent.dispose())
+  async function send(text) {
+    agent.send(text)
+    await agent.whenIdle()
+    return session.events.findLast(e => e.type === 'turn/end').data.reason
+  }
+  assert.equal((await send('read once')).kind, 'completed')
+  assert.equal(requests.length, 0)
+  assert.equal((await send('remember it')).kind, 'completed')
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].sessionId, session.id)
+  assert.equal(requests[0].reasoningEffort, 'low')
+  assert.match(requests[0].system, /Custom persona/)
+  assert.match(JSON.stringify(requests[0].messages), /retained-result/)
+  assert.doesNotMatch(JSON.stringify(requests[0].messages), /agy2dsh-turn-/)
+  assert.equal(session.events.findLast(e => e.type === 'assistant/message').data.usage.inputTokens, 9)
+  const saved = agent.nativeId
+  agent.model.select({ ...external, model: 'b' })
+  assert.deepEqual(await send('fail'), { kind: 'error', error: failure })
+  assert.equal(store.get(session.id).nativeId, saved)
+  assert.equal(requests.length, 2)
+  agent.model.select(native)
+  assert.equal((await send('continue')).kind, 'completed')
+  assert.match(prompts.at(-1), /delivered/)
+  assert.equal(session.events.filter(e => e.type === 'tool/result').length, 1)
+  assert.deepEqual(launches.map(l => l.agent), ['agy2dsh-optimized-preview-gemini', 'agy2dsh-optimized-preview',
+    'agy2dsh-optimized-preview', 'agy2dsh-optimized-preview-gemini'])
+  assert.ok(launches.every(l => l.permissionPreset === 'workspace-write'))
+})
+
+test('restore a missing AGY projection from DSH without replaying provider reasoning or executing the old tool', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-projection-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const session = makeFakeSession('restore', dir)
+  const store = new AgyStateStore(join(dir, 'state'))
+  store.set(session.id, { nativeId: 'gone' })
+  session.deriveMessages = () => [
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'private' }, { type: 'tool-call', id: 'c1', name: 'edit', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'edit already done' }] },
+  ]
+  const { connect, launches } = createFakeAcpConnector({ missing: true })
+  const agent = new AgyAcpAgent({ ctx: {}, session, connect, stateStore: store, presetId: 'agy-native',
+    config: normalizeConfig({ acp: { executable: '/unused', geminiDir: dir } }) })
+  t.after(() => agent.dispose())
+  agent.send('continue')
+  await agent.whenIdle()
+  assert.equal(session.events.at(-1).data.reason.kind, 'completed')
+  const prompts = launches.flatMap(l => l.requests.filter(r => r.method === 'session/prompt'))
+  assert.equal(prompts.length, 1)
+  const text = prompts[0].params.prompt.map(b => b.text).join('')
+  assert.match(text, /edit already done.*<\/conversation-checkpoint>continue/)
+  assert.doesNotMatch(text, /private|<thinking>/)
+  assert.notEqual(store.get(session.id).nativeId, 'gone')
+})
+
+test('Preview keeps its MCP process while a background job still has unread output', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-preview-jobs-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const session = makeFakeSession('jobs', dir)
+  session.deriveMessages = () => []
+  const llm = { prepareCall: async config => ({ config }) }
+  const { connect, launches } = createFakeAcpConnector()
+  const agent = new AgyAcpAgent({ ctx: { get: key => key === 'llm' ? llm : undefined }, session, connect,
+    stateStore: new AgyStateStore(join(dir, 'state')), presetId: 'agy-optimized-preview',
+    config: normalizeConfig({ acp: { executable: '/unused', geminiDir: dir } }) })
+  t.after(() => agent.dispose())
+  const selected = agent.model.current()
+  agent.send('start')
+  await agent.whenIdle()
+  const result = (name, data) => agent._appendToolResult({ turn: 1, step: 1 }, { name, callId: name, text: JSON.stringify(data) })
+  await result('mcp_e2_bash', { status: 'running', jobId: 'job-1' })
+  agent.model.select({ provider: 'other', model: 'flash' })
+  agent.send('change')
+  await agent.whenIdle()
+  assert.match(session.events.at(-1).data.reason.error.message, /job_output/)
+  assert.equal(launches[0].closed, false)
+  agent.model.select(selected)
+  agent.send('collect')
+  await agent.whenIdle()
+  assert.equal(session.events.at(-1).data.reason.kind, 'completed')
+  await result('mcp_e2_job_output', { running: false, id: 'job-1', exitCode: 0, output: 'finished' })
+  assert.equal(agent._nativeHasRunningTasks(), false)
+  assert.equal(launches.length, 1)
 })

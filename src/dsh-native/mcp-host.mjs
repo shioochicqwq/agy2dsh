@@ -359,7 +359,9 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
     }
     if (msg.method === 'tools/list') {
       return {
-        tools: activeDefs.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+        tools: activeDefs.map(({ name, description, inputSchema }) => ({ name, description, inputSchema,
+          ...(mode === 'optimized' ? { _meta: { 'antigravity/alwaysLoad': true } } : {}),
+        })),
       }
     }
     if (msg.method === 'tools/call') {
@@ -387,7 +389,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
     const runtime = await shell?.catch(() => null)
     await runtime?.close()
   }
-  return { handleRequest, tools: activeDefs, progressive, close }
+  return { handleRequest, tools: activeDefs, progressive, close, shellName: shellToolName(dialect) }
 }
 
 if (import.meta.main) {
@@ -423,7 +425,7 @@ if (import.meta.main) {
       }
       // A cancellation can arrive in the same stdin chunk as its command.
       if (mode === 'optimized' && msg.method === 'tools/call' &&
-          msg.params?.name === shellToolName(dialect)) void respond(msg)
+          msg.params?.name === server.shellName) void respond(msg)
       else await respond(msg)
     }
   })

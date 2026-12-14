@@ -30,6 +30,24 @@
 
 **模型身份。** DSH 经 `antigravity-acp` 调用任何模型（包括 Gemini、Claude）时，把完全匹配的上游默认 persona 替换为用户指定的 AGY 1.5.26 generic identity。Creator 的角色附加说明仍保留。不重写未知 persona、不重复注入，不动其他 Provider；没有默认 persona 的辅助调用保持原样，AGY Native 保留原生身份；可在统一插件配置的 `prompt.identity.enabled` 显式关闭。DSH 模式不注入 AGY artifact 指令，也不再给用户消息套一层 `<USER_REQUEST>`。本插件不做限流或配额绕过。
 
+### 在同一会话切换模型
+
+预设决定执行循环、提示词和工具。模型选择器决定下一轮的 provider、model 和 reasoning effort。正在执行的轮次会用原选择完成已发出的工具和后续推理。切换前请确认新提供商有权接收保留的历史、工具结果、附件、当前系统提示词和工具定义。
+
+| 预设 | 选 `antigravity-acp` | 选其他已注册的 DSH provider |
+|---|---|---|
+| Standard、PTC、Minimal、Creator | `ReactLoopAgent` 通过 AGY 适配器推理 | `ReactLoopAgent` 调用该 provider 的 DSH 适配器 |
+| `agy-native` | 原生 AGY 进程和登录 | 原生 AGY 循环生成请求，DSH 适配器负责推理 |
+| `agy-optimized-preview` | Preview 提示词、原生读取和会话级 MCP 工具，按设置应用 AGY 身份 | 同一 Preview 策略和工具，使用 Preview 默认开场及用户 persona |
+
+两个 AGY 预设通过 ACP 的 `systemPrompt.append` 携带 DSH 作用域内的 persona 前后缀。Preview 的 MCP 服务只注册在当前会话，工具名可能带 AGY 分配的后缀。历史 `agy-optimized-e2` 只支持原 AGY provider。
+
+对于外部模型，插件在 Gemini 数据目录下的 `agy2dsh/dsh-provider` 保存独立的 AGY 工作进程数据。内置的本机回环接口只接受持有当前进程随机标识的请求。它按轮次标记、系统段和工具声明识别主推理，使用 `ctx.llm.prepareCall` 解析并调用所选适配器。无需填写 `nativeStepEndpoint` 或给 AGY 提供外部模型密钥。AGY 的标题、子代理及其他未识别请求在本地拒绝。DSH 压缩继续走摘要模型。该传输实测使用 AGY 1.5.28 的 Gemini SSE 格式，协议变化、模型能力不符或上游拒绝会使该轮出错。
+
+切换 provider、外部模型或身份时，DSH 会话 ID 保持不变。插件在内部创建新的 ACP 会话，从 DSH 当前保留的历史重建上下文，包括已提交的摘要、工具调用、结果和图片。旧推理块和供应商私有状态不会作为用户文本交给新模型。已完成工具只作为历史出现。后台工作尚未结束时先用原模型完成收尾，Preview 的后台作业需收取最终 `job_output`。外部模型推理失败会报告原错误，下一轮可以重新选择模型。原有重放预算和压缩限制继续生效，摘要本身遗漏的信息无法从摘要恢复。
+
+维护者可在隔离测试目录运行 `test/fixtures/orthogonal-live.mjs A` 及 B、C、D。用 rc.2 的 Node 启动，传入 `DSH_INSTALL_DIR`、`DSH_PROFILE_DIR`、`AGY_BIN` 和已登录的独立 `AGY_TEST_GEMINI_DIR`。测试使用已有的 DeepSeek Flash 配置，A 还需要配置好的本地 Magpie GPT 路由。它会发出计费请求并在临时工作区读写测试文件。普通回归不运行此入口。
+
 **AGY Native artifacts。** 只读取当前 ACP 会话 UUID 目录下 `userFacing: true` 的 `.md` + `.md.metadata.json`。轮次内检查变化，把有界 Markdown 快照送进 DSH 原生附件与交付卡，不上传其他会话文件、直接发布可变原始路径或改写 AGY 文件。计划评审复用 DSH 的 `plan-review`；仅在当前会话收到可辨认的原生 `exit_plan_mode` 权限请求时，把明确批准翻译成 AGY 的一次性选项。缺少 UI、计划变更或请求无法关联时不批准。纯预览不是批准，HTML、自定义评论线协议和原生 ACP 模式切换均不模拟。真实版本是否发出匹配的评审请求仍需计划实测，初始化握手不能证明这一点。
 
 ---

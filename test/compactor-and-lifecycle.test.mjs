@@ -321,6 +321,10 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-onl
                 options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-carbon' }] }],
             }
           }
+          if (method === 'session/set_config_option') return { configOptions: [
+            { type: 'select', category: 'model', id: 'model', currentValue: params.value,
+              options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-carbon' }] },
+          ] }
           if (method === 'session/prompt' && params.sessionId === 'candidate' && outcome === 'replay-failed') {
             throw new Error('failed after replay dispatch')
           }

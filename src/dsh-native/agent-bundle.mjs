@@ -117,7 +117,7 @@ export function resolveHarnessAcpOverlay(presetId, {
     const serverName = FROZEN_E2_MCP_SERVER
     // The preview arm follows the host shell; the frozen E2 arm keeps its
     // original bash-only condition and roster on every platform.
-    const mode = !preset.frozenArm && shell.dialect === 'pwsh' ? 'optimized' : 'e2'
+    const mode = preset.frozenArm ? 'e2' : 'optimized'
     const tools = [...(mode === 'optimized' ? withShellTool(FROZEN_E2_MCP_TOOLS, shell.dialect) : FROZEN_E2_MCP_TOOLS)]
     return {
       presetId: preset.presetId,
@@ -137,7 +137,7 @@ export function resolveHarnessAcpOverlay(presetId, {
           args: [MCP_HOST_SCRIPT, '--mode', mode, '--workspace', cwd],
           env: [
             ...nodeRuntimeEnv(),
-            ...(mode === 'optimized' ? windowsPwshEnv(shell) : []),
+            ...(mode === 'optimized' && shell.dialect === 'pwsh' ? windowsPwshEnv(shell) : []),
             { name: 'AGY2DSH_MODE', value: mode },
             { name: 'AGY2DSH_WORKSPACE', value: cwd },
             { name: 'DSH_PERMISSION_MODE', value: permissionPreset },
@@ -185,10 +185,17 @@ export function resolveHarnessAcpOverlay(presetId, {
  * Materialize an agent markdown at `<baseDir>/config/agents/<agentName>.md`
  * (matching real `agy 1.5.25` agent discovery).
  */
-export function materializeAgentBundle(overlay, { baseDir }) {
+export function materializeAgentBundle(overlay, { baseDir, sessionMcp = false }) {
   if (!overlay) return null
   const agentsDir = join(baseDir, 'config', 'agents')
   const agentFile = join(agentsDir, `${overlay.agentName}.md`)
+  // ACP already receives the workspace-scoped server in session/new. Publishing
+  // it globally would also expose this workspace's tools to other presets.
+  if (sessionMcp) {
+    mkdirSync(agentsDir, { recursive: true })
+    writeFileSync(agentFile, overlay.agentMarkdown, 'utf8')
+    return { agentFile }
+  }
   const mcpConfigFile = join(baseDir, 'mcp_config.json')
   let existing = { mcpServers: {} }
   try {
