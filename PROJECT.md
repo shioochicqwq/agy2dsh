@@ -86,3 +86,11 @@
 
 - 最终产物：`delivery/agy2dsh-0.2.1.tgz`，67 个文件，SHA-256 `ede93374a539f983d1a96ab5e659412bfb1740b05b508f8f0cf24087755d304b`。旁文件 `delivery/agy2dsh-0.2.1.tgz.sha256`。
 - 解包后的每个打包文件与 `9750bbe` 对应文件逐一 SHA-256 相同；在独立 profile 再次安装为 0.2.1，`--dump-config` 仍含 factory、provider、`chat`、AGY Native 与 Optimized。包内 `docs/rc1-delivery.md` 记录适用宿主、安装/回滚与验证范围。
+
+## 2026-12-14 · dj-pc Desktop 升级到 0.3.0-rc.1 并完成首轮 GUI 验收
+
+- 使用应用内更新从 `0.2.2-rc.3` 升级到官方 `0.3.0-rc.1`；核对 ProductVersion 0.3.0.0、内置 `@deepseek-ai/dsh@0.3.0-rc.1`、Node 24.22.3、Electron 44.11.5、pnpm 11.28.5 和 Authenticode `Valid`。升级前备份 `%USERPROFILE%\.dsh` 到 `D:\dsh-backup-20261214`（不含凭据文件），profiles 与两个会话保留。
+- 通过 Desktop 插件页安装 `D:\dsh\agy2dsh-0.2.1.tgz`（SHA-256 `ede93374…`）并启用；预设菜单显示 Standard、Chat、PTC、Minimal、Creator、AGY Native、AGY Optimized。用已有 DeepSeek 账号在 Standard 完成真实请求，轨迹页记录 `pwsh` 工具调用 `Get-Location` 及返回路径；`/compact` 压缩 6 条历史；终止 Host 后点官方恢复对话框“重启”，会话与压缩记录恢复。
+- 完全退出后用内置 `dsh.cmd plugin --profile desktop remove agy2dsh` 卸载，profile 回到内置 bundles；再用同一 CLI 安装 `0.2.1` 并自动启用。GUI 的“卸载”按钮存在但未作为最终卸载路径。
+- 未通过：Desktop 未提供 `agy2dsh/client.js`（带 rev 仍 404），插件设置页没有配置表单，而 Web 同包测试返回 200；dj-pc 没有 AGY CLI 和 `%USERPROFILE%\.gemini` 登录，AGY Native/Optimized 首个真实请求报 `Antigravity CLI (agy) not found`。包详情文案仍写 0.2.3-alpha.3，与实际 engines 不一致。
+- 未执行 Desktop 回退；保留 `deepseek-harness-0.2.2-rc.3-win-x64.exe` 与数据备份。CUA 仅使用临时 DSH 专用 bounded 清单和 45 分钟 Interactive/Highest 任务，结束后已停止服务、注销任务并删除该清单；未改 SSH、ACL、认证、网络、RCM、Remote 或生产服务，未推送。
