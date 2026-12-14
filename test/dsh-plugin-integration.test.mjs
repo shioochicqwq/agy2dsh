@@ -17,7 +17,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -253,8 +254,15 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       timeout: 30_000,
     }).trim())
     const tgzName = packOut.split('\n').pop().trim()
-    const tgzPath = join(packDir, tgzName)
-    standardOperation('npm-pack-artifact', () => assert.ok(existsSync(tgzPath), 'tarball not created'))
+    const packed = join(packDir, tgzName)
+    standardOperation('npm-pack-artifact', () => assert.ok(existsSync(packed), 'tarball not created'))
+    const tgzPath = !productProbe && process.env.AGY2DSH_TEST_TARBALL || packed
+    if (tgzPath !== packed) {
+      const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex')
+      const sha256 = digest(tgzPath)
+      assert.equal(sha256, digest(packed), 'delivery tarball differs from this checkout')
+      console.log(`Installing verified delivery tarball SHA-256 ${sha256}`)
+    }
     earlyPhase('npm-pack-verified')
 
     // 2. Real DSH plugin install into isolated web profile

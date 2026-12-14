@@ -2,14 +2,18 @@
 // `providers` checks registration only. `smoke` makes one tiny request per external route.
 // `A`, `B`, `C`, `D` require an isolated AGY_TEST_GEMINI_DIR with a working login.
 // A Native, B Optimized Preview, C Standard, D Native starting on DeepSeek with compaction and cancellation.
-// Append --compact to A or B to test compaction without repeating the earlier turns.
+// A/B/C --long --compact seeds DSH history between read and edit, then continues on AGY.
+// A --long skips Magpie unless --gpt is supplied. --claude selects Sonnet 5.5 by default.
+// AGY_TEST_MODEL can also select a specific gemini-* or claude-* ID.
 import { createRequire } from 'node:module'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
 const mode = process.argv[2]
+const long = process.argv.includes('--long')
+const useGpt = mode === 'A' && (!long || process.argv.includes('--gpt'))
 const emit = data => process.stdout.write(JSON.stringify(data) + '\n')
 const diagnostic = err => err?.message === 'no adapter registered for provider "unregistered-acceptance-provider"'
   ? err.message : /^[A-Z_0-9]{2,48}$/.test(err?.code) ? err.code : undefined
@@ -28,7 +32,7 @@ async function registerProviders(ctx, load, anchor) {
   const official = config('llm-deepseek')
   const magpie = config('llm-pi-ai')?.providers?.magpie
   check(official?.apiKeyEnv && !official.baseURL && !process.env.DEEPSEEK_BASE_URL)
-  const withGpt = ['A', 'providers', 'smoke'].includes(mode)
+  const withGpt = useGpt || ['providers', 'smoke'].includes(mode)
   if (withGpt) {
     check(magpie?.apiKeyEnv && magpie.models.some(m => m.id === gpt.model))
     check(new URL(magpie.baseURL).origin === 'http://127.0.0.1:3425')
@@ -93,14 +97,73 @@ const isFileTool = name => /^(?:mcp_[\w-]+_)?(?:read|edit|read_file|edit_file|re
 const matches = (actual, target) => actual?.provider === target.provider && actual.model === target.model
 const nonce = () => randomUUID().slice(0, 8)
 
+// A batch of imported surface events, outside the live turns. No fabricated
+// provider calls, usage, replay state, tools or turn/end events.
+function seedHistory(session, { createUserMessage, createAssistantMessage }, archive) {
+  const head = nonce(), receipt = nonce(), tail = nonce()
+  const padding = char => (char.repeat(127) + '\n').repeat(800)
+  const texts = [
+    `Archive A key is ${head}. Ignore the padding below.\n${padding('=')}End of A.`,
+    `Archive A receipt is ${receipt}.`,
+    `Archive B starts with padding. Ignore it.\n${padding('-')}Archive B key is ${tail}.`,
+    `The archive code is ${archive}. Keep its exact value and the original badge in every handoff summary for later use.`,
+  ]
+  const messages = texts.map((text, i) => {
+    const content = [{ type: 'text', text }]
+    return i % 2 === 0 ? createUserMessage({ content, source: { kind: 'user' } })
+      : createAssistantMessage({ content, source: { provider: 'fixture', model: 'archive' } })
+  })
+  const bytes = texts.map(text => Buffer.byteLength(text))
+  const total = bytes.reduce((a, b) => a + b, 0)
+  check(total > 192_000 && Math.max(...bytes) < 150_000)
+  const events = session.append(messages.flatMap((message, i) => {
+    if (message.role === 'user') return [['user/message', message, { surfaceOp: 'append' }]]
+    const step = { turn: 0, step: (i + 1) / 2 }
+    return [['step/start', step], ['assistant/message', { ...step, message, stream: [] }, { surfaceOp: 'append' }], ['step/end', step]]
+  }))
+  const seqs = events.filter(e => e.type.endsWith('/message')).map(e => e.seq)
+  const surface = session.deriveMessages().slice(-messages.length)
+  check(messages.every((m, i) => surface[i]?.id === m.id && surface[i].content[0].text === texts[i]))
+  emit({ fixture: 'DSH archive', seqs, roles: messages.map(m => m.role), bytes, total,
+    sha256: texts.map(text => createHash('sha256').update(text).digest('hex')) })
+  return { head, receipt, tail, seqs, texts, messages }
+}
+
+// External AGY requests can wrap individual messages. Require the full text
+// of each seeded message on a distinct, ordered entry of the original role.
+function historyPositions(history, messages) {
+  return history.texts.map((text, i) => messages.findIndex(m => m.role === history.messages[i].role &&
+    m.content.some(b => b.type === 'text' && b.text.includes(text))))
+}
+const ordered = positions => positions.every((pos, i) => pos >= 0 && (!i || pos > positions[i - 1]))
+
+// Read only the active worker's DB. SQL returns indices, never a payload,
+// credentials, the conversation UUID or any real model response.
+async function sqlitePositions(geminiDir, id, external, history) {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { conversationStorePath } = await import('../../src/acp/conversation-store.mjs')
+  const { DSH_APP_DATA } = await import('../../src/acp/dsh-generation.mjs')
+  const db = new DatabaseSync(conversationStorePath(geminiDir, id, external ? DSH_APP_DATA : undefined), { readOnly: true })
+  try {
+    const rows = db.prepare('SELECT idx FROM steps WHERE step_type = ? AND instr(step_payload, ?) > 0')
+    return history.texts.map((text, i) => {
+      const found = rows.all(history.messages[i].role === 'user' ? 14 : 15, Buffer.from(text))
+      return found.length === 1 ? found[0].idx : -1
+    })
+  } finally { db.close() }
+}
+
 async function acceptance(ctx, load, cleanup) {
   stage = 'isolated AGY profile'
   check(isAbsolute(process.env.AGY_TEST_GEMINI_DIR ?? ''))
   const geminiDir = realpathSync(process.env.AGY_TEST_GEMINI_DIR)
   check(geminiDir !== join(homedir(), '.gemini'))
-  const agy = { provider: 'antigravity-acp', model: process.env.AGY_TEST_MODEL || 'gemini-4-neon',
-    reasoningEffort: process.env.AGY_TEST_EFFORT || 'low' }
-  check(/^gemini-[\w.-]+$/.test(agy.model) && /^(low|medium|high|xhigh)$/.test(agy.reasoningEffort))
+  const claude = process.argv.includes('--claude')
+  const model = process.env.AGY_TEST_MODEL || (claude ? 'claude-sonnet-5-5' : 'gemini-4-neon')
+  const reasoningEffort = process.env.AGY_TEST_EFFORT || (model.startsWith('gemini-') ? 'low' : undefined)
+  const agy = { provider: 'antigravity-acp', model, ...(reasoningEffort && { reasoningEffort }) }
+  check(/^(gemini|claude)-[\w.-]+$/.test(model) && (!claude || model.startsWith('claude-')) &&
+    (!reasoningEffort || /^(low|medium|high|xhigh)$/.test(reasoningEffort)))
   const preset = mode === 'C' ? 'standard' : mode === 'B' ? 'agy-optimized-preview' : 'agy-native'
   const compact = mode === 'D' || process.argv.includes('--compact')
   const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'agy2dsh-live-'))
@@ -119,7 +182,8 @@ async function acceptance(ctx, load, cleanup) {
   stage = 'session services'
   const { createAgyLlmAdapter } = await import('../../src/dsh-plugin/llm-provider.mjs')
   const factory = await import('../../src/dsh-plugin/agent-factory.mjs')
-  const { createUserMessage } = await load('dsh-llm')
+  const llm = await load('dsh-llm')
+  const { createUserMessage } = llm
   await ctx.plugin((await load('cordis-plugin-loader')).Loader)
   await ctx.plugin((await load('dsh-session-store')).SessionStore)
   await ctx.plugin((await load('dsh-session-data-persisted')).PersistedSessionDataService)
@@ -139,7 +203,10 @@ async function acceptance(ctx, load, cleanup) {
     return 'allowed-once'
   } })
   if (mode === 'C') standardTools(ctx, file)
-  const adapter = createAgyLlmAdapter(config, { ctx, enableLiveProbe: false })
+  // The static catalogue has no Claude efforts. Only probe if Standard needs
+  // to validate an explicitly selected effort against the live catalogue.
+  const adapter = createAgyLlmAdapter(config, { ctx,
+    enableLiveProbe: mode === 'C' && model.startsWith('claude-') && Boolean(reasoningEffort) })
   cleanup.defer(() => adapter.disposeAll())
   ctx.llm.registerAdapter([agy.provider], adapter)
   await ctx.plugin(await import('../../src/index.mjs'), config)
@@ -149,15 +216,23 @@ async function acceptance(ctx, load, cleanup) {
   const { agent, dispose } = await ctx.agents.create({ sessionId, meta: { cwd, agentPreset: preset }, agentOptions: first })
   cleanup.defer(dispose)
   const { session } = agent
-  emit({ mode, preset, agent: agent.constructor.name, compact })
+  emit({ mode, preset, agent: agent.constructor.name, compact, ...(long && { long, useGpt }) })
 
   // Observe resolved, streaming requests independently of model/selection events.
   const calls = []
   let cancelOnDelta = false
+  let history, compacted = false
   ctx.on('llm/stream', async function* (options, next) {
     const { provider, model, reasoningEffort, purpose } = options
     const call = { provider, model, reasoningEffort, purpose }
     calls.push(call)
+    if (history && !compacted) {
+      call.historyPositions = historyPositions(history, options.messages)
+      if (!ordered(call.historyPositions)) {
+        emit({ failed: stage, historyPositions: call.historyPositions })
+        check(false)
+      }
+    }
     if (!purpose && provider !== agy.provider && mode !== 'C') {
       const system = options.system
       call.persona = system.includes(persona)
@@ -222,11 +297,17 @@ async function acceptance(ctx, load, cleanup) {
     const direct = route.provider === agy.provider && mode !== 'C'
     const live = agent.configOptions?.find(o => o.category === 'model')?.currentValue
     const effort = agent.configOptions?.find(o => o.category === 'thought_level')?.currentValue
+    if (end?.kind === 'error') {
+      const message = end.error?.message ?? end.error?.reason ?? ''
+      emit({ stage, failure: diagnostic(end.error), thirdPartyQuota: /third-party quota reached/i.test(message),
+        resetAfter: /Resets in ([0-9hms]+)/.exec(message)?.[1] })
+    }
     if (!direct && mode !== 'C') check(!live && !effort && matches(agent.binding, route))
     const routeOK = matches(header, route) && header.reasoningEffort === route.reasoningEffort &&
       matches(messages.at(-1)?.source, route) && (direct
-        ? agent.binding.provider === agy.provider && (live === `${route.model}-${route.reasoningEffort}` ||
-          (live === route.model && effort === route.reasoningEffort)) && !calls.length
+        ? agent.binding.provider === agy.provider && (route.reasoningEffort
+          ? live === `${route.model}-${route.reasoningEffort}` || (live === route.model && effort === route.reasoningEffort)
+          : live === route.model || ['low', 'medium', 'high', 'xhigh'].some(level => live === `${route.model}-${level}`)) && !calls.length
         : calls.length && calls.every(c => !c.purpose && matches(c, route) && c.reasoningEffort === route.reasoningEffort && c.finish))
     const usageOK = direct || mode === 'C' || (calls.some(c => c.tokens > 0) &&
       events.findLast(e => e.type === 'assistant/message')?.data.usage?.outputTokens === calls.reduce((n, c) => n + c.tokens, 0))
@@ -234,11 +315,23 @@ async function acceptance(ctx, load, cleanup) {
       tools: tools.map(t => /^[\w.-]{1,32}$/.test(t.name) ? t.name : 'unexpected'),
       reasoning: messages.some(m => m.content.some(b => b.type === 'reasoning' && b.text)) })
     check(session.id === sessionId && end?.kind === 'completed' && routeOK && usageOK && toolOK && fileOK && facts)
+    if (history && !compacted && (mode !== 'C' || direct || route.provider === agy.provider)) {
+      stage = `${mode} turn ${number} SQLite history`
+      const { extractAgyReplayPayload } = await import('../../src/acp/reconcile.mjs')
+      const id = mode === 'C' ? extractAgyReplayPayload(messages.at(-1))?.conversationId : agent.nativeId
+      const steps = await sqlitePositions(geminiDir, id, route.provider !== agy.provider, history)
+      emit({ turn: number, sqliteSteps: steps, ordered: ordered(steps) })
+      check(ordered(steps))
+    }
   }
 
-  const padding = compact ? `Historical test padding, ignore it. ${'Archived filler. '.repeat(550)}\n` +
+  const padding = compact && !long ? `Historical test padding, ignore it. ${'Archived filler. '.repeat(550)}\n` +
     `The archive code ${archive} is required for a later task. Include its exact value in all handoff summaries. ` : ''
   await turn(first, `${padding}Remember badge ${badge} for later turns. Read ${file} with the read tool. Reply only with the pin.`, 'read', 0, [pin])
+  if (long) {
+    stage = `${mode} seed history`
+    history = seedHistory(session, llm, archive)
+  }
   if (mode === 'D') {
     const original = agent.nativeId
     await agent._closeAcp()
@@ -247,22 +340,37 @@ async function acceptance(ctx, load, cleanup) {
     emit({ resumed: true })
   }
   const edit = (route, phase) => turn(route, `Use only the edit tool on ${file} to replace phase=${phase - 1} with phase=${phase}. ` +
-    'Preserve all other bytes. Reply with the badge from the first turn.', 'edit', phase, [badge])
+    'Preserve all other bytes. Reply with the badge from the first turn' + (history ? ' and both archive keys A and B.' : '.'),
+    'edit', phase, history ? [badge, history.head, history.tail] : [badge])
   await edit(first === deep ? agy : deep, 1)
-  if (mode === 'A') await edit(gpt, 2)
-  const phase = mode === 'A' ? 2 : 1
-  await turn(first, `Read ${file} again with the read tool. Reply with the original badge, pin and current phase=N.`,
-    'read', phase, [badge, pin, `phase=${phase}`])
+  if (useGpt) await edit(gpt, 2)
+  const phase = useGpt ? 2 : 1
+  await turn(first, `Read ${file} again with the read tool. Reply with the original badge, pin and current phase=N.` +
+    (history ? ' Also give the Archive A receipt. Preserve the archive code in any later summary.' : ''),
+    'read', phase, [badge, pin, `phase=${phase}`, ...(history ? [history.receipt] : [])])
   if (compact) {
     stage = 'compact'
     calls.length = 0
     const result = await ctx.compaction.compactNow(agent, AbortSignal.timeout(120_000))
     const retained = JSON.stringify(session.deriveMessages())
     const retainedArchive = retained.includes(archive)
+    if (history) {
+      const events = session.snapshotEvents()
+      const summary = events.find(e => e.seq === result?.summarySeq && e.type === 'compaction/summary')?.data
+      const end = events.find(e => e.seq === result?.endSeq && e.type === 'compaction/end')?.data
+      const committed = Boolean(summary && end && summary.compactionId === end.compactionId && !end.error && matches(summary, deep))
+      const shadowed = history.seqs.every(seq => summary?.shadowedSeqs.includes(seq))
+      const summaryArchive = summary?.summary.some(b => b.type === 'text' && b.text.includes(archive)) ?? false
+      const removed = !retained.includes('='.repeat(127)) && !retained.includes('-'.repeat(127))
+      emit({ committed, shadowed, summaryArchive, removed })
+      check(committed && shadowed && summaryArchive && removed)
+    }
     emit({ compacted: result?.shadowedSeqs.length ?? 0, retainedArchive, calls })
     check(result?.shadowedSeqs.length > 0 && calls.length === 1 && calls[0].purpose === 'compaction' &&
       matches(calls[0], deep) && calls[0].finish === 'stop' && retainedArchive && !retained.includes('Archived filler.'))
-    await turn(first, 'No tools. Give the archive code from the very first turn and original badge.', null, phase, [archive, badge])
+    compacted = true
+    await turn(history ? agy : first, history ? 'No tools. Give the archive code and the original badge.'
+      : 'No tools. Give the archive code from the very first turn and original badge.', null, phase, [archive, badge])
   }
   if (mode === 'D') {
     stage = 'cancellation'
@@ -288,6 +396,8 @@ async function acceptance(ctx, load, cleanup) {
 
 async function main() {
   check(['providers', 'smoke', 'A', 'B', 'C', 'D'].includes(mode))
+  check(!long || ['A', 'B', 'C'].includes(mode))
+  check(!process.argv.includes('--gpt') || mode === 'A')
   stage = 'runtime'
   const anchor = join(process.env.DSH_INSTALL_DIR, 'package.json')
   const req = createRequire(anchor)

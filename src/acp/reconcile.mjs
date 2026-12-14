@@ -89,7 +89,7 @@ function canonicalBlock(block) {
       if (block.offloaded === true) {
         return { type: 'image-offloaded', id: block.attachment?.attachmentId ?? 'unknown' }
       }
-      if (block.attachment?.attachmentId) {
+      if (block.attachment?.attachmentId && typeof block.data !== 'string') {
         return {
           type: 'image',
           id: block.attachment.attachmentId,
@@ -128,6 +128,9 @@ function canonicalMessage(message) {
     return {
       role: 'tool',
       toolCallId: String(message.toolCallId ?? message.source?.callId ?? ''),
+      ...(message.toolName ? { toolName: String(message.toolName) } : {}),
+      ...(message.source?.callId && message.toolCallId && message.source.callId !== message.toolCallId
+        ? { sourceCallId: message.source.callId } : {}),
       isError: Boolean(message.isError),
       content,
     }
@@ -147,6 +150,17 @@ export function transcriptDigest(messages) {
 
 export function isInputMessage(message) {
   return message?.role === 'user' || message?.role === 'developer' || message?.role === 'system'
+}
+
+// A completed tool at the end of the surface can be the wakeup for the
+// next generation after a worker was lost. Project that pair together. Never
+// issue the old arguments again or flatten a partial checkpoint suffix.
+export function projectionBoundary(messages) {
+  const last = messages.at(-1)
+  if (last?.role === 'tool') return { history: messages, input: [{ role: 'user',
+    content: 'Continue the current task from the recorded tool results. Do not repeat completed calls.' }] }
+  if (!isInputMessage(last)) throw new Error('AGY needs new input or a completed tool result')
+  return { history: messages.slice(0, -1), input: [last] }
 }
 
 export function ledgerEntries(messages) {

@@ -258,7 +258,13 @@ try {
               assert.equal(session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
               assert.equal(agent.generation,2)
               assert.equal(sourceCalls,1,'recovery must not summarize the committed checkpoint again')
-              assert.ok(existsSync(join(scratch,'candidate-result')),'recovery must deliver the original terminal output')
+              if (agent.canImport) {
+                const parts = JSON.parse(readFileSync(join(scratch,'first-candidate.json'))).flatMap(t => t.parts)
+                const recovered = parts.flatMap(p => p.functionResponse ?? [])
+                assert.equal(recovered.length, 1)
+                assert.equal(recovered[0].id, results[0].data.message.toolCallId)
+                assert.match(recovered[0].response.output, /FIXTURE_NATIVE_OUTPUT/)
+              } else assert.ok(existsSync(join(scratch,'candidate-result')),'recovery must deliver the original terminal output')
               assert.equal(readFileSync(started,'utf8'),'s')
               assert.equal(readFileSync(marker,'utf8'),'x','recovery must not rerun the original command')
             }
@@ -278,6 +284,7 @@ try {
             assert.equal(new Set(results.map(e=>e.data.message.toolCallId)).size,hookArgs.length)
             assert.ok(results.every(e=>e.data.meta.agy.name===hookTool && e.data.meta.agy.status==='completed'))
             const notice = recorded.find(e=>e.type==='developer/message' && e.data.message.source?.kind==='agy-native-handoff')
+            const projected = agent.canImport && !hookImage && !hookSkip
             if (hookImage || hookSkip) {
               if (hookImage) assert.deepEqual(results[0].data.message.content,[{type:'text',text:'Showing binary file of type image/png'}])
               assert.equal(notice,undefined)
@@ -293,9 +300,30 @@ try {
                 assert.equal(readFileSync(sample,'utf8'),'FIXTURE_NATIVE_OUTPUT')
                 assert.deepEqual(results[0].data.meta.agy.rawOutput,{})
                 assert.ok(results[0].data.message.content.some(p=>p.text==='{}'))
-                assert.ok(existsSync(join(scratch,'candidate-json')))
-              } else assert.ok(existsSync(join(scratch,'candidate-result')))
-              if (hookMulti) assert.ok(existsSync(join(scratch,'second-result')))
+                if (!projected) assert.ok(existsSync(join(scratch,'candidate-json')))
+              } else if (!projected) assert.ok(existsSync(join(scratch,'candidate-result')))
+              if (hookMulti && !projected) assert.ok(existsSync(join(scratch,'second-result')))
+              if (projected) {
+                const turns = JSON.parse(readFileSync(join(scratch,'first-candidate.json')))
+                const parts = turns.flatMap(t => t.parts)
+                const calls = parts.flatMap(p => p.functionCall ?? [])
+                const responses = parts.flatMap(p => p.functionResponse ?? [])
+                const retained = session.deriveMessages().filter(m => m.role === 'tool').map(m => m.toolCallId)
+                assert.ok(retained.length)
+                assert.deepEqual(calls.map(c => c.id).sort(), [...retained].sort())
+                assert.deepEqual(responses.map(r => r.id), retained)
+                const input = parts.filter(p => p.text?.includes(`agy-acp/${hookTool}`)).map(p => p.text).join('')
+                assert.ok(input && !input.includes('conversation-checkpoint'))
+                for (const { data: { message } } of results) {
+                  const original = message.content.map(p => p.text).join('')
+                  const result = responses.find(r => r.id === message.toolCallId)
+                  // The real compactor may retain only the second pair. Results
+                  // removed by it belong in the existing handoff notice exactly once.
+                  if (retained.includes(message.toolCallId)) assert.equal(result.response.output, original)
+                  assert.equal(input.split(original).length - 1, result ? 0 : 1)
+                }
+                console.log(`Verified ${retained.length} retained structured pairs and ${results.length-retained.length} handoff-only results`)
+              }
               assert.equal(existsSync(join(scratch,'old-inference-forwarded')),false)
               const continuedId = agent.nativeId
               agent.send('FIXTURE_NEXT_TURN: acknowledge without running tools.')
@@ -305,7 +333,7 @@ try {
               assert.equal(sourceCalls,1)
               console.log(`Official invocation hooks, ${hookArgs.length} ${hookTool}, rawOutput=${typeof results[0].data.meta.agy.rawOutput}, DSH checkpoint and continuation: PASS`)
             }
-            assert.equal(existsSync(join(scratch,'candidate-function-response')),false)
+            assert.equal(existsSync(join(scratch,'candidate-function-response')),projected)
           } else if (handoff) {
             assert.equal(sourceCalls,1)
             assert.equal(recorded.filter(e=>e.type==='turn/start').length,1)

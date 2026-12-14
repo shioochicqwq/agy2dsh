@@ -275,7 +275,7 @@ export function createAgyLlmAdapter(
    * summary has to come from a route that is not bound by that budget — otherwise
    * the session deadlocks: it needs compaction, and compaction needs the budget.
    */
-  const COMPACTION_REPLAY_OVERFLOW = /conversation replay is \d+ bytes, above the \d+-byte limit/i
+  const COMPACTION_REPLAY_OVERFLOW = /conversation replay is \d+ bytes, above the \d+-byte limit|^AGY (?:user|tool|assistant|developer|system) step is \d+ bytes, above the safe \d+-byte limit/i
 
   function resolveCompactionFallback(config) {
     const provider = config.compactor.fallbackProvider
@@ -476,6 +476,7 @@ export function createAgyLlmAdapter(
       turnTimeoutMs: config.acp.turnTimeoutMs,
       nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
       nativeCheckpointCopy: primary ? nativeCheckpointBinary(config) : undefined,
+      stateStore: primary ? getService('agy2dsh')?.stateStore : undefined,
       onModelContextWindow: recordObservedContextWindow,
       onCheckpointError: reportCheckpointError,
       progressiveDisclosure: config.acp.progressiveDisclosure,

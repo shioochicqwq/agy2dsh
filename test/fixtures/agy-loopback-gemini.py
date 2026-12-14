@@ -79,6 +79,9 @@ class Handler(BaseHTTPRequestHandler):
             self.server.requests += 1
             if self.server.requests > self.server.max_requests:
                 return self.error_response(400, "FIXTURE_REQUEST_LIMIT")
+            if self.server.save_contents:
+                (self.server.save_contents / f"contents-{self.server.requests}.json").write_text(json.dumps(contents, ensure_ascii=False))
+                (self.server.save_contents / f"agent-{self.server.requests}.json").write_text(json.dumps({"tools": declared, "system": body.get("systemInstruction")}))
         sse = parse_qs(uri.query).get("alt") == ["sse"]
         roundtripped = any("functionResponse" in part or "function_response" in part for part in parts)
         if roundtripped and self.server.handoff_dir:
@@ -102,9 +105,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error_response(500, "FIXTURE_GATE_TIMEOUT")
         fn = self.server.fixture_tool
         handoff_dir = self.server.handoff_dir
-        if handoff_dir and roundtripped:
-            (handoff_dir / "old-inference-forwarded").touch()
         handoff = handoff_dir and any(f"agy-acp/{fn}" in part.get("text", "") or "FIXTURE_NEXT_TURN" in part.get("text", "") for part in parts)
+        if handoff_dir and roundtripped and not handoff:
+            (handoff_dir / "old-inference-forwarded").touch()
         if handoff:
             pending = any('"status":"pending"' in part.get("text", "") for part in parts) and not any('"status":"completed"' in part.get("text", "") for part in parts)
             if pending and not (handoff_dir / "finish-task").exists():
@@ -114,6 +117,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error_response(400, "FIXTURE_CANDIDATE_FAILURE")
             if roundtripped:
                 (handoff_dir / "candidate-function-response").touch()
+                witness = handoff_dir / "first-candidate.json"
+                if not witness.exists():
+                    witness.write_text(json.dumps(contents))
             if not roundtripped and any("FIXTURE_NATIVE_OUTPUT" in part.get("text", "") for part in parts):
                 (handoff_dir / "candidate-result").touch()
             if not roundtripped and any("FIXTURE_SECOND_OUTPUT" in part.get("text", "") for part in parts):
@@ -144,6 +150,7 @@ def main():
     parser.add_argument("--fixture-tool", help="Only call this exact declared test tool")
     parser.add_argument("--fixture-args", default="{}", help="JSON args for the test tool; supply only safe scratch paths")
     parser.add_argument("--max-requests", type=int, default=12)
+    parser.add_argument("--save-contents", type=Path, help="Save synthetic fixture contents only, never headers or URLs")
     parser.add_argument("--hold-dir", type=Path, help="Private fixture directory for a tool-result generation gate")
     parser.add_argument("--handoff-dir", type=Path, help="Private fixture receipt directory")
     parser.add_argument("--fail-candidate", action="store_true", help="Reject the candidate acknowledgement without retry")
@@ -153,6 +160,7 @@ def main():
         parser.error("--fixture-args must be an object or a non-empty array of objects")
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.max_requests = args.max_requests
+        server.save_contents = args.save_contents
         server.requests = 0
         server.request_lock = threading.Lock()
         server.fixture_tool = args.fixture_tool

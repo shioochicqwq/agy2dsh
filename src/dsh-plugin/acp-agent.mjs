@@ -13,7 +13,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { importHostModule } from '../node-runtime.mjs'
 import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
 import { resolveHostShell } from '../dsh-native/host-shell.mjs'
-import { deleteConversation, readConversationCheckpoint } from '../acp/conversation-store.mjs'
+import { createImport, deleteConversation, readConversationCheckpoint, verifyImport } from '../acp/conversation-store.mjs'
+import { checkStepBudget, prepareHistory, supportsImport } from '../acp/native-history.mjs'
 import { splitSystemAndConversation, transcriptDigest } from '../acp/reconcile.mjs'
 import { presentNativeArtifact } from './artifact-present.mjs'
 import { isNativePlanPermission, reviewNativePlan } from './plan-review.mjs'
@@ -22,7 +23,7 @@ import { openInvocationHooks } from '../acp/invocation-hooks.mjs'
 import { LOCAL_GEMINI_MARKER, openStepLoopback } from '../acp/step-loopback.mjs'
 import { DSH_APP_DATA, ensureDshProfile, markGeneration, openDshGeneration, prepareGeneration } from '../acp/dsh-generation.mjs'
 import { defaultGeminiDir, resolveAgyBinary, verifyNativeCheckpointBinary } from '../acp/agy-binary.mjs'
-import { formatLoginGuidance } from '../acp/agy-auth.mjs'
+import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
 import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
@@ -167,6 +168,7 @@ export class AgyAcpAgent {
     this.nativeId = saved?.nativeId || null
     this.appliedCompactionId = saved?.appliedCompactionId ?? null
     this.nativeCheckpoint = saved?.nativeCheckpoint ?? null
+    this.nativeImport = saved?.nativeImport ?? null
     this.nativeReplayPending = saved?.nativeReplayPending === true
     this.nativeContextDirty = saved?.nativeContextDirty === true
     this.launchPolicy = undefined
@@ -286,6 +288,7 @@ export class AgyAcpAgent {
       permissionPreset: this.policy.permissionPreset,
       appliedCompactionId: this.appliedCompactionId,
       nativeCheckpoint: this.nativeCheckpoint,
+      nativeImport: this.nativeImport,
       nativeReplayPending: this.nativeReplayPending,
       nativeContextDirty: this.nativeContextDirty,
       nativeStatus: this.nativeStatus,
@@ -535,9 +538,37 @@ export class AgyAcpAgent {
     return this.binding.provider === AGY_PROVIDER_ID ? this.config.acp.appDataDir : DSH_APP_DATA
   }
 
+  _importContext() {
+    return { geminiDir: this.config.acp.geminiDir || defaultGeminiDir(), appDataDir: this._appDataDir(),
+      cwd: this.launchPolicy.cwd, binding: { ...this.binding, preset: this.policy.presetId, launch: this.launchPolicy.key } }
+  }
+
+  async _loadHistory(conn, params, messages, signal, timeout = 30_000) {
+    const context = this._importContext()
+    const history = await prepareHistory(messages, this._imageResolver(signal))
+    signal?.throwIfAborted()
+    const receipt = await createImport({ ...context, agent: this.workerAgent }, history, {
+      create: () => conn.request('session/new', params, timeout),
+      close: sessionId => conn.request('session/close', { sessionId }, 3_000), currentId: this.nativeId, signal,
+    })
+    const sessionId = receipt.conversationId
+    try {
+      const response = await conn.request('session/load', { ...params, sessionId }, timeout)
+      if (response?.sessionId !== sessionId || this.conn !== conn || this.disposed) throw new Error('AGY imported session identity mismatch')
+      signal?.throwIfAborted()
+      return { ...response, receipt }
+    } catch (error) {
+      try {
+        await conn.request('session/close', { sessionId }, 3_000)
+        await deleteConversation(context.geminiDir, sessionId, context.appDataDir)
+      } catch { /* unconfirmed close: leave the independent store alone */ }
+      throw error
+    }
+  }
+
   // Change the worker only between prompts. Replaying the committed DSH
   // surface keeps prior tool results as history, never executable requests.
-  async _prepareProjection(ts, userMessage, signal, { missing = false } = {}) {
+  async _prepareProjection(ts, signal, { missing = false } = {}) {
     if (!this.policy.compactor.enabled) {
       if (ts.selectedModel.provider !== AGY_PROVIDER_ID) throw new Error('Frozen E2 only supports its original AGY provider')
       return
@@ -546,7 +577,12 @@ export class AgyAcpAgent {
     const next = this._bindingFor(ts.selectedModel, ts.persona)
     const changed = next.provider !== this.binding.provider || (ts.external && next.model !== this.binding.model) ||
       next.identity !== this.binding.identity || next.personaHash !== this.binding.personaHash
-    if (this.nativeId && !changed && !missing) return
+    // Compaction can keep a loaded, ungenerated candidate across turns. A
+    // surface edit or selector change invalidates it even on a warm worker.
+    const staleImport = this.nativeImport && (this.nativeContextDirty || this.nativeImport.conversationId !== this.nativeId ||
+      next.model !== this.binding.model || next.reasoningEffort !== this.binding.reasoningEffort ||
+      this.nativeImport.digest !== transcriptDigest(this.session.deriveMessages()))
+    if (this.nativeId && !changed && !missing && !staleImport) return
     if (this.previewJobs.size) throw new Error('Collect the final Preview job_output on the current model before switching')
     if (this.historyIncomplete || (this.nativeId && this._nativeHasRunningTasks()) || this.pendingPermissions.size || this.pendingQuestions.size) {
       throw new Error('AGY cannot switch models until the current tools and history have settled')
@@ -554,12 +590,12 @@ export class AgyAcpAgent {
     const retained = this.session.deriveMessages?.()
     if ((this.nativeId || this.turnNumber > 1) && !retained) throw new Error('DSH history unavailable for the selected model')
     if (missing && !retained?.length) throw new Error('AGY session is missing and DSH has no history to restore')
-    if (retained?.length) ts.replay = await nativeReplayPrompt(retained, userMessage, this._imageResolver(signal))
+    if (retained?.length) ts.retained = retained
     signal.throwIfAborted()
     if (this.nativeId) {
       ts.previous = { nativeId: this.nativeId, binding: this.binding, generation: this.generation,
         previousNativeIds: this.previousNativeIds, appliedCompactionId: this.appliedCompactionId,
-        nativeCheckpoint: this.nativeCheckpoint, nativeReplayPending: this.nativeReplayPending,
+        nativeCheckpoint: this.nativeCheckpoint, nativeImport: this.nativeImport, nativeReplayPending: this.nativeReplayPending,
         nativeStatus: this.nativeStatus, workerPersona: this.workerPersona, _lastContextWindow: this._lastContextWindow }
       await this._closeAcp()
       this.previousNativeIds = [...this.previousNativeIds, { nativeId: this.nativeId, generation: this.generation,
@@ -571,8 +607,9 @@ export class AgyAcpAgent {
     }
     this.binding = next
     this.nativeCheckpoint = null
+    this.nativeImport = null
     this.appliedCompactionId = latestNativeCheckpoint(this.session)?.id ?? null
-    this.nativeReplayPending = Boolean(ts.replay)
+    this.nativeReplayPending = Boolean(ts.retained)
     this.nativeContextDirty = false
   }
 
@@ -653,7 +690,7 @@ export class AgyAcpAgent {
         executable,
         cwd: launch.cwd,
         geminiDir: this.config.acp.geminiDir,
-        ...(external ? { appDataDir: DSH_APP_DATA } : {}),
+        ...(this._appDataDir() !== DEFAULT_APP_DATA_DIR ? { appDataDir: this._appDataDir() } : {}),
         agent: overlay?.agentName,
         permissionPreset: launch.mode,
         sandbox: launch.sandbox,
@@ -676,6 +713,7 @@ export class AgyAcpAgent {
       throw error
     }
     this.conn = conn
+    this.workerAgent = overlay?.agentName
     this.launchPolicy = launch
     try {
       const hello = await conn.request('initialize', INIT_PARAMS, 20_000)
@@ -683,6 +721,7 @@ export class AgyAcpAgent {
         throw new Error('agy2dsh: incompatible Antigravity ACP server')
       }
       this.acpCaps = hello.agentCapabilities ?? {}
+      this.canImport = this.policy.compactor.enabled && supportsImport(hello)
       const params = this._sessionParams(launch.cwd, overlay)
       if (params._meta && !this.acpCaps._meta?.antigravity?.systemPrompt?.append) {
         throw new Error('AGY did not advertise support for appending the configured persona')
@@ -690,7 +729,23 @@ export class AgyAcpAgent {
       let sessionRes
       const parentSessionId = this.session?.header?.parentSessionId
       const parentSaved = parentSessionId ? this.stateStore.get(parentSessionId) : null
-      if (this.nativeId && this.acpCaps?.sessionCapabilities?.resume) {
+      const ts = this._activeTurn
+      if (!this.nativeId && this.canImport && ts?.retained) {
+        sessionRes = await this._loadHistory(conn, params, ts.retained, this.activeAbort?.signal)
+        this.nativeId = sessionRes.sessionId
+        this.nativeImport = sessionRes.receipt
+        this.nativeReplayPending = false
+      } else if (this.nativeId && this.nativeImport && !this.nativeContextDirty) {
+        if (!this.canImport || this.nativeImport.conversationId !== this.nativeId) throw new Error('Incompatible AGY import binding')
+        try {
+          verifyImport(this._importContext(), this.nativeImport, transcriptDigest(this.session.deriveMessages()))
+        } catch (cause) {
+          // This candidate has never generated. Rebuild only from DSH.
+          throw Object.assign(new Error('Stale AGY import receipt', { cause }), { code: 'agy-native-session-not-found' })
+        }
+        sessionRes = await conn.request('session/load', { sessionId: this.nativeId, ...params }, 30_000)
+        if (sessionRes?.sessionId !== this.nativeId) throw new Error('AGY reopened a different imported session')
+      } else if (this.nativeId && this.acpCaps?.sessionCapabilities?.resume) {
         sessionRes = await conn.request('session/resume', {
           sessionId: this.nativeId,
           ...params,
@@ -719,6 +774,10 @@ export class AgyAcpAgent {
         if (!this._activeTurn?.previous) this._persistState()
       }
       this.configOptions = external ? [] : normalizeConfigOptions(sessionRes?.configOptions, sessionRes?.modes)
+      if (this.nativeImport && !this.nativeContextDirty) {
+        await this._syncModelToLiveAcp(conn, this.nativeId, this.configOptions, { strict: true })
+        this._persistState()
+      }
       return conn
     } catch (err) {
       this.conn = null
@@ -911,6 +970,7 @@ export class AgyAcpAgent {
     let admitted = false
     try {
       const blocks = await toAcpPromptBlocks(message, this._service('attachments'), signal)
+      if (this.canImport) checkStepBudget('user', markGeneration(blocks, owner).map(p => p.text ?? '').join(''))
       // Until dispatch the inbox owns this input. It may have been cancelled,
       // edited, or picked up by the next turn while an attachment was loading.
       const index = this._nextStep.indexOf(message)
@@ -985,13 +1045,13 @@ export class AgyAcpAgent {
       if (!this.nativeReplayPending && this.session.requestHeader?.() && (!committed || committed.id === this.appliedCompactionId)) {
         await this._considerDshCompaction(abort.signal, { beforeTurn: true })
       }
-      await this._prepareProjection(turnState, userMessage, abort.signal)
+      await this._prepareProjection(turnState, abort.signal)
       let conn
       try { conn = await this._ensureConnected() } catch (error) {
         // Only an explicit missing-session response before any prompt is safe
         // to recover here. Never retry an inference or authentication error.
         if (!this.nativeId || !this.policy.compactor.enabled || error.code !== 'agy-native-session-not-found') throw error
-        await this._prepareProjection(turnState, userMessage, abort.signal, { missing: true })
+        await this._prepareProjection(turnState, abort.signal, { missing: true })
         conn = await this._ensureConnected()
       }
       await this._rebindCompactedSession(conn, abort.signal)
@@ -1004,8 +1064,9 @@ export class AgyAcpAgent {
       this._recordRequestHeader()
       const replaying = this.nativeReplayPending
       const blocks = replaying
-        ? turnState.replay ?? await nativeReplayPrompt(this.session.deriveMessages(), userMessage, this._imageResolver(abort.signal))
+        ? await nativeReplayPrompt(this.session.deriveMessages(), userMessage, this._imageResolver(abort.signal))
         : await toAcpPromptBlocks(userMessage, this._service('attachments'), abort.signal)
+      if (this.canImport) checkStepBudget('user', markGeneration(blocks, turnState).map(p => p.text ?? '').join(''))
       abort.signal.throwIfAborted()
       this.session.append('user/message', userMessage, { surfaceOp: 'append' })
       admitted = true
@@ -1109,16 +1170,17 @@ export class AgyAcpAgent {
       }
       if (stopReason === 'end_turn' && this.policy.compactor.enabled) {
         this.nativeReplayPending = false
+        this.nativeImport = null
         this.nativeContextDirty = turnState.nativeCompacted === true
         this.nativeCheckpoint = null
-        if (!external && !this.nativeContextDirty && !this.historyIncomplete && !this._nativeHasRunningTasks() &&
+        if (!this.nativeContextDirty && !this.historyIncomplete && !this._nativeHasRunningTasks() &&
             typeof this.session.deriveMessages === 'function') {
           try {
             const { messages } = splitSystemAndConversation({ messages: this.session.deriveMessages() })
             const digest = transcriptDigest(messages)
             const checkpoint = readConversationCheckpoint(this.config.acp.geminiDir || defaultGeminiDir(),
-              this.nativeId, digest, this.config.acp.appDataDir)
-            this.nativeCheckpoint = { conversationId: this.nativeId, digest, checkpoint }
+              this.nativeId, digest, this._appDataDir())
+            this.nativeCheckpoint = { conversationId: this.nativeId, digest, checkpoint, appDataDir: this._appDataDir() }
           } catch { /* no verified checkpoint; retain ordinary replay fallback */ }
         }
         this._persistState()
@@ -1203,6 +1265,7 @@ export class AgyAcpAgent {
     let options
     let marker
     let candidateAckText = ''
+    let candidateReceipt
     let originalStopped = false
     const settled = prompt.then(value => ({ value }), error => ({ error }))
     void settled.then(() => { originalStopped = true })
@@ -1224,19 +1287,23 @@ export class AgyAcpAgent {
         admittedUpdates = ts.updateTail
         // Make sure the batch itself fits replay, including stored attachments,
         // before asking the preset to mutate the retained history.
-        await nativeReplayPrompt([], nativeSettledNotice(receipts, [], makeMessageId()), this._imageResolver(signal))
+        if (this.canImport) await prepareHistory(this.session.deriveMessages(), this._imageResolver(signal))
+        else await nativeReplayPrompt([], nativeSettledNotice(receipts, [], makeMessageId()), this._imageResolver(signal))
         signal.throwIfAborted()
         if (!owns() || originalStopped) return await resumeOriginal()
       } else if (calls().some(e => e.data.name !== 'bash') || !commandsAtGate.length || commandsAtGate.length > 32) {
         return await resumeOriginal()
       }
-      const prepareCandidate = async () => {
+      const prepareCandidate = async history => {
         const binding = this.launchPolicy
         const overlay = this._buildOverlay(binding)
-        const create = conn.request('session/new', this._sessionParams(binding.cwd, overlay), overlapped ? null : 3_000)
+        const params = this._sessionParams(binding.cwd, overlay)
+        const create = history ? this._loadHistory(conn, params, history, signal)
+          : conn.request('session/new', params, overlapped ? null : 3_000)
         const candidate = overlapped ? await waitForHandoff(create, 3_000, signal) : await create
         if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) throw new Error('AGY did not create a distinct continuation session')
         candidateId = candidate.sessionId
+        candidateReceipt = candidate.receipt
         signal.throwIfAborted()
         options = normalizeConfigOptions(candidate.configOptions, candidate.modes)
         const configure = this._syncModelToLiveAcp(conn, candidateId, options, { strict: true,
@@ -1316,7 +1383,7 @@ export class AgyAcpAgent {
         if (committed) throw new Error('AGY could not verify the original task results for the continuation')
         return await resumeOriginal()
       }
-      if (!tools && !candidateId) await prepareCandidate()
+      if (!tools && !candidateId && !this.canImport) await prepareCandidate()
       signal.throwIfAborted()
       if (!owns() || this._nativeHasRunningTasks()) {
         if (committed) throw new Error('AGY original task ownership changed after compaction')
@@ -1345,7 +1412,11 @@ export class AgyAcpAgent {
       // A failed Stop, rebind or replay still needs to recover any results
       // that the just-committed checkpoint no longer retains verbatim.
       if (tools) recordContinuation()
-      const replay = overlapped ? continuation.content : await nativeReplayPrompt(retained, continuation, this._imageResolver(signal))
+      const project = this.canImport && retained?.length > 0
+      const replay = overlapped ? continuation.content : project
+        ? await toAcpPromptBlocks(continuation, this._service('attachments'), signal)
+        : await nativeReplayPrompt(retained, continuation, this._imageResolver(signal))
+      if (project) checkStepBudget('user', markGeneration(replay, ts).map(p => p.text ?? '').join(''))
       await this._service('sessions').flush(this.session)
       signal.throwIfAborted()
       if (!owns() || this._nativeHasRunningTasks() || (tools && originalStopped)) throw new Error('AGY changed while preparing a compacted continuation')
@@ -1365,11 +1436,11 @@ export class AgyAcpAgent {
         await delay(25, undefined, { signal: retireWait })
       }
       gateRetired = true
-      if (tools) {
-        gate.release()
+      if (tools || !candidateId) {
+        if (tools) gate.release()
         signal.throwIfAborted()
         if (!owns()) throw new Error('AGY changed during invocation termination')
-        await prepareCandidate()
+        await prepareCandidate(project ? retained : undefined)
         signal.throwIfAborted()
         if (!owns() || this._nativeHasRunningTasks()) throw new Error('AGY changed after stopping the previous invocation')
       }
@@ -1400,7 +1471,7 @@ export class AgyAcpAgent {
       signal.throwIfAborted()
       this.stateStore.set(this.id, { nativeId: candidateId, generation: this.generation + 1,
         appliedCompactionId: checkpoint?.id ?? this.appliedCompactionId, nativeContextDirty: true,
-        nativeReplayPending: true, nativeCheckpoint: null,
+        nativeReplayPending: !candidateReceipt, nativeImport: candidateReceipt ?? null, nativeCheckpoint: null,
         previousNativeIds: [...this.previousNativeIds, { nativeId: oldId, generation: this.generation,
           compactionId: checkpoint?.id ?? null }] })
       this.nativeId = candidateId
@@ -1408,7 +1479,8 @@ export class AgyAcpAgent {
       this.appliedCompactionId = checkpoint?.id ?? this.appliedCompactionId
       this.previousNativeIds = this.stateStore.get(this.id).previousNativeIds
       this.configOptions = this.binding.provider === AGY_PROVIDER_ID ? options : []
-      this.nativeReplayPending = true
+      this.nativeReplayPending = !candidateReceipt
+      this.nativeImport = candidateReceipt ?? null
       this.nativeCheckpoint = null
       switched = true
       return await conn.request('session/prompt', { sessionId: candidateId, prompt: markGeneration(replay, ts) }, promptTimeout,
@@ -1939,7 +2011,10 @@ export class AgyAcpAgent {
   async _rebindCompactedSession(conn, signal) {
     if (!this.policy.compactor.enabled) return
     const checkpoint = latestNativeCheckpoint(this.session)
-    if (!this.nativeContextDirty && (!checkpoint || checkpoint.id === this.appliedCompactionId)) return
+    // Adopt an unconsumed legacy replay after an upgrade, even when the
+    // compaction itself was committed by a previous plugin version.
+    const migrate = this.canImport && this.nativeReplayPending && !this.nativeImport
+    if (!migrate && !this.nativeContextDirty && (!checkpoint || checkpoint.id === this.appliedCompactionId)) return
     const engine = this._compactionEngine()
     if (this.historyIncomplete) throw await compactionFailure(new Error('AGY history mirror is incomplete'), engine, this)
     const assertDrained = () => {
@@ -1953,6 +2028,7 @@ export class AgyAcpAgent {
     const oldPrevious = this.previousNativeIds
     const oldOptions = this.configOptions
     const oldCheckpoint = this.nativeCheckpoint
+    const oldImport = this.nativeImport
     const oldPending = this.nativeReplayPending
     const oldDirty = this.nativeContextDirty
     let candidateId
@@ -1960,10 +2036,14 @@ export class AgyAcpAgent {
       signal.throwIfAborted()
       assertDrained()
       // Validate the full retained surface and attachments before committing a binding.
-      await nativeReplayPrompt(this.session.deriveMessages(), null, this._imageResolver(signal))
+      const retained = this.session.deriveMessages()
+      const project = this.canImport && retained.length > 0
+      if (!project) await nativeReplayPrompt(retained, null, this._imageResolver(signal))
       const cwd = this.launchPolicy.cwd
       const overlay = this._buildOverlay(this.launchPolicy)
-      const candidate = await conn.request('session/new', this._sessionParams(cwd, overlay), 30_000)
+      const params = this._sessionParams(cwd, overlay)
+      const candidate = project ? await this._loadHistory(conn, params, retained, signal)
+        : await conn.request('session/new', params, 30_000)
       if (typeof candidate?.sessionId !== 'string' || !candidate.sessionId || candidate.sessionId === oldId) {
         throw new Error('AGY did not return a distinct rebind candidate')
       }
@@ -1979,7 +2059,8 @@ export class AgyAcpAgent {
       this.generation = oldGeneration + 1
       this.appliedCompactionId = checkpoint?.id ?? null
       this.nativeCheckpoint = null
-      this.nativeReplayPending = true
+      this.nativeImport = candidate.receipt ?? null
+      this.nativeReplayPending = !project
       this.nativeContextDirty = false
       this.previousNativeIds = [...oldPrevious, { nativeId: oldId, generation: oldGeneration, compactionId: checkpoint?.id ?? null }]
       this.configOptions = this.binding.provider === AGY_PROVIDER_ID ? options : []
@@ -1993,6 +2074,7 @@ export class AgyAcpAgent {
       this.previousNativeIds = oldPrevious
       this.configOptions = oldOptions
       this.nativeCheckpoint = oldCheckpoint
+      this.nativeImport = oldImport
       this.nativeReplayPending = oldPending
       this.nativeContextDirty = oldDirty
       if (candidateId) {

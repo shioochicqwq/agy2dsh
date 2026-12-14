@@ -352,6 +352,12 @@ test('AGY compaction that overflows the replay budget is summarized by the fallb
   assert.equal(delegated[0].maxTokens, 4096)
   assert.deepEqual(delegated[0].messages, request.messages)
   assert.deepEqual(disposals, [{ deleteOwned: true }])
+  const legacy = overflow.reason.failure.message
+  overflow.reason.failure.message = 'AGY tool step is 48001 bytes, above the safe 48000-byte limit. Compact the retained history. No prompt was sent.'
+  assert.deepEqual(await collect(configured), summary)
+  assert.deepEqual(await collect(configured, { ...request, purpose: undefined }), [overflow])
+  assert.equal(delegated.length, 2)
+  overflow.reason.failure.message = legacy
   await configured.disposeAll()
 
   // 2. Unset falls back to the deployment default model, not to AGY.

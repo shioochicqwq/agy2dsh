@@ -44,7 +44,15 @@
 
 对于外部模型，插件在 Gemini 数据目录下的 `agy2dsh/dsh-provider` 保存独立的 AGY 工作进程数据。内置的本机回环接口只接受持有当前进程随机标识的请求。它按轮次标记、系统段和工具声明识别主推理，使用 `ctx.llm.prepareCall` 解析并调用所选适配器。无需填写 `nativeStepEndpoint` 或给 AGY 提供外部模型密钥。AGY 的标题、子代理及其他未识别请求在本地拒绝。DSH 压缩继续走摘要模型。该传输实测使用 AGY 1.5.28 的 Gemini SSE 格式，协议变化、模型能力不符或上游拒绝会使该轮出错。
 
-切换 provider、外部模型或身份时，DSH 会话 ID 保持不变。插件在内部创建新的 ACP 会话，从 DSH 当前保留的历史重建上下文，包括已提交的摘要、工具调用、结果和图片。旧推理块和供应商私有状态不会作为用户文本交给新模型。已完成工具只作为历史出现。后台工作尚未结束时先用原模型完成收尾，Preview 的后台作业需收取最终 `job_output`。外部模型推理失败会报告原错误，下一轮可以重新选择模型。原有重放预算和压缩限制继续生效，摘要本身遗漏的信息无法从摘要恢复。
+切换 provider、外部模型或身份时，DSH 会话 ID 保持不变。插件在内部创建新的 ACP 会话，从 DSH 当前保留的历史重建上下文，包括已提交的摘要、工具调用、结果和图片。旧推理块和供应商私有状态不会作为用户文本交给新模型。已完成工具只作为历史出现。后台工作尚未结束时先用原模型完成收尾，Preview 的后台作业需收取最终 `job_output`。外部模型推理失败会报告原错误，下一轮可以重新选择模型。摘要遗漏的信息无法从摘要恢复。
+
+### AGY 1.5.28 的结构化历史
+
+AGY Native、Optimized Preview 和 DSH Native 的 `antigravity-acp` 适配器在需要重建时共享 [SQLite 投影](./src/acp/native-history.mjs)。AGY 通过 ACP v1 握手声明 `loadSession`，版本和空库结构必须匹配。插件请求当前 worker 创建空会话并关闭，在私有副本的事务中写入历史。代理定义、工具范围和工作目录来自本次启动。插件按字段绑定新的会话 ID 和轨迹 ID，保留正文中的原路径、示例和工具参数。活动会话库只读。不会用占位问题初始化模型。
+
+每条用户或助手消息保留独立步骤。并行工具调用和对应结果保留 ID、名称、参数、错误状态和图片。原生 ACP 分次上报的同批调用会合并回一条模型步骤。会话中间的 system 和 developer 更新带来源标签。已卸载的图片保留 DSH 的省略标记。附件无法解析、调用未配对、无法表示的内容或单步过大时会明确报错。导入后只发送本轮输入。工具结果触发的恢复会附一条继续当前任务的提示。
+
+导入时核对 SQLite 回读、两份正文、工具和图片，保存 `kind=imported` 的独立校验记录。首次推理前 `gen_metadata` 和 `executor_metadata` 都为空。重启验证历史摘要值、路由绑定、工作目录、表结构和库指纹。记录失效时从 DSH 重建。开始生成后沿用已有的已完成 checkpoint 条件。压缩提交后切换失败可沿用已保存的 DSH 摘要恢复，原有会话保留。AGY 内部格式不属于稳定 ACP 接口，遇到不同的 1.5.28 表结构会停止导入。其它版本继续使用有预算保护的文本路径。
 
 维护者可在隔离测试目录运行 `test/fixtures/orthogonal-live.mjs A` 及 B、C、D。用 rc.2 的 Node 启动，传入 `DSH_INSTALL_DIR`、`DSH_PROFILE_DIR`、`AGY_BIN` 和已登录的独立 `AGY_TEST_GEMINI_DIR`。测试使用已有的 DeepSeek Flash 配置，A 还需要配置好的本地 Magpie GPT 路由。它会发出计费请求并在临时工作区读写测试文件。普通回归不运行此入口。
 
@@ -94,7 +102,7 @@ node bin/agy2dsh.mjs auth logout
 - **历史一致性与 Checkpoint/Fork/Rewind**（[src/acp/reconcile.mjs](./src/acp/reconcile.mjs)、[src/acp/conversation-store.mjs](./src/acp/conversation-store.mjs)）：
   - 在工具调用挂起时和 `end_turn` 时通过 Node 24 内置 `node:sqlite` 只读读取 AGY 会话高水位标记与 `v2:` 前缀指纹，写入 DSH 持久 `AssistantMessage.source.replayState`。AGY 在轮末返回独占末行的 HTTP 错误时，轮次标记为失败，已提交的工具检查点可用于后续恢复。
   - 正常续写/工具返回/模型或 Thinking Level 切换走实时 `resume`（保留 prompt cache）；
-  - DSH 会话分支/回溯/编辑/进程重启后，自动匹配最近一致的 `replayState` checkpoint 并通过 `VACUUM INTO` 复制截断出新 UUID 分支会话（`restore`），若不可用则退回带 150 KB 安全上限的 `<conversation-checkpoint>` 重放（`fresh`）；
+  - DSH 分支、回溯、编辑或进程重启后，匹配最近一致的 `replayState` checkpoint，通过 `VACUUM INTO` 复制并截断出新 UUID 分支。无法验证分支、代理不符或尾部还有多条历史时，1.5.28 从当前 DSH 消息重建。
   - DSH 压缩（内置或第三方 `CompactionEngine`）改写表面历史后，自动感知前缀变化并开启干净新原生会话承接摘要；
   - 165 秒 MCP hold-limit 防护避免长耗时 DSH 工具（如人工审批或长命令）撞上 AGY 180 秒 MCP 超时；超过 8 KiB 的工具文本或多模态图像工具结果自动拆分为 ACP `<tool_result>` prompt 块传输；
   - 正常 `session/prompt` 轮次默认不设固定总时限或 30 分钟空闲超时（`acp.turnTimeoutMs: 0`，支持显式配置正毫秒值作为上限），避免长时间命令/静默推理/人工审批等待被误杀；普通 RPC（`initialize`/`session/new`/`session/load`/`session/set_config_option`/`session/close`）、165s MCP hold-limit、10s `session/cancel` 与 4s `shutdown` 仍保留有限超时，子进程退出/EOF 立即报错并可恢复；
@@ -153,7 +161,7 @@ compactor:
 
 fixture 已收到这些 HTTP 请求，和 relay 测试验证的「未发往上游」是两个不同断言。上述结果只覆盖本机原版 AGY + fixture；没有对线上模型、真实用户 profile 或生产 worker 做验收。
 
-**限制：**当前受验证的重叠范围是会发布真实终态 `rawOutput.output` / `exit_code` 的原生 `run_command`；预先发现其它工具类型或无法配对的 wire ID 时保留原 prompt。任务状态不可读、终态不完整、超大输出或布局不符不能当作已完成；提交前可恢复原请求，提交后的失败保留 checkpoint、报告错误，绝不发送旧的未压缩请求。相同 ACP worker 的重叠场景未在其它 AGY 版本、Cloud Code 或线上模型验证。产品不修改原生 SQLite，也没有绕过 AGY 进程锁。
+**限制**　当前受验证的重叠范围是会发布真实终态 `rawOutput.output` / `exit_code` 的原生 `run_command`。预先发现其它工具类型或无法配对的 wire ID 时保留原 prompt。任务在途的等待确认仍走原有受限文本路径，不能导入虚构的已完成结果。提交前可恢复原请求，提交后的失败保留 checkpoint 并报告错误。相同 ACP worker 的重叠场景未在其它 AGY 版本、Cloud Code 或线上模型验证。产品只写独立副本，保留 AGY 的进程锁。
 
 ### 官方 `agy acp` 命令钩子与已结算工具的同轮续接
 
@@ -173,7 +181,7 @@ fixture 已收到这些 HTTP 请求，和 relay 测试验证的「未发往上�
 
 1. 每轮只尝试第一批工具后的生成边界（`invocationNum` 从 0 到 1，最多 32 个调用）。按 [ACP v1 工具更新](https://agentclientprotocol.com/protocol/v1/tool-calls)核对当前会话、唯一 `toolCallId`、原始名称、`completed` 或 `failed`、DSH 同一步的调用与结果，以及 `PostToolUse` 对应的 ID 和名称。拒绝、取消、待审批、追问、后台任务、孤立更新、冲突 ID、未知工具和不支持的结果块都不触发交接。`run_command` 另需原有终态回执，异步启动回执不能证明命令完成。
 2. 先验证结果可回放，再调用当前 preset 的 `compactIfNeeded('pressure')`。需要独立的非 AGY 摘要模型和 DSH 持久化服务。未触发压缩或裁剪时直接放行。提交后将历史说明和缺失的结果写入 DSH，`PreInvocation` 返回 `terminationBehavior: terminate`，同时要求 `Stop` 报告 `TERMINAL_CUSTOM_HOOK`、`fullyIdle: true` 且原 prompt 返回 `end_turn`。
-3. 用 `session/new`、模型校验和既有 replay 开始同一轮的下一步。旧调用不再派发，不构造原生 `functionResponse`。钩子等待上限 90 秒。提交后未获确认或候选失败时结束本轮，下一条输入沿用 DSH 恢复逻辑。不要与强制续写的 Stop 钩子混用。
+3. 已结算工具在 1.5.28 使用结构化历史和 `session/load`。保留的结果由 AGY 生成历史 `functionResponse`，压缩移除的当轮结果在交接说明中补齐一次。旧调用不再派发。钩子等待上限 90 秒。提交后未获确认或候选失败时结束本轮，下一条输入沿用 DSH 恢复逻辑。不要与强制续写的 Stop 钩子混用。
 
 | 验证条件 | 已验证的结果 |
 |---|---|
@@ -217,8 +225,8 @@ dsh plugin --profile web remove agy2dsh
 ## 已知限制与不适用边界（诚实标注）
 
 1. **版本锁定**　`engines.dsh` 和可选 peer 都精确匹配 `0.3.0-rc.2`。更换宿主版本前须重新比对生成器和测试。
-2. **原版 AGY 内部压缩不能保证关闭**：已知 ACP 接口没有可验证的禁用开关。DSH Native 使用自身作用域的引擎；AGY Native/Optimized 由 DSH 计量可见历史并决定压缩，候选会话准备成功后持久化待重放状态，在下一次真实用户请求中重放保留历史与图片，不额外发起 bootstrap 推理，不把旧工具结果提升成系统指令。收到 ACP 原生压缩通知时标记执行上下文失同步，而不是覆盖 DSH 历史；上述 A/B 计数不证明 ACP 通知或历史对账。旧 Native 会话及其私有状态在确认完整迁移前保留。
-   - 传输限制：1.5.28 的隔离回环实测中，240,080 字节分为三个 ACP 文本块仍发生主模型出站截断（第三块仅剩 31,929 个填充字符，末尾标记丢失），PNG 完整转发；因此保留 150,000 字节保守传输拒绝保护，不截断 DSH 持久化历史，也不保证该保护阈值对所有版本/模型都充分。
+2. **原版 AGY 内部压缩不能保证关闭**。已知 ACP 接口没有可验证的禁用开关。收到原生压缩通知时标记上下文失同步，保留 DSH 历史。模型上下文窗口、AGY 自身裁剪和 DSH 摘要策略仍然生效。
+   - 原版 1.5.28 实测，240,080 字节拆成三个文本块放在同一 prompt 仍会丢尾。旧文本路径保留 150,000 字节总保护。SQLite 路径按步骤检查 UTF-8 字节数，普通步骤上限 190,000，工具正文上限 48,000。单步超限不拆散调用或截短内容。摘要请求超限时可用已配置的回退模型。两个入口均通过 403,100 字节的八条合成历史出站校验。这只是特定版本和样本的结果，不能据此推断模型总容量。
 3. **双通道依赖**：自动模式识别到 AGY `>= 1.5.26` 时走单通道。低版本、版本无法识别或显式 `dual` 时，急切工具通道要求 `PATH` 中有 `nc`。
 4. **不能通用兼容的插件类型（DSH `0.3.0-rc.2` / ACP 边界）**：
    - 直接假设底层 provider 是原生 HTTP SDK（如拦截 `fetch`、强依赖 OpenAI/Anthropic 专属 wire 字段或 vendor-specific `providerOptions` / `toolUpdate: 'addition-only'` wire 协议）的插件；
