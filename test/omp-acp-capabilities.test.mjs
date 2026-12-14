@@ -661,7 +661,10 @@ test('conversation-store retries an unopenable store on a private snapshot and n
   }
 })
 
-test('a parked tool call records a checkpoint so a host lost mid-turn restores instead of replaying', async () => {
+test('a parked tool call records a checkpoint so a host lost mid-turn restores instead of replaying', () => checkParkedRestore(false))
+test('an AGY 404 after a tool result fails the step and resumes from the parked checkpoint', () => checkParkedRestore(true))
+
+async function checkParkedRestore(failAfterTool) {
   const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-park-cp-'))
   try {
     const prompts = []
@@ -707,7 +710,8 @@ test('a parked tool call records a checkpoint so a host lost mid-turn restores i
                   .catch(() => ({ content: [{ text: 'dropped' }] }))
                 opts.onUpdate({
                   sessionId: currentSid,
-                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `RESULT=${reply.content[0].text}` } },
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: failAfterTool
+                    ? '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' : `RESULT=${reply.content[0].text}` } },
                 })
               } else {
                 opts.onUpdate({
@@ -741,10 +745,6 @@ test('a parked tool call records a checkpoint so a host lost mid-turn restores i
     assert.deepEqual(finish1.replayState?.response?.checkpoint, { steps: 2, generations: 1, executions: 1 })
     const conversationId = finish1.replayState.response.conversationId
 
-    // The host is lost mid-turn: the parked tool call never receives a result,
-    // which is how a quota 429, an abort, or a killed host all end.
-    await hostA.dispose({ deleteOwned: false })
-
     const tc = s1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
     const a1 = {
       role: 'assistant',
@@ -755,6 +755,18 @@ test('a parked tool call records a checkpoint so a host lost mid-turn restores i
     }
     const tr1 = { role: 'tool', toolCallId: tc.id, isError: false, content: [{ type: 'text', text: '3' }] }
     const u2 = { role: 'user', content: [{ type: 'text', text: 'continue after the host died' }] }
+
+    if (failAfterTool) {
+      const failed = await collect(hostA.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, tr1], tools }))
+      assert.equal(failed.at(-1).reason.kind, 'error')
+      assert.equal(failed.at(-1).reason.failure.code, 'HTTP_404')
+      assert.equal(failed.at(-1).reason.failure.status, 404)
+      assert.match(failed.at(-1).reason.failure.message, /NOT_FOUND .*Requested entity was not found/)
+      assert.equal(failed.at(-1).replayState, undefined)
+      assert.ok(!failed.some(c => c.type === 'text-delta' && c.text.trim()))
+      assert.equal(failed.find(c => c.type === 'usage')?.usage.totalTokens, 15)
+    }
+    await hostA.dispose({ deleteOwned: false })
 
     const hostB = new AgyBridgeHost({ geminiDir: dir, startTransport })
     const s2 = await collect(
@@ -773,7 +785,7 @@ test('a parked tool call records a checkpoint so a host lost mid-turn restores i
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-})
+}
 
 test('reconcile handles digest, planTurn, replay budget, >8KiB/image toolResultDelivery, and schema validation', async () => {
   const m1 = { role: 'user', content: [{ type: 'text', text: 'hi' }] }

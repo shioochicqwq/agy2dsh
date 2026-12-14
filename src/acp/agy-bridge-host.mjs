@@ -23,7 +23,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openAgyAcp } from './agy-acp.mjs'
-import { currentAgyModel } from './agy-protocol-adapter.mjs'
+import { AgyApiError, currentAgyModel, finalApiError, trailingWarningIndex } from './agy-protocol-adapter.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
 import {
   defaultGeminiDir,
@@ -89,7 +89,6 @@ const GENERIC_MCP_TOKEN_RE = /\bmcp_(\S+)/
 const LAZY_MCP_TOOL_TITLE_RE = /^MCP Tool (\S+)$/
 const RETRY_NOTICE_RE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/
 const FINAL_NOTICE_RE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/
-const TRAILING_WARNING_RE = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/
 const QUOTA_EXHAUSTED_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/
 const NOTICE_MARK_RE = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/
 const NOTICE_HEAD = 'API error (attempt '
@@ -350,6 +349,7 @@ function mayBecomeRetryNotice(line) {
 }
 
 export function classifyDshFailure(error, { geminiDir } = {}) {
+  if (error instanceof AgyApiError) return { code: error.code, status: error.status, message: error.message }
   const message = error instanceof Error ? error.message : String(error ?? 'Antigravity CLI error')
   const code = error?.dshCode || error?.code
   if (code === 'RATE_LIMIT' || /rate limit|RESOURCE_EXHAUSTED|\b429\b/i.test(message)) {
@@ -1746,7 +1746,8 @@ export class AgyBridgeHost {
     }
     const lineStart = text.lastIndexOf('\n') + 1
     const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length
-    const warnIdx = TRAILING_WARNING_RE.exec(text)?.index ?? text.length
+    const previous = emitter?.blocks.at(-1)
+    const warnIdx = trailingWarningIndex(text, previous?.type === kind && previous.text)
     const visible = text.slice(0, Math.min(retryStart, warnIdx))
     if (visible.length < text.length) this.#held = { kind, text: text.slice(visible.length) }
     if (visible) this.#emit(emitter, kind, visible)
@@ -1783,6 +1784,13 @@ export class AgyBridgeHost {
       return
     }
     const emitter = step.emitter
+    const apiError = response?.stopReason === 'end_turn' && this.#held?.kind === 'text' && finalApiError(this.#held.text)
+    if (apiError) {
+      this.#held = undefined
+      emitter.usage(this.#contextTokens, response?.usage)
+      this.#fail(apiError)
+      return
+    }
     const exhausted = this.#held && quotaNotice(FINAL_NOTICE_RE, this.#held.text)
     if (exhausted) {
       this.#fail(Object.assign(new Error(`Antigravity CLI rate limited: ${exhausted}`), { dshCode: 'RATE_LIMIT' }))

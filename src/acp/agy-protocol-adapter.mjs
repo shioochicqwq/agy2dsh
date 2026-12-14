@@ -21,6 +21,46 @@ export function isCompatibleAgyAgent(hello) {
 	return minor > 5 || (minor === 5 && patch >= 20);
 }
 
+// AGY can report a failed generation as a last-line warning followed by a
+// successful ACP end_turn. A chunk boundary alone does not start a new line.
+export function trailingWarningIndex(text, previous) {
+	const index = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/.exec(text)?.index;
+	if (index === undefined || (index === 0 && previous && !previous.endsWith('\n'))) return text.length;
+	return text.slice(0, index).trim() ? index : 0;
+}
+
+// Only canonical RPC status names in AGY's HTTP error format qualify. Ordinary
+// warnings and intermediate "API error (attempt N)" lines remain model output.
+const RPC_ERRORS = new Set([
+	'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS',
+	'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE',
+	'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED',
+]);
+const API_NOTICE = /^⚠\uFE0F?[ \t]*([A-Z_]+) \(code ([45]\d{2})\):[ \t]*\S[^\r\n]*$/;
+
+export class AgyApiError extends Error {
+	constructor(message, code, status) {
+		super(message);
+		this.code = code;
+		this.status = status;
+	}
+}
+
+export function finalApiError(text) {
+	const line = text?.trim();
+	const match = line && API_NOTICE.exec(line);
+	if (!match || !RPC_ERRORS.has(match[1])) return undefined;
+	const status = Number(match[2]);
+	let code = `HTTP_${status}`;
+	if (status === 429) code = /quota reached|insufficient quota|quota exhausted/i.test(line) ? 'QUOTA' : 'RATE_LIMIT';
+	else if (status === 401) code = 'AUTH';
+	else if (status === 408 || status === 504) code = 'TIMEOUT';
+	else if (status >= 500) code = 'SERVER';
+	else if (status === 400 && /context.{0,20}(window|length).{0,20}(exceed|overflow)/i.test(line)) code = 'CONTEXT_WINDOW_EXCEEDED';
+	const prefix = status === 429 ? 'Antigravity CLI rate limited' : 'Antigravity CLI';
+	return new AgyApiError(`${prefix}: ${line.replace(/^⚠\uFE0F?\s*/, '')}`, code, status);
+}
+
 // ── Quota / 503 soft-error banner filter (adapted from pi-antigravity-thin-client, MIT) ──
 const QUOTA_ERROR_PATTERNS = [
 	/^Attempt\s+\d+\s+failed\s+with\s+status\s+(?:429|500|502|503|504)\b/i,

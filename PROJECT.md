@@ -120,3 +120,10 @@
 - 边界：回退路由绝不接受 `antigravity-acp`（同预算再试一次没有意义）；委派请求不带 `sessionId`，避免回退适配器继承它没有产生过的 AGY 会话状态；回退路由自身失败时只记录日志并照常抛出原始溢出错误，不掩盖真实原因；普通轮次不会被改写路由。
 - 设置页：新增“压缩回退模型”选择器（首位“宿主默认模型”＝清空两个键），模型来自目录且过滤掉 `antigravity-acp` 组；`src/webui/schema.mjs` 同步暴露两个可写键，README 速查同步更新。
 - 回归：`test/timeout-compaction-context.test.mjs` 新增 1 项覆盖五种情形（配置回退、自动回退、默认模型仍是 AGY、回退路由损坏、普通轮次不改路由）；`test/config-and-groups.test.mjs` 覆盖成对归一化，`test/webui-settings.test.mjs` 覆盖设置页选项过滤与提交。去掉委派分支后新测试失败，确认非空测试。Linux x64：除安装型 e2e 外 122 项，120 通过、0 失败、2 项本机 AGY 认证探测跳过。未在真实 AGY 上复验端到端压缩，未部署、未推送、未动生产配置。
+
+## 2026-12-14 · AGY 末尾返回 HTTP 错误时将轮次标为失败
+
+- 会话 `3f8a351a` 第 4 轮第 80 步的 AGY 生成日志报告 HTTP 404。ACP 将 `⚠ NOT_FOUND (code 404): Requested entity was not found.` 作为正文返回，桥接层提交了 `stop`，DSH 将该轮记为 `completed`。上游未指明缺失资源。
+- 在 DSH 推理桥、AGY Native 和 Optimized 中识别 `end_turn` 前独占末行的 AGY HTTP 错误。保留状态码和错误详情，404 映射为 `HTTP_404`，不把告警提交为正常回答。普通警告、行内示例、后续生成成功的提示继续显示。保留原有配额处理和 DSH 重试策略。
+- 用原错误复现了修复前的误判。脚本化 ACP 覆盖分块提示、普通回复和工具完成后报错，再用 SQLite 检查点恢复，验证只重放后缀。Linux x64、Node 24.22.3、DSH 0.3.0-rc.1，pnpm 12.26.0 建立锁时遇到只读目录，换用隔离 HOME 与运行目录、pnpm 11.28.5 后，完整回归 129 项，127 通过，0 失败，2 项真实 AGY 探测跳过。含临时 Web profile 安装、远程协议及卸载测试。预设一致性和差异检查通过。
+- 本地候选包 `delivery/agy2dsh.tgz` 保留 0.2.1 版本，68 个条目与打包预览及工作区内容核对一致，SHA-256 `e8da3548d04afaf9b43b8b768397d489985e78d41ac85fd7690ef1991b8d93e0`。未修改现网插件或原会话，未调用线上模型。

@@ -35,6 +35,7 @@ import {
   createQuotaErrorFilter,
   createToolTracker,
   currentAgyModel,
+  finalApiError,
   inspectNativeBackgroundTasks,
   isCompatibleAgyAgent,
   isLegacyInteractionPermission,
@@ -42,6 +43,7 @@ import {
   normalizeConfigOptions,
   parseElicitationRequest,
   parseInteractionPermissionAsQuestion,
+  trailingWarningIndex,
 } from '../acp/agy-protocol-adapter.mjs'
 import {
   materializeAgentBundle,
@@ -856,6 +858,7 @@ export class AgyAcpAgent {
       chunkIndex: 0,
       streamStarted: false,
       text: '',
+      pendingWarning: '',
       reasoning: '',
       streamRecords: [],
       usage: undefined,
@@ -942,7 +945,11 @@ export class AgyAcpAgent {
       }
       turnState.acceptingUpdates = false
       await turnState.updateTail
-      if (!turnState.error && !abort.signal.aborted) this._emitTextDelta(turnState, quotaFilter.flush())
+      if (!turnState.error && !abort.signal.aborted) {
+        if (stopReason === 'end_turn') turnState.error = finalApiError(turnState.pendingWarning)
+        if (turnState.error) turnState.pendingWarning = ''
+        this._flushText(turnState)
+      }
       await stopTrackingArtifacts?.()
       if (abort.signal.aborted) stopReason = 'cancelled'
       else if (turnState.error) stopReason = 'error'
@@ -1133,6 +1140,8 @@ export class AgyAcpAgent {
           if (!done) candidateId = undefined // Leave an unconfirmed handle alone while the original tasks drain.
         }
         ts.candidateWaiting = undefined
+        const candidateError = finalApiError(ts.candidateText)
+        if (candidateError) throw candidateError
         if (ack?.stopReason !== 'end_turn' || ts.candidateTool || !ts.candidateText.trim() || !gate.candidateAcknowledged()) {
           throw new Error('AGY candidate did not acknowledge the waiting task without tools')
         }
@@ -1234,6 +1243,7 @@ export class AgyAcpAgent {
       signal.throwIfAborted()
       await ts.updateTail
       if (tools && !owns()) throw new Error('AGY changed during continuation binding')
+      if (ts.pendingWarning) this._flushText(ts)
       this._finalizeStep(ts)
       this.session.append('step/end', { turn: ts.turn, step: ts.step })
       ts.step++
@@ -1539,19 +1549,32 @@ export class AgyAcpAgent {
     })
   }
 
+  _flushText(ts) {
+    if (ts.pendingWarning) {
+      this._emitTextDelta(ts, ts.quotaFilter.push(ts.pendingWarning))
+      ts.pendingWarning = ''
+    }
+    this._emitTextDelta(ts, ts.quotaFilter.flush())
+  }
+
   async _applyAcpUpdate(ts, update) {
     if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
-      const filtered = ts.quotaFilter.push(update.content.text)
+      const text = ts.pendingWarning + update.content.text
+      const index = this.policy.experimental ? text.length : trailingWarningIndex(text, ts.text)
+      ts.pendingWarning = text.slice(index)
+      const filtered = ts.quotaFilter.push(text.slice(0, index))
       if (filtered) this._emitTextDelta(ts, filtered)
       return
     }
 
     if (update.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
+      if (ts.pendingWarning) this._flushText(ts)
       this._emitReasoningDelta(ts, update.content.text)
       return
     }
 
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      if (update.sessionUpdate === 'tool_call' && ts.pendingWarning) this._flushText(ts)
       if (update.sessionUpdate === 'tool_call' && (ts.text || ts.reasoning)) {
         // ACP does not expose a reliable inner inference-step boundary.
         // Commit text in order without inventing unmatched DSH step boundaries.
