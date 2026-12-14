@@ -4,40 +4,191 @@ import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 import {readSettings} from '../src/webui/schema.mjs'
 
-test('native bundle page registers only while served; stages a version-fenced model pair, not a primary selection',async()=>{
-  let manifest, page, props, state=[],index=0
-  const disposers=[],ops=[],components=Object.fromEntries(['SettingsForm','Switch','Button','Menu'].map(x=>[x,x]))
-  const react={createElement:(type,props,...children)=>({type,props,children}),useEffect(){},useSyncExternalStore:(_sub,get)=>get(),useState(init){const i=index++;return [i in state?state[i]:init,v=>{state[i]=typeof v==='function'?v(i in state?state[i]:init):v}]}}
-  vm.runInNewContext(readFileSync(new URL('../src/webui/client.js',import.meta.url),'utf8'),{window:{__ModuleLoader__:{load:m=>{manifest=m}}}})
-  assert.equal(manifest.id,'agy2dsh')
-  const mod=manifest.factory(id=>id==='react'?react:id==='@deepseek-ai/dsh-client-ui-primitives/client'?components:assert.fail(id))
-  const value={defaultPreset:'agy-optimized-e2'}
-  const form={getSnapshot:()=>({status:'ready',value,writable:true,revision:11}),mutate:async(...args)=>{ops.push(args);return true}}
-  const catalog={ok:true,value:{groups:[]}}
-  const ctx={locale:{register:()=>()=>{}},remote:{models:{catalog:async()=>catalog},settings:{}},configForms:{get:()=>form,whileServed:(ids,fn)=>{assert.equal(ids.join(), 'agy2dsh');return fn()}},slots:{inject:(_n,fn)=>fn(),register:(s,p)=>{assert.equal(s.key,'agy2dsh');assert.equal(s.name,'plugins.bundle.config');page=p;props=s.inject();return()=>{page=null}}},effect:fn=>disposers.push(fn())}
+function walk(node, visit) {
+  if (node == null || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (const item of node) walk(item, visit)
+    return
+  }
+  visit(node)
+  if (node.props) {
+    for (const [k, v] of Object.entries(node.props)) {
+      if (k !== 'children' && v && typeof v === 'object') walk(v, visit)
+    }
+  }
+  if (node.children) walk(node.children, visit)
+}
+
+function findAll(root, pred) {
+  const out = []
+  walk(root, (node) => {
+    if (pred(node)) out.push(node)
+  })
+  return out
+}
+
+function loadClient({ value = {}, base = {}, writable = true, revision = 11, catalog = { ok: true, value: { groups: [] } } } = {}) {
+  let manifest, page, props, dictionaries
+  const state = []
+  let index = 0
+  const disposers = []
+  const ops = []
+  const primitives = [
+    'SettingsForm', 'Switch', 'Button', 'Menu', 'Tooltip',
+    'IconChevronDownOutlineRegular', 'IconWarningOutlineRegular', 'IconRefreshOutlineRegular',
+  ]
+  const components = Object.fromEntries(primitives.map((x) => [x, x]))
+  const react = {
+    Fragment: Symbol.for('react.fragment'),
+    createElement: (type, p, ...children) => ({ type, props: p ?? {}, children }),
+    useEffect() {},
+    useId: () => 'test-id',
+    useSyncExternalStore: (_sub, get) => get(),
+    useState(init) {
+      const i = index++
+      return [i in state ? state[i] : init, (v) => { state[i] = typeof v === 'function' ? v(i in state ? state[i] : init) : v }]
+    },
+  }
+  vm.runInNewContext(readFileSync(new URL('../src/webui/client.js', import.meta.url), 'utf8'), {
+    window: { __ModuleLoader__: { load: (m) => { manifest = m } } },
+  })
+  const mod = manifest.factory((id) =>
+    id === 'react' ? react : id === '@deepseek-ai/dsh-client-ui-primitives/client' ? components : assert.fail(id),
+  )
+  const form = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ status: 'ready', value, base, writable, revision }),
+    mutate: async (...args) => { ops.push(args); return true },
+  }
+  const ctx = {
+    locale: { register: (_ns, dicts) => { dictionaries = dicts; return () => {} } },
+    remote: { models: { catalog: async () => catalog }, settings: { openSettingsDocument: async () => ({ ok: true }) }, $on: () => () => {} },
+    on: () => () => {},
+    configForms: { get: () => form, whileServed: (ids, fn) => { assert.equal(ids.join(), 'agy2dsh'); return fn() } },
+    slots: {
+      inject: (_n, fn) => fn(),
+      register: (s, p) => {
+        assert.equal(s.key, 'agy2dsh')
+        assert.equal(s.name, 'plugins.bundle.config')
+        page = p
+        props = s.inject()
+        return () => { page = null }
+      },
+    },
+    effect: (fn) => disposers.push(fn()),
+  }
   mod.apply(ctx)
-  assert.ok(mod.inject.includes('remote.models'))
-  assert.equal(await props.query(),catalog)
-  const render=()=>{index=0;return page({...props,t:key=>key})}
-  const first=render()
-  assert.equal(first.type,'SettingsForm')
-  const fallback=view=>view.children.find(x=>x?.props?.label==='mode').props
-  assert.equal(fallback(first).value,'agy-optimized-preview')
-  assert.deepEqual(Array.from(fallback(first).options.slice(1),item=>item.label),
-    ['DSH Standard','PTC','Minimal','Creator','AGY Native','AGY Optimized'])
-  value.defaultPreset='agy-dsh-cordis'
-  assert.equal(fallback(render()).value,'cordis')
-  assert.equal(render().props.state.dirty,false)
-  const checkpointSwitch=first.children.flatMap(x=>x?.children??[]).find(x=>x?.props?.label==='nativeCheckpoint')
-  assert.equal(checkpointSwitch.props.checked,false)
+  const render = () => { index = 0; return page({ ...props, t: (key) => key }) }
+  const expand = (node) => {
+    if (node == null || typeof node !== 'object') return node
+    if (Array.isArray(node)) return node.map(expand)
+    if (typeof node.type === 'function') {
+      const childProps = { ...node.props, children: node.children.length === 1 ? node.children[0] : node.children }
+      return expand(node.type(childProps))
+    }
+    const nextProps = {}
+    for (const [k, v] of Object.entries(node.props ?? {})) {
+      nextProps[k] = (k === 'control' || k === 'action' || k === 'anchor') ? expand(v) : v
+    }
+    return { ...node, props: nextProps, children: (node.children ?? []).map(expand) }
+  }
+  return { manifest, mod, props, ops, disposers, dictionaries, render, expand, getPage: () => page }
+}
+
+test('native bundle page registers only while served; stages a version-fenced model pair, not a primary selection', async () => {
+  const value = { defaultPreset: 'agy-optimized-e2' }
+  const catalog = { ok: true, value: { groups: [] } }
+  const env = loadClient({ value, catalog })
+  assert.equal(env.manifest.id, 'agy2dsh')
+  assert.ok(env.mod.inject.includes('remote.models'))
+  assert.equal(await env.props.query(), catalog)
+
+  const first = env.render()
+  assert.equal(first.type, 'SettingsForm')
+  const pickerByLabel = (view, label) => findAll(view, (n) => typeof n.type === 'function' && n.props?.label === label && typeof n.props?.pick === 'function')[0].props
+  assert.equal(pickerByLabel(first, 'mode').value, 'agy-optimized-preview')
+  assert.deepEqual(
+    Array.from(pickerByLabel(first, 'mode').options.slice(1), (item) => item.label),
+    ['DSH Standard', 'PTC', 'Minimal', 'Creator', 'AGY Native', 'AGY Optimized'],
+  )
+  value.defaultPreset = 'agy-dsh-cordis'
+  assert.equal(pickerByLabel(env.render(), 'mode').value, 'cordis')
+  assert.equal(env.render().props.state.dirty, false)
+
+  const checkpointSwitch = findAll(first, (n) => n.type === 'Switch' && n.props?.label === 'nativeCheckpoint')[0]
+  assert.equal(checkpointSwitch.props.checked, false)
   checkpointSwitch.props.onChange(true)
-  first.children.find(x=>x?.props?.label==='provider').props.pick(JSON.stringify(['other','example']))
-  assert.equal(ops.length,0)
-  await render().props.onSave()
-  assert.deepEqual(JSON.parse(JSON.stringify(ops)),[[[{op:'set',path:['compactor','interceptNativeAutoCheckpoint'],value:true},{op:'set',path:['compactor','summarizationProvider'],value:'other'},{op:'set',path:['compactor','summarizationModel'],value:'example'}],11]])
-  disposers.reverse().forEach(fn=>fn());assert.equal(page,null)
+  pickerByLabel(first, 'provider').pick(JSON.stringify(['other', 'example']))
+  assert.equal(env.ops.length, 0)
+  await env.render().props.onSave()
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(env.ops)),
+    [[[
+      { op: 'set', path: ['compactor', 'interceptNativeAutoCheckpoint'], value: true },
+      { op: 'set', path: ['compactor', 'summarizationProvider'], value: 'other' },
+      { op: 'set', path: ['compactor', 'summarizationModel'], value: 'example' },
+    ], 11]],
+  )
+
+  env.disposers.reverse().forEach((fn) => fn())
+  assert.equal(env.getPage(), null)
 })
-test('host read samples current volatile values without dropping unedited host-only config',()=>{
-  let mode=true; const x={acp:{standardAutoDefer:{get:()=>mode},executable:'/host/agy'},extra:['x']}
-  assert.equal(readSettings(x).acp.standardAutoDefer,true);mode=false;assert.deepEqual(readSettings(x),{acp:{standardAutoDefer:false,executable:'/host/agy'},extra:['x']})
+
+test('settings page keeps bilingual parity, uses tooltips instead of inline prose, and gates read-only controls', async () => {
+  const env = loadClient({
+    value: {
+      defaultPreset: 'agy-native',
+      acp: { mcpChannelMode: 'auto', standardAutoDefer: true },
+      prompt: { identity: { enabled: true } },
+      enhancements: { fileEditBackend: 'pi' },
+      compactor: { summarizationProvider: 'magpie', summarizationModel: 'gpt-x', interceptNativeAutoCheckpoint: false },
+    },
+    writable: false,
+  })
+  assert.deepEqual(Object.keys(env.dictionaries.en).sort(), Object.keys(env.dictionaries.zh).sort())
+  for (const lang of ['en', 'zh']) {
+    for (const [k, v] of Object.entries(env.dictionaries[lang])) {
+      assert.equal(typeof v, 'string', `${lang}.${k}`)
+      assert.ok(v.trim().length > 0, `${lang}.${k} non-empty`)
+    }
+  }
+
+  const tree = env.render()
+  // No inline explanatory paragraphs in the form body
+  assert.equal(findAll(tree, (n) => n.type === 'p').length, 0)
+
+  // Self-explanatory rows omit help; explained rows provide tooltip help
+  const rows = findAll(tree, (n) => typeof n.type === 'function' && n.type.name === 'SettingRow')
+  const rowByLabel = Object.fromEntries(rows.map((r) => [r.props.label, r.props]))
+  assert.equal(rowByLabel.provider.help, undefined)
+  assert.equal(rowByLabel.identity.help, undefined)
+  for (const explained of ['mode', 'channel', 'piEdit', 'disclosure', 'nativeCheckpoint']) {
+    assert.ok(typeof rowByLabel[explained].help === 'string' && rowByLabel[explained].help.length > 0, explained)
+  }
+
+  // Expanded tooltips use circular exclamation icon + click/hover support
+  const expanded = env.expand(tree)
+  const tooltips = findAll(expanded, (n) => n.type === 'Tooltip')
+  assert.ok(tooltips.length >= 5)
+  for (const tip of tooltips) {
+    assert.equal(tip.props.portal, true)
+    assert.equal(tip.props.openOnClick, true)
+    assert.equal(findAll(tip, (n) => n.type === 'IconWarningOutlineRegular').length, 1)
+  }
+
+  // Read-only disables all Switches and Pickers
+  for (const sw of findAll(tree, (n) => n.type === 'Switch')) {
+    assert.equal(sw.props.disabled, true)
+  }
+  for (const picker of findAll(tree, (n) => typeof n.type === 'function' && n.type.name === 'Picker')) {
+    assert.equal(picker.props.disabled, true)
+  }
+})
+
+test('host read samples current volatile values without dropping unedited host-only config', () => {
+  let mode = true
+  const x = { acp: { standardAutoDefer: { get: () => mode }, executable: '/host/agy' }, extra: ['x'] }
+  assert.equal(readSettings(x).acp.standardAutoDefer, true)
+  mode = false
+  assert.deepEqual(readSettings(x), { acp: { standardAutoDefer: false, executable: '/host/agy' }, extra: ['x'] })
 })

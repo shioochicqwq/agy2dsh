@@ -1,91 +1,858 @@
 // Official DSH browser module ABI (0.3.0-rc.1). No bundled React, CSS or renderer.
-window.__ModuleLoader__.load({id:'agy2dsh',factory(require) {
-  const R=require('react'), h=R.createElement
-  const {SettingsForm,Switch,Button,Menu}=require('@deepseek-ai/dsh-client-ui-primitives/client')
-  const ns='settings.agy2dsh', slot='plugins.bundle.config'
-  const en={overlays:'File edit backend changes take effect on profile reload. External leaves edit to another plugin. Stock apply_patch stays available. Minimal and independently composed presets are unaffected.',noEffort:'DSH 0.3.0-rc.1’s summary engine does not accept a separate reasoning level.',document:'Open host DSH configuration',title:'Antigravity adapter',mode:'Adapter fallback preset',provider:'Summary model (Native / Optimized)',effort:'Summary reasoning effort',channel:'MCP channel',identity:'Antigravity default identity',disclosure:'Standard progressive disclosure',pi:'Pi batch edit',inherit:'Inherit',save:'Save',saving:'Saving…',readOnly:'Read-only deployment',unavailable:'Plugin unavailable',saveFailed:'Settings changed or could not be saved. Reopen before retrying.',lifecycle:'Identity and Standard disclosure: next invocation. Transport: new ACP host. Summary model (Native and Optimized) and preset composition: reload the profile. DSH Native uses its scoped engine. Explicit DSH session choices take priority.',diagnostics:'For the installed CLI path, version, authentication and MCP diagnostics, run agy2dsh check on the host. To sign in explicitly, run agy acp --login in the host terminal. No credentials are shared here.',permissions:'Use the session’s standard DSH permissions control. /compact uses the session compactor.',catalogError:'Model directory unavailable; no fabricated model choices are shown.'}
-  const zh={overlays:'编辑工具设置需重载配置。选择第三方时，本插件不注册 edit；原生 apply_patch 保留。Minimal 和独立第三方预设不受影响。',noEffort:'DSH 0.3.0-rc.1 的压缩器不接受独立推理强度。',document:'打开宿主 DSH 配置文件',title:'Antigravity 适配器',mode:'适配器回退模式',provider:'压缩模型（Native / Optimized）',effort:'压缩推理强度',channel:'MCP 通道',identity:'Antigravity 默认身份',disclosure:'Standard 渐进披露',pi:'Pi 批量编辑',inherit:'继承',save:'保存',saving:'保存中…',readOnly:'部署为只读',unavailable:'插件不可用',saveFailed:'设置已变更或保存失败，请重新打开。',lifecycle:'身份和 Standard 披露下次调用生效；通道在新 ACP 宿主生效。Native 与 Optimized 压缩模型、Preset 组件调整需重载配置。DSH Native 使用自身作用域压缩器，DSH 显式会话选择优先。',diagnostics:'在宿主终端运行 agy2dsh check 查看 CLI 路径、版本、认证及 MCP 诊断。需登录时主动运行 agy acp --login。本页不接触凭证。',permissions:'使用会话内的 DSH 原生权限控件；/compact 调用当前会话压缩器。',catalogError:'无法读取模型目录，不显示猜测的模型选项。'}
-  Object.assign(en,{hostTitle:'Antigravity CLI on this host',versionUnknown:'Version not probed',missing:'Not installed',authLabel:'Cached Google login',mcpLabel:'Expected MCP channel',refresh:'Refresh status',hostUnavailable:'Host diagnostics unavailable',hostDisabled:'Actions not enabled by this host (or not applicable). Use the host terminal for login on headless deployments.',install:'Install managed CLI',update:'Update managed CLI',login:'Start Google login in host terminal',confirm:'Confirm the host action',cancel:'Cancel',running:'Host action running…',hostError:'Host action failed',piEdit:'File edit backend',stock:'Stock DSH edit',external:'Third-party edit'})
-  Object.assign(zh,{hostTitle:'宿主 Antigravity CLI',versionUnknown:'尚未探测版本',missing:'未安装',authLabel:'本机 Google 登录状态',mcpLabel:'预计使用的 MCP 通道',refresh:'刷新状态',hostUnavailable:'无法读取宿主诊断信息',hostDisabled:'宿主未启用操作，或该操作不适用。无交互终端的部署需在宿主终端登录。',install:'安装托管 CLI',update:'更新托管 CLI',login:'在宿主终端启动 Google 登录',confirm:'确认宿主操作',cancel:'取消',running:'宿主正在执行…',hostError:'宿主操作失败',piEdit:'文件编辑工具',stock:'DSH 原生 edit',external:'第三方 edit'})
-  const authLabels={en:{authenticated:'Signed in (cached)',unauthenticated:'Not signed in',expired:'Expired',invalid:'Unavailable',unknown:'Unknown'},zh:{authenticated:'已登录（本机缓存）',unauthenticated:'未登录',expired:'已过期',invalid:'不可用',unknown:'未知'}}
-  Object.assign(en,{nativeCheckpoint:'Use patched copy to disable AGY auto-checkpoints',nativeCheckpointHelp:'Off uses the original CLI. On requires a host-configured, verified executable copy and SHA-256 pin; an invalid copy prevents launch. Applies to new sessions/hosts; reload the profile for existing ones. Frozen E2 and auxiliary requests are unchanged. This does not enable mid-turn request compaction.'})
-  Object.assign(zh,{nativeCheckpoint:'使用补丁副本关闭 AGY 自动 checkpoint',nativeCheckpointHelp:'关闭时使用原版 CLI。开启需要宿主预先配置已验证的可执行副本和 SHA-256；校验失败将拒绝启动。新会话／宿主生效，现有会话需重载配置。冻结 E2 和辅助请求不变，也不会启用轮内请求压缩。'})
-  for(const [k,v] of Object.entries(authLabels.en)) en['auth.'+k]=v
-  for(const [k,v] of Object.entries(authLabels.zh)) zh['auth.'+k]=v
-  const path=(obj,key)=>key.split('.').reduce((a,k)=>a?.[k],obj)
-  function Picker({label,value,options,pick,disabled}) {
-    const [open,setOpen]=R.useState(false)
-    return h(Menu,{portal:true,align:'start',open,onClose:()=>setOpen(false),items:options,selectedId:value,onSelect:id=>{setOpen(false);pick(id)},anchor:h(Button,{type:'button',variant:'outline',disabled,'aria-haspopup':'menu','aria-expanded':open,onClick:()=>setOpen(!open)},label+': '+(options.find(o=>o.id===value)?.label??value))})
-  }
-  function HostActions({call,t}) {
-    const [data,D]=R.useState(null),[query,Q]=R.useState(false),[confirm,C]=R.useState(null),[running,S]=R.useState(false),[error,E]=R.useState(null)
-    const refresh=async()=>{
-      Q(true)
-      try{const status=await call('status');D(status.ok?status:null)}catch{D(null)}finally{Q(false)}
+window.__ModuleLoader__.load({
+  id: 'agy2dsh',
+  factory(require) {
+    const R = require('react')
+    const h = R.createElement
+    const {
+      SettingsForm,
+      Switch,
+      Button,
+      Menu,
+      Tooltip,
+      IconChevronDownOutlineRegular,
+      IconWarningOutlineRegular,
+      IconRefreshOutlineRegular,
+    } = require('@deepseek-ai/dsh-client-ui-primitives/client')
+
+    const ns = 'settings.agy2dsh'
+    const slot = 'plugins.bundle.config'
+
+    const en = {
+      sectionAdapter: 'Adapter',
+      sectionCompactor: 'Compactor',
+      sectionHost: 'Host CLI',
+      mode: 'Adapter fallback preset',
+      modeHelp: 'Fallback preset used when a session does not explicitly select one.',
+      channel: 'MCP channel',
+      channelHelp: 'Applies to new ACP hosts. auto selects automatically; unified or dual forces a mode.',
+      piEdit: 'File edit backend',
+      piEditHelp: 'Takes effect on profile reload. External leaves edit to another plugin while keeping stock apply_patch.',
+      pi: 'Pi batch edit',
+      stock: 'Stock DSH edit',
+      external: 'Third-party edit',
+      disclosure: 'Standard progressive disclosure',
+      disclosureHelp: 'Defers tool definitions on demand in Standard mode. Applies on the next invocation.',
+      identity: 'Antigravity default identity',
+      provider: 'Summary model',
+      nativeCheckpoint: 'Disable AGY auto-checkpoints',
+      nativeCheckpointHelp: 'Uses a host-verified patched CLI copy with SHA-256 pinning; verification failure blocks launch. Applies to new sessions or after profile reload.',
+      inherit: 'Inherit',
+      save: 'Save',
+      saving: 'Saving…',
+      readOnly: 'Read-only deployment',
+      unavailable: 'Plugin unavailable',
+      saveFailed: 'Settings changed or could not be saved. Reopen before retrying.',
+      catalogError: 'Model catalog unavailable.',
+      retry: 'Retry',
+      hostHelp: 'Shows local CLI diagnostics. Management actions appear only when enabled by the host.',
+      cliVersion: 'CLI version',
+      versionUnknown: 'Version not probed',
+      missing: 'Not installed',
+      authLabel: 'Google login',
+      mcpLabel: 'Expected MCP channel',
+      document: 'Host configuration',
+      openDocument: 'Open',
+      openDocumentError: 'Could not open configuration file.',
+      refresh: 'Refresh',
+      hostUnavailable: 'Host diagnostics unavailable.',
+      install: 'Install managed CLI',
+      update: 'Update managed CLI',
+      login: 'Sign in via host terminal',
+      confirm: 'Confirm',
+      cancel: 'Cancel',
+      running: 'Running host action…',
+      hostError: 'Host action failed',
+      'auth.authenticated': 'Signed in (cached)',
+      'auth.unauthenticated': 'Not signed in',
+      'auth.expired': 'Expired',
+      'auth.invalid': 'Unavailable',
+      'auth.unknown': 'Unknown',
     }
-    R.useEffect(()=>{void refresh()},[call])
-    const run=async()=>{
-      if(!confirm||running||!data?.actions?.[confirm])return
-      S(true);E(null)
-      try{const result=await call(confirm);if(!result.ok)E(result.code)}catch{E('unavailable')}
-      finally{S(false);C(null);void refresh()}
+
+    const zh = {
+      sectionAdapter: '适配器',
+      sectionCompactor: '压缩器',
+      sectionHost: '宿主 CLI',
+      mode: '适配器回退模式',
+      modeHelp: '会话未显式指定预设时使用的默认回退模式。',
+      channel: 'MCP 通道',
+      channelHelp: '在新 ACP 宿主生效。auto 自动匹配，unified 或 dual 强制指定通道模式。',
+      piEdit: '文件编辑后端',
+      piEditHelp: '重载配置后生效。选择第三方时本插件不注册 edit，原生 apply_patch 仍保留。',
+      pi: 'Pi 批量编辑',
+      stock: 'DSH 原生 edit',
+      external: '第三方 edit',
+      disclosure: 'Standard 渐进披露',
+      disclosureHelp: '在 Standard 模式下按需延迟披露工具定义，下次调用生效。',
+      identity: 'Antigravity 默认身份',
+      provider: '压缩模型',
+      nativeCheckpoint: '关闭 AGY 自动 checkpoint',
+      nativeCheckpointHelp: '开启后使用宿主预先配置并经 SHA-256 校验的补丁副本屏蔽 AGY 自动 checkpoint；校验失败将拒绝启动。新会话或重载配置后生效。',
+      inherit: '继承',
+      save: '保存',
+      saving: '保存中…',
+      readOnly: '部署为只读',
+      unavailable: '插件不可用',
+      saveFailed: '设置已变更或保存失败，请重新打开。',
+      catalogError: '无法读取模型目录。',
+      retry: '重试',
+      hostHelp: '显示本机 CLI 诊断状态；安装、更新与登录操作仅在宿主启用后显示。',
+      cliVersion: 'CLI 版本',
+      versionUnknown: '尚未探测版本',
+      missing: '未安装',
+      authLabel: 'Google 登录',
+      mcpLabel: '预计 MCP 通道',
+      document: '宿主配置文件',
+      openDocument: '打开',
+      openDocumentError: '无法打开配置文件。',
+      refresh: '刷新',
+      hostUnavailable: '无法读取宿主诊断信息。',
+      install: '安装托管 CLI',
+      update: '更新托管 CLI',
+      login: '在宿主终端登录',
+      confirm: '确认',
+      cancel: '取消',
+      running: '正在执行宿主操作…',
+      hostError: '宿主操作失败',
+      'auth.authenticated': '已登录（本机缓存）',
+      'auth.unauthenticated': '未登录',
+      'auth.expired': '已过期',
+      'auth.invalid': '不可用',
+      'auth.unknown': '未知',
     }
-    const actions=['install','update','login'].filter(k=>data?.actions?.[k])
-    return h('section',null,
-      h('h3',null,t('hostTitle')),
-      h(Button,{type:'button',variant:'outline',disabled:query||running,onClick:refresh},t('refresh')),
-      data?h('div',null,
-        h('p',null,data.binary.found?(data.binary.version??t('versionUnknown'))+(data.binary.source?' ('+data.binary.source+')':''):t('missing')),
-        h('p',null,t('authLabel')+': '+t('auth.'+data.auth)),
-        h('p',null,t('mcpLabel')+': '+data.mcp.detected)):h('p',null,t('hostUnavailable')),
-      data&&actions.length===0?h('p',null,t('hostDisabled')):null,
-      ...actions.map(k=>h(Button,{type:'button',variant:'outline',key:k,disabled:running,onClick:()=>{C(k);E(null)}},t(k))),
-      confirm?h('div',{role:'status'},h('p',null,t(confirm)),
-        h(Button,{type:'button',disabled:running,onClick:run},t('confirm')),
-        h(Button,{type:'button',variant:'outline',disabled:running,onClick:()=>C(null)},t('cancel'))):null,
-      running?h('p',{role:'status'},t('running')):null,
-      error?h('p',{role:'alert'},t('hostError')+': '+error):null)
-  }
-  function Page({form,query,watch,openDocument,hostAction,t}) {
-    const snap=R.useSyncExternalStore(fn=>form.subscribe(fn),()=>form.getSnapshot())
-    const [draft,D]=R.useState(null),[saving,S]=R.useState(false),[failed,F]=R.useState(false),[groups,G]=R.useState([]),[bad,B]=R.useState(false)
-    R.useEffect(()=>{let generation=0
-      const refresh=async()=>{const id=++generation;try{const r=await query();if(id===generation){G(r.ok?r.value.groups:[]);B(!r.ok)}}catch{if(id===generation){G([]);B(true)}}}
-      void refresh();const off=watch(refresh);return()=>{++generation;off.forEach(fn=>fn())}
-    },[query,watch])
-    const effective=k=>draft&&Object.hasOwn(draft.ops,k)?draft.ops[k]??path(snap.base,k):path(snap.value,k)
-    const change=ops=>{F(false);D(d=>({revision:d?.revision??snap.revision,ops:{...d?.ops,...ops}}))}
-    const save=async()=>{if(!draft||saving||!snap.writable)return;S(true);try{const ok=await form.mutate(Object.entries(draft.ops).map(([k,value])=>value==null?{op:'unset',path:k.split('.')}:{op:'set',path:k.split('.'),value}),draft.revision);if(ok)D(null);F(!ok)}catch{F(true)}finally{S(false)}}
-    const disabled=saving||!snap.writable, option=x=>({id:x,label:x}), inherit={id:'',label:t('inherit')}
-    const route=(p,m)=>p&&m?JSON.stringify([p,m]):''
-    const pk='compactor.summarizationProvider',mk='compactor.summarizationModel'
-    const p=effective(pk),m=effective(mk)
-    const picker=(key,label,values)=>h(Picker,{key,label:t(label),value:effective(key)??'',options:[inherit,...values.map(option)],disabled,pick:id=>change({[key]:id||null})})
-    const modes={standard:'DSH Standard',ptc:'PTC',minimal:'Minimal',cordis:'Creator','agy-native':'AGY Native','agy-optimized-preview':'AGY Optimized'}
-    const fallback=effective('defaultPreset')??''
-    const mode=fallback==='agy-optimized-e2'?'agy-optimized-preview':fallback.replace(/^agy-dsh-(standard|ptc|minimal|cordis)$/,'$1')
-    return h(SettingsForm,{labels:Object.fromEntries(['save','saving','readOnly','unavailable','saveFailed'].map(k=>[k,t(k)])),state:{available:snap.status==='ready',writable:snap.writable,dirty:!!draft,invalid:false,saving,failed},onSave:save,onDiscard:()=>{D(null);F(false)}},
-      h('p',null,t('lifecycle')),
-      h(Picker,{label:t('mode'),value:mode,options:[inherit,...Object.entries(modes).map(([id,label])=>({id,label}))],disabled,pick:id=>change({defaultPreset:id||null})}),
-      picker('acp.mcpChannelMode','channel',['auto','unified','dual']),
-      h(Picker,{label:t('piEdit'),value:effective('enhancements.fileEditBackend')??'pi',
-        options:[{id:'pi',label:t('pi')},{id:'stock',label:t('stock')},{id:'external',label:t('external')}],
-        disabled,pick:id=>change({'enhancements.fileEditBackend':id})}),
-      ...[['prompt.identity.enabled','identity'],['acp.standardAutoDefer','disclosure']].map(([k,l])=>h('div',{key:k},h(Switch,{checked:effective(k)!==false,disabled,label:t(l),onChange:v=>change({[k]:v})}), ' ',t(l))),
-      h('div',null,h(Switch,{checked:effective('compactor.interceptNativeAutoCheckpoint')===true,disabled,label:t('nativeCheckpoint'),onChange:v=>change({'compactor.interceptNativeAutoCheckpoint':v})}), ' ',t('nativeCheckpoint')),
-      h('p',null,t('nativeCheckpointHelp')),
-      h(Picker,{label:t('provider'),value:route(p,m),options:[inherit,...groups.flatMap(g=>g.models.map(v=>({id:route(g.id,v.id),label:(g.name||g.id)+' / '+(v.name||v.id)})))],disabled,pick:id=>{const pair=id?JSON.parse(id):[null,null];change({[pk]:pair[0],[mk]:pair[1]})}}),
-      h('p',null,t('noEffort')),h('p',null,t('overlays')),
-      bad?h('p',{role:'alert'},t('catalogError')):null,h('p',null,t('permissions')),h(Button,{type:'button',variant:'outline',onClick:async()=>{try{const r=await openDocument();F(!r.ok)}catch{F(true)}}},t('document')),h(HostActions,{call:hostAction,t}),h('p',null,t('diagnostics')))
-  }
-  return {inject:['slots','locale','configForms','remote','remote.models','remote.settings'],apply(ctx){
-    ctx.effect(()=>ctx.locale.register(ns,{en,zh}),'agy2dsh dictionaries')
-    const hostAction=async(action)=>{
-      const result=await window.fetch('/api/agy2dsh.host-actions',{method:'POST',credentials:'same-origin',
-        headers:{'Content-Type':'application/json','X-Agy2dsh-Action':'1'},body:JSON.stringify({action})})
-      return await result.json()
+
+    const HAIRLINE = '0.5px solid var(--dsw-alias-border-l2)'
+
+    const styles = {
+      section: (first) => ({
+        minWidth: 0,
+        padding: first ? '0 0 12px' : '16px 0 12px',
+        borderTop: first ? undefined : HAIRLINE,
+      }),
+      sectionHead: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        marginBottom: 4,
+      },
+      sectionTitleGroup: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 4,
+        minWidth: 0,
+      },
+      heading: {
+        margin: 0,
+        fontSize: 13,
+        fontWeight: 600,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-primary)',
+      },
+      row: (divider) => ({
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 16,
+        minHeight: 46,
+        padding: '8px 0',
+        borderTop: divider ? HAIRLINE : undefined,
+      }),
+      labelGroup: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 4,
+        flex: '1 1 auto',
+        minWidth: 0,
+      },
+      label: {
+        fontSize: 13,
+        fontWeight: 500,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-primary)',
+      },
+      controlWrap: {
+        flex: '0 1 auto',
+        minWidth: 0,
+        maxWidth: '60%',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'flex-end',
+        gap: 8,
+      },
+      infoButton: {
+        flex: 'none',
+        width: 20,
+        height: 20,
+        padding: 0,
+        borderRadius: 'var(--dsw-radius-sm)',
+        color: 'var(--dsw-alias-label-tertiary)',
+      },
+      selectTrigger: (disabled, hovered) => ({
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+        minWidth: 164,
+        maxWidth: '100%',
+        height: 34,
+        padding: '0 10px 0 12px',
+        border: '0.5px solid var(--dsw-alias-border-l4)',
+        borderRadius: 'var(--dsw-radius-md)',
+        backgroundColor: hovered && !disabled ? 'var(--dsw-alias-interactive-bg-hover)' : 'var(--dsw-alias-bg-layer-3)',
+        font: 'inherit',
+        fontSize: 13,
+        lineHeight: 1.5,
+        color: disabled ? 'var(--dsw-alias-label-tertiary)' : 'var(--dsw-alias-label-primary)',
+        cursor: disabled ? 'default' : 'pointer',
+      }),
+      selectValue: {
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      chevron: {
+        flex: 'none',
+        color: 'var(--dsw-alias-label-tertiary)',
+      },
+      inlineNotice: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        padding: '0 0 8px',
+        fontSize: 12,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-state-error-primary)',
+      },
+      retryButton: {
+        border: 0,
+        padding: 0,
+        background: 'transparent',
+        font: 'inherit',
+        fontSize: 12,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-brand-primary)',
+        cursor: 'pointer',
+      },
+      facts: {
+        margin: 0,
+      },
+      factRow: (divider) => ({
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 16,
+        minHeight: 40,
+        padding: '8px 0',
+        borderTop: divider ? HAIRLINE : undefined,
+      }),
+      factTerm: {
+        flex: 'none',
+        fontSize: 13,
+        lineHeight: '20px',
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      factValue: {
+        minWidth: 0,
+        margin: 0,
+        fontSize: 13,
+        lineHeight: '20px',
+        color: 'var(--dsw-alias-label-primary)',
+        textAlign: 'end',
+        overflowWrap: 'anywhere',
+      },
+      mutedStatus: {
+        margin: 0,
+        padding: '8px 0',
+        fontSize: 13,
+        lineHeight: '20px',
+        color: 'var(--dsw-alias-label-tertiary)',
+      },
+      actionRow: {
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: 8,
+        padding: '10px 0 4px',
+        borderTop: HAIRLINE,
+      },
+      confirmBar: {
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        marginTop: 8,
+        padding: '8px 12px',
+        borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+        border: HAIRLINE,
+        fontSize: 13,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-primary)',
+      },
+      confirmButtons: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 8,
+      },
+      statusText: {
+        margin: '8px 0 0',
+        fontSize: 12,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      errorText: {
+        margin: '8px 0 0',
+        fontSize: 12,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-state-error-primary)',
+      },
+      docError: {
+        fontSize: 12,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-state-error-primary)',
+      },
     }
-    const face={hostAction,form:ctx.configForms.get('agy2dsh'),query:()=>ctx.remote.models.catalog(),watch:fn=>[ctx.remote.$on('llm/adapters-updated',fn),ctx.remote.$on('llm/models-updated',fn),ctx.on('connection/reset',fn)],openDocument:()=>ctx.remote.settings.openSettingsDocument()}
-    ctx.effect(()=>ctx.configForms.whileServed(['agy2dsh'],()=>ctx.slots.inject(slot,()=>ctx.slots.register({name:slot,key:'agy2dsh',locale:ns,inject:()=>face},Page))),'agy2dsh settings')
-  }}
-}})
+
+    const path = (obj, key) => key.split('.').reduce((a, k) => a?.[k], obj)
+
+    function InfoTip({ text, label }) {
+      return h(
+        Tooltip,
+        { label: text, side: 'bottom', delayMs: 250, maxWidth: 280, portal: true, openOnClick: true },
+        h(
+          Button,
+          { type: 'button', variant: 'ghost', size: 'sm', style: styles.infoButton, 'aria-label': label },
+          h(IconWarningOutlineRegular, { size: 13, 'aria-hidden': 'true' }),
+        ),
+      )
+    }
+
+    function Section({ id, title, help, action, first, children }) {
+      return h(
+        'section',
+        { 'aria-labelledby': id, style: styles.section(first) },
+        h(
+          'div',
+          { style: styles.sectionHead },
+          h(
+            'div',
+            { style: styles.sectionTitleGroup },
+            h('h3', { id, style: styles.heading }, title),
+            help ? h(InfoTip, { text: help, label: title }) : null,
+          ),
+          action ?? null,
+        ),
+        children,
+      )
+    }
+
+    function SettingRow({ label, labelId, htmlFor, help, divider = true, control }) {
+      return h(
+        'div',
+        { style: styles.row(divider) },
+        h(
+          'div',
+          { style: styles.labelGroup },
+          h(htmlFor ? 'label' : 'span', { id: labelId, htmlFor, style: styles.label }, label),
+          help ? h(InfoTip, { text: help, label }) : null,
+        ),
+        h('div', { style: styles.controlWrap }, control),
+      )
+    }
+
+    function Picker({ id, labelId, label, value, valueLabel, options, pick, disabled }) {
+      const [open, setOpen] = R.useState(false)
+      const [hovered, setHovered] = R.useState(false)
+      const shown = open && !disabled
+      const displayLabel = valueLabel ?? options.find((o) => !o.type && o.id === value)?.label ?? value
+      const valueId = id ? id + '-value' : undefined
+      return h(Menu, {
+        portal: true,
+        align: 'end',
+        autoFocus: true,
+        minWidthFromAnchor: true,
+        open: shown,
+        onClose: () => setOpen(false),
+        items: options,
+        selectedId: value,
+        onSelect: (next) => {
+          setOpen(false)
+          pick(next)
+        },
+        anchor: h(
+          'button',
+          {
+            id,
+            type: 'button',
+            disabled,
+            'aria-haspopup': 'menu',
+            'aria-expanded': shown,
+            'aria-labelledby': labelId && valueId ? labelId + ' ' + valueId : undefined,
+            'aria-label': !labelId ? label : undefined,
+            onClick: () => setOpen((v) => !v),
+            onMouseEnter: () => setHovered(true),
+            onMouseLeave: () => setHovered(false),
+            style: styles.selectTrigger(disabled, hovered),
+          },
+          h('span', { id: valueId, style: styles.selectValue }, displayLabel),
+          h(IconChevronDownOutlineRegular, { size: 12, style: styles.chevron }),
+        ),
+      })
+    }
+
+    function HostSection({ id, call, openDocument, t }) {
+      const [statusState, setStatusState] = R.useState({ loaded: false, data: null })
+      const [querying, setQuerying] = R.useState(false)
+      const [confirm, setConfirm] = R.useState(null)
+      const [running, setRunning] = R.useState(false)
+      const [error, setError] = R.useState(null)
+      const [docError, setDocError] = R.useState(false)
+      const data = statusState.data
+
+      const refresh = async () => {
+        setQuerying(true)
+        try {
+          const status = await call('status')
+          setStatusState({ loaded: true, data: status?.ok ? status : null })
+        } catch {
+          setStatusState({ loaded: true, data: null })
+        } finally {
+          setQuerying(false)
+        }
+      }
+
+      R.useEffect(() => {
+        void refresh()
+      }, [call])
+
+      const run = async () => {
+        if (!confirm || running || !data?.actions?.[confirm]) return
+        setRunning(true)
+        setError(null)
+        try {
+          const result = await call(confirm)
+          if (!result?.ok) setError(result?.code ?? 'unavailable')
+        } catch {
+          setError('unavailable')
+        } finally {
+          setRunning(false)
+          setConfirm(null)
+          void refresh()
+        }
+      }
+
+      const handleOpenDocument = async () => {
+        setDocError(false)
+        try {
+          const r = await openDocument()
+          if (!r?.ok) setDocError(true)
+        } catch {
+          setDocError(true)
+        }
+      }
+
+      const actions = ['install', 'update', 'login'].filter((k) => data?.actions?.[k])
+      const versionText = data
+        ? data.binary.found
+          ? (data.binary.version ?? t('versionUnknown')) + (data.binary.source ? ' (' + data.binary.source + ')' : '')
+          : t('missing')
+        : null
+
+      return h(
+        Section,
+        {
+          id,
+          title: t('sectionHost'),
+          help: t('hostHelp'),
+          first: false,
+          action: h(
+            Button,
+            {
+              type: 'button',
+              variant: 'ghost',
+              size: 'sm',
+              disabled: querying || running,
+              icon: h(IconRefreshOutlineRegular, { size: 12 }),
+              onClick: refresh,
+            },
+            t('refresh'),
+          ),
+        },
+        data
+          ? h(
+              'dl',
+              { style: styles.facts },
+              h(
+                'div',
+                { style: styles.factRow(false) },
+                h('dt', { style: styles.factTerm }, t('cliVersion')),
+                h('dd', { style: styles.factValue }, versionText),
+              ),
+              h(
+                'div',
+                { style: styles.factRow(true) },
+                h('dt', { style: styles.factTerm }, t('authLabel')),
+                h('dd', { style: styles.factValue }, t('auth.' + data.auth)),
+              ),
+              h(
+                'div',
+                { style: styles.factRow(true) },
+                h('dt', { style: styles.factTerm }, t('mcpLabel')),
+                h('dd', { style: styles.factValue }, data.mcp.detected),
+              ),
+            )
+          : statusState.loaded
+            ? h('p', { style: styles.mutedStatus }, t('hostUnavailable'))
+            : null,
+        h(SettingRow, {
+          label: t('document'),
+          divider: true,
+          control: h(
+            R.Fragment,
+            null,
+            docError ? h('span', { role: 'alert', style: styles.docError }, t('openDocumentError')) : null,
+            h(Button, { type: 'button', variant: 'outline', size: 'sm', onClick: handleOpenDocument }, t('openDocument')),
+          ),
+        }),
+        actions.length > 0
+          ? h(
+              'div',
+              { style: styles.actionRow },
+              ...actions.map((k) =>
+                h(
+                  Button,
+                  {
+                    type: 'button',
+                    variant: 'outline',
+                    size: 'sm',
+                    key: k,
+                    disabled: running,
+                    onClick: () => {
+                      setConfirm(k)
+                      setError(null)
+                    },
+                  },
+                  t(k),
+                ),
+              ),
+            )
+          : null,
+        confirm
+          ? h(
+              'div',
+              { role: 'status', style: styles.confirmBar },
+              h('span', null, t(confirm)),
+              h(
+                'div',
+                { style: styles.confirmButtons },
+                h(Button, { type: 'button', variant: 'primary', size: 'sm', disabled: running, onClick: run }, t('confirm')),
+                h(Button, { type: 'button', variant: 'outline', size: 'sm', disabled: running, onClick: () => setConfirm(null) }, t('cancel')),
+              ),
+            )
+          : null,
+        running ? h('p', { role: 'status', style: styles.statusText }, t('running')) : null,
+        error ? h('p', { role: 'alert', style: styles.errorText }, t('hostError') + ': ' + error) : null,
+      )
+    }
+
+    function Page({ form, query, watch, openDocument, hostAction, t }) {
+      const snap = R.useSyncExternalStore((fn) => form.subscribe(fn), () => form.getSnapshot())
+      const [draft, setDraft] = R.useState(null)
+      const [saving, setSaving] = R.useState(false)
+      const [failed, setFailed] = R.useState(false)
+      const [groups, setGroups] = R.useState([])
+      const [catalogBad, setCatalogBad] = R.useState(false)
+      const [catalogTick, setCatalogTick] = R.useState(0)
+      const baseId = R.useId ? R.useId() : 'agy2dsh-settings'
+
+      R.useEffect(() => {
+        let generation = 0
+        const refresh = async () => {
+          const id = ++generation
+          try {
+            const r = await query()
+            if (id === generation) {
+              setGroups(r?.ok ? r.value.groups : [])
+              setCatalogBad(!r?.ok)
+            }
+          } catch {
+            if (id === generation) {
+              setGroups([])
+              setCatalogBad(true)
+            }
+          }
+        }
+        void refresh()
+        const off = watch(refresh)
+        return () => {
+          ++generation
+          off.forEach((fn) => fn())
+        }
+      }, [query, watch, catalogTick])
+
+      const effective = (k) => (draft && Object.hasOwn(draft.ops, k) ? draft.ops[k] ?? path(snap.base, k) : path(snap.value, k))
+      const change = (ops) => {
+        setFailed(false)
+        setDraft((d) => ({ revision: d?.revision ?? snap.revision, ops: { ...d?.ops, ...ops } }))
+      }
+      const save = async () => {
+        if (!draft || saving || !snap.writable) return
+        setSaving(true)
+        try {
+          const ok = await form.mutate(
+            Object.entries(draft.ops).map(([k, value]) =>
+              value == null ? { op: 'unset', path: k.split('.') } : { op: 'set', path: k.split('.'), value },
+            ),
+            draft.revision,
+          )
+          if (ok) setDraft(null)
+          setFailed(!ok)
+        } catch {
+          setFailed(true)
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      const disabled = saving || !snap.writable
+      const inherit = { id: '', label: t('inherit') }
+      const route = (p, m) => (p && m ? JSON.stringify([p, m]) : '')
+      const pk = 'compactor.summarizationProvider'
+      const mk = 'compactor.summarizationModel'
+      const p = effective(pk)
+      const m = effective(mk)
+      const selectedRoute = route(p, m)
+
+      const modes = {
+        standard: 'DSH Standard',
+        ptc: 'PTC',
+        minimal: 'Minimal',
+        cordis: 'Creator',
+        'agy-native': 'AGY Native',
+        'agy-optimized-preview': 'AGY Optimized',
+      }
+      const fallback = effective('defaultPreset') ?? ''
+      const mode =
+        fallback === 'agy-optimized-e2'
+          ? 'agy-optimized-preview'
+          : fallback.replace(/^agy-dsh-(standard|ptc|minimal|cordis)$/, '$1')
+      const modeOptions = [inherit, ...Object.entries(modes).map(([id, label]) => ({ id, label }))]
+
+      const channelOptions = [inherit, ...['auto', 'unified', 'dual'].map((x) => ({ id: x, label: x }))]
+      const editOptions = [
+        { id: 'pi', label: t('pi') },
+        { id: 'stock', label: t('stock') },
+        { id: 'external', label: t('external') },
+      ]
+
+      const modelOptions = [inherit]
+      let modelValueLabel = t('inherit')
+      let foundCurrentModel = !selectedRoute
+      for (const g of groups) {
+        if (!g.models || g.models.length === 0) continue
+        const groupName = g.name || g.id
+        modelOptions.push({ type: 'label', id: 'provider:' + g.id, text: groupName })
+        for (const v of g.models) {
+          const id = route(g.id, v.id)
+          const modelName = v.name || v.id
+          modelOptions.push({ id, label: modelName })
+          if (id === selectedRoute) {
+            modelValueLabel = groupName + ' / ' + modelName
+            foundCurrentModel = true
+          }
+        }
+      }
+      if (selectedRoute && !foundCurrentModel) {
+        const fallbackLabel = p + ' / ' + m
+        modelValueLabel = fallbackLabel
+        modelOptions.push({ type: 'separator', id: 'sep-current' })
+        modelOptions.push({ id: selectedRoute, label: fallbackLabel })
+      }
+
+      const modeId = baseId + '-mode'
+      const channelId = baseId + '-channel'
+      const editId = baseId + '-edit'
+      const modelId = baseId + '-model'
+
+      return h(
+        SettingsForm,
+        {
+          labels: Object.fromEntries(['save', 'saving', 'readOnly', 'unavailable', 'saveFailed'].map((k) => [k, t(k)])),
+          state: {
+            available: snap.status === 'ready',
+            writable: snap.writable,
+            dirty: !!draft,
+            invalid: false,
+            saving,
+            failed,
+          },
+          onSave: save,
+          onDiscard: () => {
+            setDraft(null)
+            setFailed(false)
+          },
+        },
+        h(
+          Section,
+          { id: baseId + '-adapter', title: t('sectionAdapter'), first: true },
+          h(SettingRow, {
+            label: t('mode'),
+            labelId: modeId + '-label',
+            htmlFor: modeId,
+            help: t('modeHelp'),
+            divider: false,
+            control: h(Picker, {
+              id: modeId,
+              labelId: modeId + '-label',
+              label: t('mode'),
+              value: mode,
+              options: modeOptions,
+              disabled,
+              pick: (id) => change({ defaultPreset: id || null }),
+            }),
+          }),
+          h(SettingRow, {
+            label: t('channel'),
+            labelId: channelId + '-label',
+            htmlFor: channelId,
+            help: t('channelHelp'),
+            control: h(Picker, {
+              id: channelId,
+              labelId: channelId + '-label',
+              label: t('channel'),
+              value: effective('acp.mcpChannelMode') ?? '',
+              options: channelOptions,
+              disabled,
+              pick: (id) => change({ 'acp.mcpChannelMode': id || null }),
+            }),
+          }),
+          h(SettingRow, {
+            label: t('piEdit'),
+            labelId: editId + '-label',
+            htmlFor: editId,
+            help: t('piEditHelp'),
+            control: h(Picker, {
+              id: editId,
+              labelId: editId + '-label',
+              label: t('piEdit'),
+              value: effective('enhancements.fileEditBackend') ?? 'pi',
+              options: editOptions,
+              disabled,
+              pick: (id) => change({ 'enhancements.fileEditBackend': id }),
+            }),
+          }),
+          h(SettingRow, {
+            label: t('disclosure'),
+            help: t('disclosureHelp'),
+            control: h(Switch, {
+              checked: effective('acp.standardAutoDefer') !== false,
+              disabled,
+              label: t('disclosure'),
+              onChange: (v) => change({ 'acp.standardAutoDefer': v }),
+            }),
+          }),
+          h(SettingRow, {
+            label: t('identity'),
+            control: h(Switch, {
+              checked: effective('prompt.identity.enabled') !== false,
+              disabled,
+              label: t('identity'),
+              onChange: (v) => change({ 'prompt.identity.enabled': v }),
+            }),
+          }),
+        ),
+        h(
+          Section,
+          { id: baseId + '-compactor', title: t('sectionCompactor'), first: false },
+          h(SettingRow, {
+            label: t('provider'),
+            labelId: modelId + '-label',
+            htmlFor: modelId,
+            divider: false,
+            control: h(Picker, {
+              id: modelId,
+              labelId: modelId + '-label',
+              label: t('provider'),
+              value: selectedRoute,
+              valueLabel: modelValueLabel,
+              options: modelOptions,
+              disabled,
+              pick: (id) => {
+                const pair = id ? JSON.parse(id) : [null, null]
+                change({ [pk]: pair[0], [mk]: pair[1] })
+              },
+            }),
+          }),
+          catalogBad
+            ? h(
+                'div',
+                { role: 'alert', style: styles.inlineNotice },
+                h('span', null, t('catalogError')),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: saving,
+                    style: styles.retryButton,
+                    onClick: () => setCatalogTick((n) => n + 1),
+                  },
+                  t('retry'),
+                ),
+              )
+            : null,
+          h(SettingRow, {
+            label: t('nativeCheckpoint'),
+            help: t('nativeCheckpointHelp'),
+            control: h(Switch, {
+              checked: effective('compactor.interceptNativeAutoCheckpoint') === true,
+              disabled,
+              label: t('nativeCheckpoint'),
+              onChange: (v) => change({ 'compactor.interceptNativeAutoCheckpoint': v }),
+            }),
+          }),
+        ),
+        h(HostSection, { id: baseId + '-host', call: hostAction, openDocument, t }),
+      )
+    }
+
+    return {
+      inject: ['slots', 'locale', 'configForms', 'remote', 'remote.models', 'remote.settings'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(ns, { en, zh }), 'agy2dsh dictionaries')
+        const hostAction = async (action) => {
+          const result = await window.fetch('/api/agy2dsh.host-actions', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1' },
+            body: JSON.stringify({ action }),
+          })
+          return await result.json()
+        }
+        const face = {
+          hostAction,
+          form: ctx.configForms.get('agy2dsh'),
+          query: () => ctx.remote.models.catalog(),
+          watch: (fn) => [
+            ctx.remote.$on('llm/adapters-updated', fn),
+            ctx.remote.$on('llm/models-updated', fn),
+            ctx.on('connection/reset', fn),
+          ],
+          openDocument: () => ctx.remote.settings.openSettingsDocument(),
+        }
+        ctx.effect(
+          () =>
+            ctx.configForms.whileServed(['agy2dsh'], () =>
+              ctx.slots.inject(slot, () =>
+                ctx.slots.register({ name: slot, key: 'agy2dsh', locale: ns, inject: () => face }, Page),
+              ),
+            ),
+          'agy2dsh settings',
+        )
+      },
+    }
+  },
+})
