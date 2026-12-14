@@ -94,3 +94,9 @@
 - 完全退出后用内置 `dsh.cmd plugin --profile desktop remove agy2dsh` 卸载，profile 回到内置 bundles；再用同一 CLI 安装 `0.2.1` 并自动启用。GUI 的“卸载”按钮存在但未作为最终卸载路径。
 - 未通过：Desktop 未提供 `agy2dsh/client.js`（带 rev 仍 404），插件设置页没有配置表单，而 Web 同包测试返回 200；dj-pc 没有 AGY CLI 和 `%USERPROFILE%\.gemini` 登录，AGY Native/Optimized 首个真实请求报 `Antigravity CLI (agy) not found`。包详情文案仍写 0.2.3-alpha.3，与实际 engines 不一致。
 - 未执行 Desktop 回退；保留 `deepseek-harness-0.2.2-rc.3-win-x64.exe` 与数据备份。CUA 仅使用临时 DSH 专用 bounded 清单和 45 分钟 Interactive/Highest 任务，结束后已停止服务、注销任务并删除该清单；未改 SSH、ACL、认证、网络、RCM、Remote 或生产服务，未推送。
+
+## 2026-12-14 · 更正 Desktop 设置页结论
+
+- 继续排查客户端模块 404：`__DSH_BOOT__.entries` 含 `agy2dsh`；实际启动批次 URL 含 `agy2dsh/client.js`，请求返回 200。此前用单模块组合 `/plugins/??agy2dsh/client.js&rev=...` 得到 404 属于无效探测，不代表模块未加载。
+- 插件详情页 DOM 中 `[data-plugin-config]` 存在，包含适配器回退模式、MCP 通道、Pi 批量编辑、AGY 默认身份、Standard 渐进披露、AGY 自动 checkpoint、压缩模型、打开宿主配置及宿主 AGY CLI 状态。设置页只是位于长 README 下方，需要滚动。截图 `delivery/screenshots/06-plugin-settings-page.png`。
+- 因此前一轮“设置页缺失”的结论作废；Desktop 设置页通过。AGY CLI 未安装、Google 未登录仍是真实推理阻塞；包描述仍写 0.2.3-alpha.3 的文案问题仍在。

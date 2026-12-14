@@ -47,9 +47,12 @@ dj-pc 上只安装了 Windows PowerShell 5.1（`%SystemRoot%\System32\WindowsPow
 | 恢复 | 终止 Host 触发官方恢复对话框，点“重启”后应用重启，原会话、消息和压缩记录均恢复 |
 | 插件卸载/重装 | 完全退出应用后用内置 `dsh.cmd plugin --profile desktop remove agy2dsh` 卸载，profile 回到内置 bundles；再用同一 CLI 安装 `0.2.1`，依赖和 bundle 恢复 |
 
+已通过：
+
+- **插件设置页。** 详情页的 README 下方存在完整配置表单：适配器回退模式、MCP 通道、文件编辑工具（Pi 批量编辑）、AGY 默认身份、Standard 渐进披露、AGY 自动 checkpoint 开关、压缩模型（Native/Optimized）、打开宿主 DSH 配置文件，以及宿主 AGY CLI 状态（未安装、Google 未登录）。`document.querySelector('[data-plugin-config]')` 为真；实际启动批次 URL 含 `agy2dsh/client.js` 且返回 200。此前把单模块组合请求 404 当成模块缺失，是探测方式错误。设置页需要滚动过 README 才能看到，不是没有渲染。
+
 未通过或未完成：
 
-- **插件设置页未出现。** Desktop 页面请求 `/plugins/??agy2dsh/client.js&rev=<boot.rev>` 返回 404，插件详情只显示 README 与启用/卸载，没有配置表单；同一包在 Web profile 的既有测试中该模块返回 200。此项属于真实 Desktop 差异，尚未定位到根因。
 - **AGY Native / AGY Optimized 的真实推理未通过。** 两预设可以选择，模型目录也显示 Antigravity (ACP) 的 Gemini 4 Neon/Hydrogen/Carbon；但 dj-pc 没有安装 `agy.exe`，也没有 `~/.gemini` 登录状态，首个请求失败并明确报告 `Antigravity CLI (agy) not found`。缺少 AGY CLI 与登录，不是插件静默失败。
 - 插件详情中的包描述仍是“为 DeepSeek Harness 0.2.3-alpha.3 提供…”，与实际 `engines.dsh = 0.3.0-rc.1` 不一致，属文案问题，修复需重新打包并复验。
 - Desktop 回退到 `0.2.2-rc.3` 未实际执行；旧安装器 `D:\dsh\deepseek-harness-0.2.2-rc.3-win-x64.exe` 与数据备份保留，可在需要时回退。
