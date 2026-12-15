@@ -1,5 +1,6 @@
 import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -22,8 +23,10 @@ const hookImage = process.argv.includes('--hook-image')
 const hookMulti = process.argv.includes('--hook-multi')
 const hookSkip = process.argv.includes('--hook-skip')
 const hookWrite = process.argv.includes('--hook-write')
-const useHooks = hookWrite || hookImage || hookMulti || hookSkip || process.argv.includes('--hook-read')
-const hookTool = hookWrite ? 'write_file' : 'read_file'
+const probe = process.argv.find(a => a.startsWith('--native-size='))?.split('=')[1]
+const useHooks = !!probe || hookWrite || hookImage || hookMulti || hookSkip || process.argv.includes('--hook-read')
+const nativeMcp = ['mcp', 'blocks', 'error'].includes(probe)
+const hookTool = nativeMcp ? 'mcp_fixture_large' : probe === 'command' ? 'run_command' : hookWrite ? 'write_file' : 'read_file'
 const handoff = useHooks || failCandidate || cancelHandoff || multi || process.argv.includes('--tool-handoff')
 const toolCancel = process.argv.includes('--tool-cancel')
 const toolGate = handoff || toolCancel || overlap || process.argv.includes('--tool-gate')
@@ -41,7 +44,7 @@ const [{ Context }, { SessionStore }, { PersistedSessionDataService }, { Session
 const scratch = mkdtempSync(join(tmpdir(), 'agy2dsh-product-loopback-'))
 const marker = join(scratch, 'native-tool-finished')
 const started = join(scratch, 'native-tool-started')
-const approvedCommand = overlap || handoff
+const approvedCommand = probe ? `printf x >> '${marker.replaceAll("'", "'\\''")}' && /usr/bin/awk 1 sample.txt` : overlap || handoff
   ? `printf s >> ${started}; for i in $(seq 1 300); do if test -f ${join(scratch,'finish-task')}; then printf FIXTURE_NATIVE_OUTPUT; printf x >> ${marker}; exit 0; fi; sleep .05; done; exit 1`
   : toolCancel
   ? `printf s >> ${started}; sleep 6; printf FIXTURE_NATIVE_OUTPUT; printf x >> ${marker}`
@@ -51,10 +54,14 @@ const commands = multi ? [approvedCommand, approvedCommand.replace('FIXTURE_NATI
 const specs = commands.map(CommandLine => ({ CommandLine, toolSummary, WaitMsBeforeAsync: 5 }))
 const workspace = join(scratch, 'agy-native/workspace')
 const sample = join(workspace, hookImage ? 'sample.png' : 'sample.txt')
-const hookArgs = hookWrite ? [{ Path: sample, Content: 'FIXTURE_NATIVE_OUTPUT' }] : hookMulti ? [{ Path: sample }, { Path: sample + '.second' }] : [{ Path: sample }]
+const probeData = probe && ['START_TOKEN', ...Array.from({length: 600}, (_, n) => `${n} ` + '长消息'.repeat(15)), 'END_TOKEN'].join('\n')
+const hookArgs = nativeMcp ? [{toolSummary:'Get the synthetic sample once'}]
+  : probe === 'command' ? [{ ...specs[0], WaitMsBeforeAsync: 5000 }]
+  : hookWrite ? [{ Path: sample, Content: 'FIXTURE_NATIVE_OUTPUT' }]
+  : hookMulti ? [{ Path: sample }, { Path: sample + '.second' }] : [{ Path: sample }]
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', '12', ...(toolGate ? [
-  ...(handoff || overlap ? ['--handoff-dir', scratch] : []), ...(handoff ? [] : ['--hold-dir', scratch]),
+  ...(probe ? ['--save-contents', scratch] : []), ...(handoff || overlap ? ['--handoff-dir', scratch] : []), ...(handoff ? [] : ['--hold-dir', scratch]),
   ...(failCandidate ? ['--fail-candidate'] : []), '--fixture-tool', useHooks ? hookTool : 'run_command',
   '--fixture-args', JSON.stringify(useHooks ? hookArgs : multi ? specs : specs[0]),
 ] : [])], {
@@ -80,8 +87,13 @@ try {
     const geminiDir=join(home,'.gemini'), cfg=join(geminiDir,'antigravity-cli')
     mkdirSync(cfg,{recursive:true});mkdirSync(cwd)
     writeFileSync(join(cfg,'settings.json'),JSON.stringify({modelProvider:'gemini'}))
+    if (nativeMcp) mkdirSync(join(geminiDir, 'config'), { recursive: true })
+    if (nativeMcp) writeFileSync(join(geminiDir, 'config', 'mcp_config.json'), JSON.stringify({mcpServers:{fixture:{
+      command: process.execPath, args: [fileURLToPath(new URL('./native-size-mcp.mjs',import.meta.url)), sample, marker, probe],
+      tools: { large: { eager: true } },
+    }}}))
     if (useHooks) {
-      if (!hookWrite) writeFileSync(sample, hookImage ? Buffer.from(png, 'base64') : 'FIXTURE_NATIVE_OUTPUT')
+      if (!hookWrite) writeFileSync(sample, probe ? probeData : hookImage ? Buffer.from(png, 'base64') : 'FIXTURE_NATIVE_OUTPUT')
       if (hookMulti) writeFileSync(hookArgs[1].Path, 'FIXTURE_SECOND_OUTPUT')
     }
     const blackhole='http://127.0.0.1:9'
@@ -92,8 +104,14 @@ try {
     // The launcher verifies the executable and strips Gemini env overrides.
     // Supply the synthetic local endpoint only in this test's ACP child.
     process.env.DSH_HOME = join(scratch, 'dsh')
+    let original = false
     ChildProcess.prototype.spawn = function (opts) {
       if (opts.args.includes('acp')) {
+        if (probe) {
+          const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
+          assert.equal(hash(opts.file), hash(bin))
+          original = true
+        }
         const pairs = opts.envPairs.filter(p => /^(AGY2DSH_INVOCATION|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|AGY_CLI_\w+)=/.test(p))
         opts.envPairs = [...pairs, ...Object.entries(env).map(([k,v])=>`${k}=${v}`)]
       }
@@ -102,6 +120,7 @@ try {
     const raw={acp:{executable:bin,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'},
       compactor:{nativeAutoCompactOverride:''}}
     if (!useHooks && handoff) raw.acp.nativeStepEndpoint = endpoint
+    if (probe) raw.compactor.interceptNativeAutoCheckpoint = false
     const text='Say MOCK_AGY_BYOK_OK only. Do not use tools.'
     let output=''
     try {
@@ -129,10 +148,10 @@ try {
         } finally { await adapter.disposeAll() }
       } else {
         let sourceCalls = 0
-        if (handoff) {
+        if (handoff && (!probe || process.argv.includes('--low-pressure'))) {
           const main = createAgyLlmAdapter(raw, { enableLiveProbe: false })
           cleanup.defer(() => main.disposeAll())
-          main.resolveModel = async (provider, id) => ({ provider, id, name:id, context:{contextWindow:2048} })
+          main.resolveModel = async (provider, id) => ({ provider, id, name:id, context:{contextWindow:probe ? 1_000_000 : 2048} })
           ctx.llm.registerAdapter(['antigravity-acp'], main)
           ctx.llm.registerAdapter(['fixture-summary'], new class extends LlmAdapter {
             async *stream(options) {
@@ -155,6 +174,7 @@ try {
         // one-shot approval. The normal agent policy/callback is not replaced.
         let approved = false
         const approval={request:async ({reason})=>{
+          if (nativeMcp && reason?.includes('large')) return 'allowed-once'
           if (typeof reason !== 'string' || !commands.some(command => reason === command || reason.includes(command))) return 'rejected'
           approved = true
           return 'allowed-once'
@@ -166,7 +186,7 @@ try {
         cleanup.defer(unregister)
         try {
           await unregister
-          agent.send(handoff ? 'Retained fixture input. '.repeat(hookSkip ? 1 : 550)+'Use the fixture tool once and report the result.' :
+          agent.send(probe ? 'Use the fixture tool once and report the result.' : handoff ? 'Retained fixture input. '.repeat(hookSkip ? 1 : 550)+'Use the fixture tool once and report the result.' :
             toolGate ? 'Run the fixture command once, then answer MOCK_AGY_BYOK_OK.' : text)
           if (handoff && !useHooks) {
             for (let i=0;i<200&&!existsSync(join(scratch,'candidate-pending'));i++) await delay(25)
@@ -237,6 +257,43 @@ try {
           }
           await agent.whenIdle()
           const recorded = session.snapshotEvents()
+          if (probe) {
+            const count = type => recorded.filter(e => e.type === type).length
+            const data = recorded.find(e => e.type === 'tool/result')?.data
+            const dsh = data?.message.content.map(p => p.text ?? '').join('') ?? ''
+            const requests = []
+            for (let i = 1; existsSync(join(scratch,`contents-${i}.json`)); ++i) requests.push(JSON.parse(readFileSync(join(scratch, `contents-${i}.json`))))
+            const parts = requests.flat(1).flatMap(t => t.parts)
+            const results = parts.flatMap(p => p.functionResponse ?? [])
+            const out = results[0]?.response?.output ?? results[0]?.response?.error ?? ''
+            const truncated = Number(out.match(/<truncated (\d+) bytes>/)?.[1] ?? 0)
+            const status = recorded.findLast(e=>e.type==='turn/end')?.data.reason.kind
+            console.log(JSON.stringify({ probe, original, canImport: agent.canImport, hooks: !!agent.invocationHooks,
+              lowPressure: process.argv.includes('--low-pressure'), status, toolStatus: data?.meta?.agy?.status,
+              input:Buffer.byteLength(probeData), dsh:Buffer.byteLength(dsh), wire:Buffer.byteLength(out), responses:results.length,
+              preview:/^The tool's output was truncated/.test(out), partial:/^Partial read/.test(out), truncated, end:out.includes('END_TOKEN'),
+              equal: dsh === out, sha256: createHash('sha256').update(dsh).digest('hex'),
+              generation: agent.generation, calls: count('tool/call'), results: count('tool/result'), summaries: count('compaction/summary'),
+              runs: existsSync(marker) ? readFileSync(marker).length : undefined }))
+            assert.equal(original, true)
+            assert.equal(status,'completed')
+            assert.equal(agent.canImport,true)
+            assert.equal(sourceCalls,0)
+            assert.equal(count('compaction/summary'),0)
+            assert.equal(count('turn/start'),1)
+            assert.equal(data?.meta?.agy?.status, probe === 'error' ? 'failed' : 'completed')
+            if (probe === 'command' || nativeMcp) assert.equal(readFileSync(marker,'utf8'),'x')
+            assert.equal(count('tool/call'), 1)
+            assert.equal(count('tool/result'), 1)
+            assert.equal(results.length, 1)
+            if (probe === 'error') {
+              assert.ok(dsh === probeData && truncated > 0 && !out.includes('END_TOKEN'))
+            } else {
+              assert.ok(dsh === out && Buffer.byteLength(dsh) < 48_000)
+              assert.ok(probe === 'read' ? dsh.includes('46080-byte limit') : dsh.startsWith("The tool's output was truncated"))
+            }
+            continue
+          }
           if (failCandidate || cancelHandoff) {
             const outcome = recorded.findLast(e=>e.type==='turn/end')?.data.reason.kind
             if (failCandidate) console.log(`Candidate failure observation: rejected=${existsSync(join(scratch,'candidate-rejected'))}; outcome=${outcome}; generation=${agent.generation}`)
