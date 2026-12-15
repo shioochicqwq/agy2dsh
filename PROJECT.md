@@ -165,3 +165,8 @@
 - 最终包 Linux 原生 Hydrogen → Flash → Hydrogen、Standard Flash → Hydrogen → Flash，均由 Flash 压缩，最后 Hydrogen 无工具续接。共 5 轮 Hydrogen low 有实际 ACP 选择回执。两组均按四条导入 205,073 字节、真实读改查、核对两份 SQLite 正文哈希。没有抓取 Google TLS 正文。Windows 原生使用已有 DeepSeek Flash 完成 5 轮、同 ID 断线恢复、压缩及无工具续接。预验发现同一路由热连接漏掉追加历史，补上已完成回合指纹校验。Flash 推理会复述回执，验证改按完整双字段匹配。
 - 本地模型回环压力测试使用两端真实 1.5.28。八轮高压时原版在第 4、7 轮各产生一个检查点，运行副本为零。手动压缩均一次。Linux 另验临时命令钩子、DSH 压缩及同轮续接。Windows 主机正式安装 Google 签名有效的原版，已发起官方登录，尚未验证该机 Google 推理。
 - dj-pc 在 Session 1 以 Windows PowerShell 5.1 独立任务依次切换 Desktop 和 Web。Desktop 保留原 bundle，以 pnpm 离线生成 Electron 专属 profile 的依赖变更，Host 88736 → 89608，Web 尚未安装插件时首次生成匹配副本，匿名探测 401。Web 82576 → 94832，插件管理器自报 0.3.0，状态 ready，Remote 认证、SSE 2 和六项正式目录通过。两端各 72 项核验通过，10 份共享会话日志逐字节保留，原始附件数为零。已保留受限备份，独立任务退出码均为零，临时任务注册均已移除。dev-sg 另按在途会话空闲条件交接，切换结果单独记录。未推送或公开发布。
+
+### 2026-12-15 · 0.3.0 部署交接及复核
+
+- 版本提交 `d1a402df325339ee0da602d41ec81188e5e271b3`。Windows PowerShell 5.1.26100.3624 复验两份已部署插件，自动发现均指向原版，Google Authenticode 为 Valid，运行副本 SHA-256 均为 `5229e2ca2b1c33f57d93a329f45c6c473e6ecdb78ce8d6515f5015351f75e1f3`。补充记录 `delivery/0.3.0/windows-postcheck.json` 的 SHA-256 为 `3b70d6affe197c56e2f322ea1b7b9314adfb9e0648d48a7656ff14ea80527924`。
+- dev-sg 于 02:52:31 UTC 通过一次性独立用户单元 `agy2dsh-030-devsg-20261215.service` 进入空闲等待，最长三小时。候选已完成 72 项匹配，原 Web 进程 1372625 仍运行 0.2.2。独立回执位于 `/home/dev/.cache/agy-release-work-20261215/ops/status.json`。截至 02:55 UTC，宿主仍有其他任务和本会话在途，保持 `WAITING FOR IDLE`。私有副本交换和逆序回退均已演练。脱敏归档的 48 个文件已从全新目录解压复验。严格部署检查 `node evidence/verify.mjs agy2dsh.tgz --require-deployed` 在等待状态下正确拒绝通过。最终回执及 `SHA256SUMS` 由独立进程更新。
