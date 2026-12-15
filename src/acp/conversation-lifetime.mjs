@@ -1,3 +1,6 @@
+import { lstatSync, realpathSync, statSync } from 'node:fs'
+import { lstat } from 'node:fs/promises'
+import { dirname, isAbsolute } from 'node:path'
 import { inspectNativeBackgroundTasks } from './agy-protocol-adapter.mjs'
 import { conversationStorePath, deleteConversation } from './conversation-store.mjs'
 import { extractAgyReplayPayload } from './reconcile.mjs'
@@ -23,19 +26,142 @@ export function retainReplayHistory(store, sessionId, messages, profile, retaine
   }
 }
 
-// rc.2's session/disposed (also forwarded as api-session/removed) is just
-// detachment. Only an explicit deletion plus a definitive persistence miss
-// may retire the durable references. Re-check live handles after the await.
-export async function releaseDeletedSession(ctx, store, id) {
-  if (typeof id !== 'string' || !id.trim()) throw new TypeError('Expected a deleted DSH session ID')
-  const sessions = ctx.get?.('sessions')
-  const persistence = ctx.get?.('sessionPersistence')
-  const active = () => sessions.get(id) || ctx.get('agents')?.get?.(id)
-  if (!sessions?.get || !persistence?.stat || active()) return false
-  const expectedRevision = store.get(id)?.revision ?? 0
-  if (await persistence.stat(id) !== undefined || ctx.get('sessionPersistence') !== persistence ||
-      ctx.get('sessions') !== sessions || active()) return false
-  const deleted = store.delete(id, { expectedRevision })
-  await collectConversations(store)
-  return deleted
+// rc.2 exposes no permanent deletion method or event. A detached session can
+// lose its artifact while the host is idle. Check only AGY-bound ids, without
+// loading logs, polling agents, or treating a partial list as authoritative.
+const CHECK_INTERVAL = 60_000
+
+function rootIdentity(root) {
+  const info = statSync(root, { bigint: true })
+  if (!info.isDirectory()) throw new Error('JSONL root unavailable')
+  return JSON.stringify([realpathSync.native(root), String(info.dev), String(info.ino), String(info.birthtimeNs)])
+}
+
+function missing(path) {
+  try { lstatSync(path); return false } catch (error) { return error.code === 'ENOENT' }
+}
+
+function observeJsonl(ctx, store) {
+  const persistence = ctx.get('sessionPersistence')
+  const sessions = ctx.get('sessions')
+  const { root, compression, identity } = persistence ?? {}
+  if (!sessions?.get || !persistence?.stat || typeof persistence.hasStoredJsonl !== 'function' || typeof identity !== 'symbol' ||
+      typeof root !== 'string' || !isAbsolute(root) || !['none', 'zstd'].includes(compression)) return
+  const source = JSON.stringify(['jsonl', root, compression])
+  const pending = new Set()
+  let stopped = false, running
+  // Cordis returns different service proxies on repeated lookups. The native
+  // service identity survives those wrappers but changes when replaced.
+  const current = () => !stopped && ctx.get('sessionPersistence')?.identity === identity
+  const active = id => sessions.get(id) || ctx.get('agents')?.get?.(id)
+
+  async function check(row) {
+    const { id, artifact } = row
+    if (artifact) {
+      // Most periodic checks need exactly one metadata lookup.
+      try { await lstat(artifact); return false } catch (error) { if (error.code !== 'ENOENT') throw error }
+      if (!current() || active(id)) return false
+    }
+    const before = rootIdentity(root)
+    if (row.rootIdentity && row.rootIdentity !== before) return false
+    const snapshot = await persistence.stat(id)
+    if (!current()) return false
+    if (snapshot !== undefined) {
+      // create() immediately exposes { header, revision } to its own process,
+      // before first append/flush. Only a verified physical log is evidence.
+      const { location, header, sizeBytes } = snapshot ?? {}
+      if (header?.id !== id || !Number.isSafeInteger(header.createdAt) || location?.kind !== 'jsonl' ||
+          !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 || typeof location.path !== 'string' ||
+          dirname(dirname(dirname(location.path))) !== root || !lstatSync(location.path).isFile() ||
+          rootIdentity(root) !== before) return false
+      store.confirmPublication(row, header.createdAt, before, location.path)
+      return false
+    }
+    // stat() alone can miss an unreadable/empty generation. Revalidate the
+    // original path, the backend's full generation selection, mounts, source
+    // and the binding generation. Never authorize by absence of a root.
+    if (!artifact || active(id) || await persistence.hasStoredJsonl(id) !== false ||
+        !current() || active(id) || await persistence.stat(id) !== undefined || !current()) return false
+    // Another process can keep BEGIN IMMEDIATE waiting. Verify local handles
+    // and the physical miss again *after* the state write lock is acquired.
+    return store.delete(id, { expectedRevision: row.revision, evidence: row,
+      stillMissing: () => current() && !active(id) && rootIdentity(root) === before && missing(artifact) })
+  }
+
+  async function drain() {
+    while (current() && pending.size) {
+      const all = pending.has(null)
+      const ids = [...pending]
+      pending.clear()
+      const rows = all ? store.persistenceChecks(source) : ids.flatMap(id => store.persistenceChecks(source, id))
+      let retired = false
+      for (const row of rows) {
+        if (!current()) return
+        try { if (await check(row)) retired = true } catch { /* unavailable or changing, retry on the next sweep */ }
+      }
+      if (current() && (retired || all)) await collectConversations(store)
+    }
+  }
+
+  function schedule(id) {
+    if (stopped) return
+    pending.add(id)
+    running ??= Promise.resolve().then(drain).catch(() => { /* best-effort cleanup */ }).finally(() => {
+      running = undefined
+      if (pending.size) schedule(pending.values().next().value)
+    })
+  }
+  const detach = store.watchPersistence({
+    origin: id => current() ? { source, createdAt: sessions.get(id)?.header?.createdAt } : undefined,
+    changed: schedule,
+  })
+  function mounted({ id }) {
+    if (current() && sessions.get(id)) store.setMounted(id, true)
+  }
+  ctx.on('session/created', mounted, { global: true })
+  function unmounted({ id }) {
+    if (!current() || active(id)) return
+    store.setMounted(id, false)
+    schedule(id)
+  }
+  ctx.on('session/disposed', unmounted, { global: true })
+  ctx.on('agent/disposed', ({ agent }) => unmounted(agent.session), { global: true })
+  for (const session of sessions.list?.() ?? []) mounted(session)
+  schedule(null)
+  const timer = setInterval(() => schedule(null), CHECK_INTERVAL)
+  timer.unref?.()
+  return {
+    async release(id) {
+      if (!current()) return false
+      const [row] = store.persistenceChecks(source, id)
+      if (!row || !await check(row)) return false
+      await collectConversations(store)
+      return true
+    },
+    async stop() {
+      if (!stopped) {
+        stopped = true
+        clearInterval(timer)
+        detach()
+      }
+      await running
+    },
+  }
+}
+
+export function watchSessionDeletion(ctx, store) {
+  let watcher
+  ctx?.inject?.(['sessions', 'sessionPersistence'], scope => {
+    const observer = observeJsonl(scope, store)
+    if (!observer) return
+    watcher = observer
+    scope.effect(() => () => observer.stop())
+  })
+  return {
+    async release(id) {
+      if (typeof id !== 'string' || !id.trim()) throw new TypeError('Expected a deleted DSH session ID')
+      return await watcher?.release(id) ?? false
+    },
+    stop: () => watcher?.stop(),
+  }
 }

@@ -15,6 +15,20 @@ export function defaultStateFile(dshHome = process.env.DSH_HOME || join(homedir(
 }
 
 const APP_ID = 0x41475932 // AGY2
+const SESSION_EVIDENCE = `
+  -- A branch can own history bindings without a corresponding sessions row.
+  -- Its evidence therefore needs a separate compare-and-swap generation.
+  CREATE TABLE session_origins (
+    id TEXT PRIMARY KEY, source TEXT, serial INTEGER NOT NULL,
+    createdAt INTEGER, rootIdentity TEXT, artifact TEXT
+  );
+  CREATE INDEX by_origin ON session_origins(source);
+  CREATE TABLE session_mounts (
+    id TEXT NOT NULL, instance TEXT NOT NULL, pid INTEGER NOT NULL,
+    PRIMARY KEY(id, instance)
+  );
+  PRAGMA user_version = 2;
+`
 const SCHEMA = `
   CREATE TABLE metadata (migration TEXT NOT NULL);
   -- A NULL body is a tombstone. A late writer must not resurrect a deleted session.
@@ -39,7 +53,7 @@ const SCHEMA = `
   );
   CREATE INDEX by_lease ON leases(resource);
   PRAGMA application_id = ${APP_ID};
-  PRAGMA user_version = 1;
+  ${SESSION_EVIDENCE}
 `
 
 function isRecord(value) {
@@ -112,6 +126,8 @@ const REMOVING = 'SELECT 1 FROM resources WHERE nativeId=? AND collector IS NOT 
 export class AgyStateStore {
   #db
   #seen = new Map()
+  #instance = randomUUID()
+  #persistence
   #collecting = 0
   #closing = false
 
@@ -127,7 +143,10 @@ export class AgyStateStore {
       this.#write(() => {
         const { user_version: version } = this.#db.prepare('PRAGMA user_version').get()
         const { application_id: app } = this.#db.prepare('PRAGMA application_id').get()
-        if (version === 1 && app === APP_ID) return
+        if (version === 2 && app === APP_ID) return
+        // A pre-existing binding alone cannot prove which persistence root
+        // owns it. Leave it unobserved until its host writes it again.
+        if (version === 1 && app === APP_ID) return this.#db.exec(SESSION_EVIDENCE)
         if (version || app || this.#db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
           throw new Error('Unrecognized AGY state database. No migration was performed.')
         }
@@ -231,24 +250,33 @@ export class AgyStateStore {
       // Publish new replay points in the same transaction that retires their
       // pending import. Older checkpoints and seeded branches remain pinned.
       for (const resource of retainHistory) this.#bind(id, resource, 'history')
+      this.#trackBinding(id)
       return decode({ revision, body })
     })
     this.#seen.set(id, result.revision)
+    this.#persistence?.changed(id)
     return result
   }
 
-  delete(id, { expectedRevision } = {}) {
+  delete(id, { expectedRevision, evidence, stillMissing } = {}) {
     const deleted = this.#write(() => {
+      if (evidence) {
+        this.#reapExitedProcesses()
+        if (!this.#db.prepare(`SELECT 1 FROM session_origins WHERE id=? AND source=? AND serial=?
+          AND artifact IS NOT NULL AND NOT EXISTS (SELECT 1 FROM session_mounts WHERE id=?)`)
+          .get(id, evidence.source, evidence.serial, id) || !stillMissing()) return false
+      }
       const row = this.#row(id)
       if (row?.body === null) return false
       if ((row?.revision ?? 0) !== (expectedRevision ?? this.#seen.get(id) ?? 0)) throw conflict()
       this.#db.prepare(`INSERT INTO sessions VALUES (?, 1, NULL) ON CONFLICT(id) DO UPDATE SET
         revision=revision+1, body=NULL`).run(id)
       this.#db.prepare('DELETE FROM history WHERE session=?').run(id)
+      this.#db.prepare('DELETE FROM session_origins WHERE id=?').run(id)
       const refs = this.#db.prepare('DELETE FROM bindings WHERE session=?').run(id)
       return Boolean(row || refs.changes)
     })
-    this.#seen.delete(id)
+    if (deleted) this.#seen.delete(id)
     return deleted
   }
 
@@ -281,7 +309,59 @@ export class AgyStateStore {
     this.#write(() => {
       if (this.#row(id)?.body === null) throw conflict()
       this.#bind(id, resource, scope)
+      this.#trackBinding(id)
     })
+    this.#persistence?.changed(id)
+  }
+
+  watchPersistence(observer) {
+    this.#persistence = observer
+    return () => {
+      if (this.#persistence !== observer) return
+      this.#persistence = undefined
+      if (this.#db.isOpen) this.#db.prepare('DELETE FROM session_mounts WHERE instance=?').run(this.#instance)
+    }
+  }
+
+  #trackBinding(id) {
+    // Invalidate any earlier stat result in the same transaction as the
+    // write. Two roots writing the same id make its provenance ambiguous.
+    const observed = this.#persistence?.origin(id)
+    if (!observed) {
+      this.#db.prepare('UPDATE session_origins SET source=NULL, artifact=NULL, serial=serial+1 WHERE id=?').run(id)
+      return
+    }
+    this.#db.prepare(`INSERT INTO session_origins (id, source, serial, createdAt) VALUES (?,?,1,?)
+      ON CONFLICT(id) DO UPDATE SET serial=serial+1, artifact=NULL,
+        source=CASE WHEN source=excluded.source AND
+          (createdAt IS NULL OR excluded.createdAt IS NULL OR createdAt=excluded.createdAt) THEN source END,
+        createdAt=coalesce(createdAt,excluded.createdAt)`).run(id, observed.source, observed.createdAt ?? null)
+  }
+
+  // An open DSH session need not have an ACP worker (e.g. a seeded branch).
+  // Separate instances in one process own distinct mounts, even for one id.
+  setMounted(id, active) {
+    this.#write(() => {
+      if (active) {
+        this.#db.prepare('INSERT OR IGNORE INTO session_mounts VALUES (?,?,?)').run(id, this.#instance, process.pid)
+        this.#db.prepare('UPDATE session_origins SET serial=serial+1 WHERE id=?').run(id)
+      } else {
+        this.#db.prepare('DELETE FROM session_mounts WHERE id=? AND instance=?').run(id, this.#instance)
+      }
+    })
+  }
+
+  persistenceChecks(source, id) {
+    return this.#db.prepare(`SELECT o.*, coalesce(s.revision,0) AS revision
+      FROM session_origins o LEFT JOIN sessions s USING(id)
+      WHERE o.source=? ${id === undefined ? '' : 'AND o.id=?'}`).all(source, ...(id === undefined ? [] : [id]))
+  }
+
+  confirmPublication({ id, source, serial }, createdAt, rootIdentity, artifact) {
+    return Boolean(this.#db.prepare(`UPDATE session_origins SET createdAt=?, rootIdentity=?, artifact=?, serial=serial+1
+      WHERE id=? AND source=? AND serial=? AND (createdAt IS NULL OR createdAt=?)
+      AND (rootIdentity IS NULL OR rootIdentity=?)`)
+      .run(createdAt, rootIdentity, artifact, id, source, serial, createdAt, rootIdentity).changes)
   }
 
   release(id, resource, { scope = 'native' } = {}) {
@@ -309,13 +389,14 @@ export class AgyStateStore {
   #reapExitedProcesses() {
     // A suspended or busy worker is not abandoned. Only a missing PID is proof
     // that this host process no longer owns a live lease or deletion claim.
-    const pids = this.#db.prepare(`SELECT pid FROM leases UNION SELECT collector AS pid FROM resources
+    const pids = this.#db.prepare(`SELECT pid FROM leases UNION SELECT pid FROM session_mounts UNION SELECT collector AS pid FROM resources
       WHERE collector IS NOT NULL`).all()
     for (const { pid } of pids) {
       if (pid === process.pid || pid <= 0) continue
       try { process.kill(pid, 0) } catch (error) {
         if (error.code !== 'ESRCH') continue
         this.#db.prepare('DELETE FROM leases WHERE pid=?').run(pid)
+        this.#db.prepare('DELETE FROM session_mounts WHERE pid=?').run(pid)
         this.#db.prepare('UPDATE resources SET collector=NULL WHERE collector=?').run(pid)
       }
     }
@@ -368,6 +449,9 @@ export class AgyStateStore {
     // Outstanding leases therefore survive until release or proven process exit.
     // In-flight filesystem callbacks still need to commit their claim results.
     this.#closing = true
-    if (!this.#collecting && this.#db.isOpen) this.#db.close()
+    if (!this.#collecting && this.#db.isOpen) {
+      this.#db.prepare('DELETE FROM session_mounts WHERE instance=?').run(this.#instance)
+      this.#db.close()
+    }
   }
 }

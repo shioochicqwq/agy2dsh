@@ -36,6 +36,13 @@ function runtime(t) {
   return { ...f, ctx, api, store, services, listeners, effects, config: normalizeConfig(config) }
 }
 
+// These worker fixtures have no physical DSH log. Test reference accounting
+// directly here. The real deletion trigger is covered with rc.2 JSONL.
+async function retireBindings(f, id) {
+  assert.equal(f.store.delete(id), true)
+  await collectConversations(f.store)
+}
+
 function native(f, { id = 'main', header, create = () => f.seed(), load, close } = {}) {
   const session = { id, header: { cwd: f.cwd, ...header }, snapshotEvents: () => [], deriveMessages: () => history, append() {} }
   return new AgyAcpAgent({ ctx: f.ctx, session, presetId: 'agy-native', stateStore: f.store, config: f.config,
@@ -138,7 +145,7 @@ test('Native preserves pre-existing user history and pins the whole committed ro
   await other._ensureConnected()
   await other.dispose()
   assert.equal(f.store.listResources('user')[0].owned, false)
-  await f.api.releaseDeletedSession('user')
+  await retireBindings(f, 'user')
   assert.ok(existsSync(f.file(user)))
 
   const parent = native(f)
@@ -156,13 +163,13 @@ test('Native preserves pre-existing user history and pins the whole committed ro
   await child.dispose()
   assert.ok(f.store.listResources('child').some(r => r.kind === 'fork' && r.nativeId === active))
   f.listeners.get('session/created')({ id: 'rewind', header: { parentSession: 'main', isSeeded: true } })
-  await f.api.releaseDeletedSession('main')
+  await retireBindings(f, 'main')
   assert.equal(existsSync(f.file(old)), false)
   assert.ok(existsSync(f.file(active)))
-  await f.api.releaseDeletedSession('child')
+  await retireBindings(f, 'child')
   assert.equal(existsSync(f.file(child.nativeId)), false)
   assert.ok(existsSync(f.file(active)))
-  await f.api.releaseDeletedSession('rewind')
+  await retireBindings(f, 'rewind')
   assert.equal(existsSync(f.file(active)), false)
 })
 
@@ -181,9 +188,9 @@ test('Bridge keeps replay points after disposal and through a regular rc.2 fork 
   const message = { role: 'assistant', source: { replayState: finish.replayState } }
   f.listeners.get('session/created')({ id: 'branch', header: { isSeeded: true }, deriveMessages: () => [],
     snapshotEvents: () => [{ type: 'assistant/message', data: { message } }] })
-  assert.equal(await f.api.releaseDeletedSession('main'), true)
+  await retireBindings(f, 'main')
   assert.ok(existsSync(path))
-  assert.equal(await f.api.releaseDeletedSession('branch'), true)
+  await retireBindings(f, 'branch')
   assert.equal(existsSync(path), false)
 })
 
@@ -317,7 +324,7 @@ test('Detach retires the exact agent host and teardown waits for in-flight dispo
   await assert.rejects(Array.fromAsync(adapter.stream(request)), /disposed/)
 })
 
-test('Explicit deletion requires a definite persistence miss, rechecks liveness and respects running jobs', async t => {
+test('An explicit request cannot delete unverified sessions and collection respects running jobs', async t => {
   const f = runtime(t)
   const id = f.seed()
   const resource = { nativeId: id, geminiDir: f.cwd, owned: true }
@@ -331,7 +338,7 @@ test('Explicit deletion requires a definite persistence miss, rechecks liveness 
   service.stat = async () => ({ revision: 2 })
   assert.equal(await release(), false)
   service.stat = async () => { throw new Error('storage unavailable') }
-  await assert.rejects(release(), /storage unavailable/)
+  assert.equal(await release(), false)
   service.stat = async () => { f.services.sessions.set('main', {}) }
   assert.equal(await release(), false)
   assert.ok(f.store.get('main'))
@@ -341,7 +348,8 @@ test('Explicit deletion requires a definite persistence miss, rechecks liveness 
   mkdirSync(dir, { recursive: true })
   const task = join(dir, 'one.json')
   writeFileSync(task, JSON.stringify({ status: 'running' }))
-  assert.equal(await release(), true)
+  assert.equal(await release(), false)
+  await retireBindings(f, 'main')
   assert.ok(existsSync(f.file(id)))
   writeFileSync(task, JSON.stringify({ status: 'completed' }))
   await f.effects[0]()

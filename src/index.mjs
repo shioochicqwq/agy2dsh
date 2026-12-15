@@ -16,7 +16,7 @@ import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
 import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId, isRetiredAgyPresetId } from './harness-groups.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
-import { collectConversations, releaseDeletedSession, retainReplayHistory } from './acp/conversation-lifetime.mjs'
+import { collectConversations, retainReplayHistory, watchSessionDeletion } from './acp/conversation-lifetime.mjs'
 import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
 import { COMPATIBLE_AGY, prepareRuntime } from './acp/compatible-runtime.mjs'
 import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
@@ -84,8 +84,12 @@ export function apply(ctx, rawConfig = {}) {
   }
   const current = () => normalizeConfig(readSettings(rawConfig))
   const stateStore = new AgyStateStore(current().stateFile)
+  const deletion = watchSessionDeletion(ctx, stateStore)
   ctx?.effect?.(() => async () => {
-    try { await collectConversations(stateStore) } finally { stateStore.close() }
+    try {
+      await deletion.stop()
+      await collectConversations(stateStore)
+    } finally { stateStore.close() }
   }, 'agy2dsh.stateStore')
   ctx?.on?.('session/created', session => {
     // Ordinary rc.2 forks omit parentSession. Their immutable event prefix
@@ -133,7 +137,7 @@ export function apply(ctx, rawConfig = {}) {
     get config() { return current() },
     prepareRuntime: prepare,
     stateStore,
-    releaseDeletedSession: id => releaseDeletedSession(ctx, stateStore, id),
+    releaseDeletedSession: deletion.release,
     observeContextWindow(model, size) {
       if (typeof model === 'string' && model && Number.isSafeInteger(size) && size > 0) observedContextWindows.set(model, size)
     },
