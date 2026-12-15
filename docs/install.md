@@ -4,7 +4,16 @@
 
 ## 安装
 
-1. 用运行 DSH 的用户完成 AGY 官方登录。已登录可跳过。需要登录时在该宿主终端运行 `agy acp --login`，按 Google 提示完成。
+1. 使用运行 DSH 的同一用户，在宿主终端运行 `agy acp --login`，并在本机浏览器中按 Google 提示完成授权。已登录可跳过。
+
+   如果 Windows PowerShell 找不到 `agy`，可直接从官方默认安装位置启动登录，无需修改 PATH。
+
+   ```powershell
+   & "$env:LOCALAPPDATA\agy\bin\agy.exe" acp --login
+   ```
+
+   如果自定义了安装位置，请将引号内的路径替换为 `agy.exe` 的实际绝对路径。
+
 2. 确认 DSH 中已有可用模型。模型仍在 DSH 中管理，无需把密钥填入 AGY 或本插件。
 3. 在 DSH **插件** 页添加收到的 `agy2dsh` 组合包并启用，按宿主提示完成加载。若使用 Web CLI，可直接安装收到的包，路径换为包在宿主上的实际位置。
 
