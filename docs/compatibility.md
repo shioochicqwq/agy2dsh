@@ -12,9 +12,9 @@
 | 其他平台 | Linux musl、ARM64、macOS、Android、Termux 与手机 PRoot 不在自动兼容运行环境的支持范围内。其他版本的 AGY 可以留在系统中使用 |
 | 客户端 | 本插件沿用 DSH 协议。Web、Desktop、[DSH Go Remote](research/dsh-go-remote.md) 和 [Go Local](research/dsh-go-local.md) 各有独立的界面与验收范围。RCM 还受其桥接和服务端目录策略约束 |
 
-插件在 `$DSH_HOME/agy2dsh/runtime/1.5.28/<平台>/` 下分别管理 `dsh` 和 `original` 运行副本。已校验的缓存可复用。首次准备优先复制匹配的本机原版。已安装的构建不匹配时，从 Google 固定的历史发行地址下载并核对 SHA-512，再校验原版及目标副本的 SHA-256 和版本。遇到不支持的平台、校验失败或无法执行时会报错，不会覆盖现有 AGY。
+插件在 `$DSH_HOME/agy2dsh/runtime/1.5.28/<平台>/` 下分别管理 `dsh-guarded` 和 `original` 运行副本。旧 `dsh` 缓存不覆盖。已校验的缓存可复用。首次准备优先复制匹配的本机原版。已安装的构建不匹配时，从 Google 固定的历史发行地址下载并核对 SHA-512，再校验原版及目标副本的 SHA-256 和版本。遇到不支持的平台、校验失败或无法执行时会报错，不会覆盖现有 AGY。
 
-「由 DSH 接管压缩」默认开启，仅在 `dsh` 副本中关闭原生自动检查点。**Windows 上修改后的副本不再具有有效的 Google 原始数字签名。** 关闭后新会话使用 `original` 中未修改的 1.5.28，允许原生自动压缩。两种模式均保留 DSH 的压缩能力。详见[设置与恢复](host-actions.md)。
+「由 DSH 接管压缩」默认开启。`dsh-guarded` 关闭自动检查点并在发送前拒绝未经检查点授权的前缀裁剪。旧的自定义路径和哈希需要清除或更新为[已核验的副本](retention-20261215.md)。**Windows 上修改后的副本不再具有有效的 Google 原始数字签名。** 该版仅在 Linux x64 运行验收，Windows x64 做了静态校验。关闭后新会话使用 `original` 中未修改的 1.5.28，允许原生自动压缩。两种模式均保留 DSH 的压缩能力。详见[设置与恢复](host-actions.md)。
 
 ## 预设与第三方接入
 
