@@ -16,7 +16,8 @@ import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
 import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId, isRetiredAgyPresetId } from './harness-groups.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
-import { inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
+import { collectConversations, releaseDeletedSession, retainReplayHistory } from './acp/conversation-lifetime.mjs'
+import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
 import { COMPATIBLE_AGY, prepareRuntime } from './acp/compatible-runtime.mjs'
 import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
 import { inspectAgyAuth, runNativeAgyLogin, formatLoginGuidance } from './acp/agy-auth.mjs'
@@ -83,7 +84,32 @@ export function apply(ctx, rawConfig = {}) {
   }
   const current = () => normalizeConfig(readSettings(rawConfig))
   const stateStore = new AgyStateStore(current().stateFile)
+  ctx?.effect?.(() => async () => {
+    try { await collectConversations(stateStore) } finally { stateStore.close() }
+  }, 'agy2dsh.stateStore')
+  ctx?.on?.('session/created', session => {
+    // Ordinary rc.2 forks omit parentSession. Their immutable event prefix
+    // can still contain replay points hidden by the current surface.
+    if (!session.header?.isSeeded) return
+    const { geminiDir, appDataDir } = current().acp
+    const profile = { geminiDir: geminiDir || defaultGeminiDir(), appDataDir }
+    // A named rewind can outlive its source before opening its first worker.
+    const parent = session.header.parentSession
+    const checkpoint = parent && stateStore.get(parent)?.nativeCheckpoint
+    if (checkpoint?.conversationId) stateStore.retain(session.id, {
+      ...profile, appDataDir: checkpoint.appDataDir ?? appDataDir, nativeId: checkpoint.conversationId, kind: 'fork',
+    }, { scope: 'branch' })
+    const messages = session.snapshotEvents?.().filter(e => e.type === 'assistant/message').map(e => e.data.message)
+    retainReplayHistory(stateStore, session.id, messages ?? session.deriveMessages?.(), profile)
+  }, { global: true })
   const observedContextWindows = new Map()
+  let modelCatalog
+  function refreshModels() {
+    observedContextWindows.clear()
+    modelCatalog?.invalidateCache()
+    try { ctx?.emit?.('llm/models-updated', AGY_PROVIDER_ID) } catch { /* an observer cannot undo login */ }
+  }
+  ctx?.on?.('loader/volatile-update', refreshModels)
   let runtime = { state: 'pending', version: COMPATIBLE_AGY, intercept: current().compactor.interceptNativeAutoCheckpoint }
   async function prepare() {
     const { acp, compactor } = current()
@@ -107,10 +133,19 @@ export function apply(ctx, rawConfig = {}) {
     get config() { return current() },
     prepareRuntime: prepare,
     stateStore,
+    releaseDeletedSession: id => releaseDeletedSession(ctx, stateStore, id),
     observeContextWindow(model, size) {
       if (typeof model === 'string' && model && Number.isSafeInteger(size) && size > 0) observedContextWindows.set(model, size)
     },
     contextWindowForModel(model) { return observedContextWindows.get(model) },
+    clearContextWindows() { observedContextWindows.clear() },
+    bindModelCatalog(adapter) {
+      modelCatalog = adapter
+      return () => { if (modelCatalog === adapter) modelCatalog = undefined }
+    },
+    catalogStatus: () => modelCatalog?.catalogStatus() ?? { source: 'idle', count: 0, observed: 0, estimated: 0, lastCall: 'unknown' },
+    reportModelOutcome(model, reason) { modelCatalog?.reportModelOutcome(model, reason) },
+    refreshModels,
     groups: HARNESS_GROUPS,
     dshNativeModes: DSH_NATIVE_MODES,
     presets: ALL_PRESETS,
@@ -123,6 +158,7 @@ export function apply(ctx, rawConfig = {}) {
       return {
         version: AGY2DSH_VERSION,
         runtime,
+        catalog: api.catalogStatus(),
         dshPinnedVersion: DSH_PINNED_VERSION,
         defaultPreset: config.defaultPreset,
         permission: config.permission,
@@ -132,7 +168,7 @@ export function apply(ctx, rawConfig = {}) {
           upstream: UPSTREAM_DSH_GO,
           runtimeCheck: inspectDshGoCompatibility(ctx),
         },
-        trackedSessions: stateStore.list().length,
+        trackedSessions: stateStore.count(),
       }
     },
   }
@@ -150,16 +186,20 @@ export function apply(ctx, rawConfig = {}) {
       // lookups must not download binaries or change a user's AGY files.
       const warm = () => void prepare().catch(error => wire.get('logger')?.warn?.(`agy2dsh: ${error.message}`))
       warm()
-      const handle = createHostActionHandler(current, { runtimeStatus: () => {
-        const intercept = current().compactor.interceptNativeAutoCheckpoint
-        if (runtime.intercept !== intercept || runtime.state === 'missing' || runtime.state === 'error') {
-          const last = runtime
-          runtime = { state: 'pending', version: COMPATIBLE_AGY, intercept }
-          warm()
-          if (last.intercept === intercept) return last
-        }
-        return runtime
-      } })
+      const handle = createHostActionHandler(current, {
+        catalogStatus: api.catalogStatus,
+        refreshModels,
+        runtimeStatus: () => {
+          const intercept = current().compactor.interceptNativeAutoCheckpoint
+          if (runtime.intercept !== intercept || runtime.state === 'missing' || runtime.state === 'error') {
+            const last = runtime
+            runtime = { state: 'pending', version: COMPATIBLE_AGY, intercept }
+            warm()
+            if (last.intercept === intercept) return last
+          }
+          return runtime
+        },
+      })
       wire.connection.fetch.register({
         path: HOST_ACTION_PATH,
         methods: ['POST'],

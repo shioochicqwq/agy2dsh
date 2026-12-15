@@ -12,10 +12,11 @@ import { openAgyAcp } from '../../src/acp/agy-acp.mjs'
 import { conversationStorePath } from '../../src/acp/conversation-store.mjs'
 import { AgyStateStore } from '../../src/acp/state-store.mjs'
 import { planTurn, transcriptDigest } from '../../src/acp/reconcile.mjs'
+import { stepMarker } from '../../src/acp/step-chunks.mjs'
 import { AgyAcpAgent } from '../../src/dsh-plugin/acp-agent.mjs'
 import { normalizeConfig } from '../../src/config.mjs'
 
-const [binary, fixture, output] = process.argv.slice(2).map(p => resolve(p))
+const [binary, fixture, output] = process.argv.slice(2).map(p => p === '-' ? p : resolve(p))
 const root = mkdtempSync(join(output, 'bridge-'))
 const cwd = join(root, 'workspace')
 const geminiDir = join(root, '.gemini')
@@ -23,7 +24,7 @@ mkdirSync(cwd)
 mkdirSync(join(geminiDir, 'antigravity-cli'), { recursive: true })
 writeFileSync(join(geminiDir, 'antigravity-cli/settings.json'), '{"modelProvider":"gemini"}')
 const server = spawn('/usr/bin/python3', [fileURLToPath(new URL('./agy-loopback-gemini.py', import.meta.url)),
-  '--save-contents', root], { env: { HOME: root, PATH: '/usr/bin:/bin' }, stdio: ['ignore', 'pipe', 'inherit'] })
+  '--save-contents', root, '--max-requests', '24'], { env: { HOME: root, PATH: '/usr/bin:/bin' }, stdio: ['ignore', 'pipe', 'inherit'] })
 const lines = createInterface({ input: server.stdout })
 const hash = s => createHash('sha256').update(s).digest('hex')
 const log = data => console.log(JSON.stringify(data))
@@ -33,8 +34,55 @@ const count = () => readdirSync(root).filter(name => name.startsWith('contents-'
 const stateFile = join(root, 'state.json')
 let stateStore = new AgyStateStore(stateFile)
 const opts = { provider: 'antigravity-acp', model: 'gemini-4-neon', reasoningEffort: 'low', sessionId: 'fixture', system: 'SQLITE_BRIDGE_PERSONA' }
-const { messages } = JSON.parse(readFileSync(fixture))
+// Pass '-' for a self-contained synthetic run independent of research archives.
+const messages = fixture === '-' ? Array.from({ length: 8 }, (_, i) => ({
+  role: i % 2 ? 'assistant' : 'user',
+  content: `<<<IMPORT_${i}_HEAD>>>` + '汉a'.repeat(6200) + `<<<IMPORT_${i}_MID>>>` + 'b'.repeat(26000) + `<<<IMPORT_${i}_END>>>`,
+})) : JSON.parse(readFileSync(fixture)).messages
 const check = { role: 'user', content: 'CHECK_SQLITE_PRODUCT' }
+
+function assertWire(n, id, bodies, input) {
+  const store = conversationStorePath(geminiDir, id)
+  const receipt = JSON.parse(readFileSync(`${store}.checkpoints`, 'utf8').split('\n')[0])
+  const contents = read(n)
+  const records = contents.flatMap(({ role, parts }) => parts.map(part => ({ role, part,
+    text: part.text ?? part.functionResponse?.response?.output ?? part.functionResponse?.response?.error ?? '' })))
+  assert.ok(!records.some(r => r.text.includes('<truncated ')))
+  assert.equal(receipt.projection.version, 1)
+  assert.equal(receipt.projection.groups.length, bodies.length)
+  for (const [i, group] of receipt.projection.groups.entries()) {
+    if (input) {
+      assert.equal(group.role, input[group.messageIndex].role)
+      assert.equal(Boolean(group.parts.at(-1).dispatch), group.messageIndex === input.length - 1)
+    }
+    const buffers = []
+    let previous = -1
+    for (const { partIndex, sha256, bytes, stepSha256 } of group.parts) {
+      const marker = stepMarker({ ...group, partIndex })
+      const pos = records.findIndex(r => r.text.includes(marker))
+      assert.ok(pos > previous && pos === records.findLastIndex(r => r.text.includes(marker)), `missing or duplicate part ${partIndex}`)
+      previous = pos
+      const { part, text, role } = records[pos]
+      if (group.role === 'tool' && !partIndex) {
+        assert.equal(part.functionResponse.id, group.callId)
+        assert.ok(group.isError ? part.functionResponse.response.error : part.functionResponse.response.output)
+      } else {
+        assert.ok(part.text && !part.functionCall && !part.functionResponse)
+        assert.equal(role, ['assistant', 'tool'].includes(group.role) ? 'model' : 'user')
+      }
+      const payload = role === 'user' ? text.slice('<USER_REQUEST>\n'.length, text.indexOf('\n</USER_REQUEST>'))
+        : text.slice(text.indexOf(marker))
+      assert.equal(hash(payload), stepSha256)
+      const body = Buffer.from(payload.slice(payload.indexOf(marker) + marker.length)).subarray(0, bytes)
+      assert.equal(hash(body), sha256)
+      buffers.push(body)
+    }
+    assert.equal(hash(Buffer.concat(buffers)), hash(bodies[i]))
+    assert.equal(hash(bodies[i]), group.sha256)
+  }
+  log({ verifiedWire: n, groups: receipt.projection.groups.map(g => ({ role: g.role, bytes: g.bytes,
+    parts: g.partCount, dispatch: Boolean(g.parts.at(-1).dispatch), sha256: g.sha256 })) })
+}
 let host
 try {
   const endpoint = await new Promise(resolve => lines.once('line', resolve))
@@ -74,8 +122,8 @@ try {
   // Stop after a fully configured session/load, before any session/prompt.
   const cancel = new AbortController()
   const save = stateStore.set.bind(stateStore)
-  stateStore.set = (key, value) => {
-    const record = save(key, value)
+  stateStore.set = (key, value, options) => {
+    const record = save(key, value, options)
     if (value.bridgeImport) cancel.abort()
     return record
   }
@@ -146,10 +194,11 @@ try {
     assert.equal(read(4)[i].role, 'user')
     assert.ok(read(4)[i].parts.some(p => p.text?.includes(m.content)))
   }
-  const rejected = await Array.fromAsync(host.stream({ ...opts, messages: [{ role: 'user', content: 'x'.repeat(300000) }, check] }, { cwd }))
-  assert.equal(rejected.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  const rejected = await Array.fromAsync(host.stream({ ...opts, messages: [{ role: 'assistant',
+    content: [call('oversize', 'read_file', { path: 'x'.repeat(190001) })] }, result('oversize', 'done'), check] }, { cwd }))
+  assert.equal(rejected.at(-1).reason.failure.code, 'AGY_STEP_TOO_LARGE')
   assert.equal(count(), 4)
-  log({ consecutiveUsers: pair.map(m => Buffer.byteLength(m.content)), oversizedRejectedBeforeDispatch: true })
+  log({ consecutiveUsers: pair.map(m => Buffer.byteLength(m.content)), oversizedArgumentsRejectedBeforeDispatch: true })
   await run([check])
   const agent = n => JSON.parse(readFileSync(join(root, `agent-${n}.json`)))
   const reference = Array.from({ length: count() - 4 }, (_, i) => agent(i + 5)).find(a => a.tools.length)
@@ -159,6 +208,38 @@ try {
     assert.ok(JSON.stringify(agent(n).system).includes(opts.system))
   }
   log({ bridge: true, initializedWithoutRequests: true, bridgeTools: reference.tools, persona: true, referenceRequests: count() - 4 })
+  const fresh = '汉😀abc'.repeat(30000)
+  assert.equal(Buffer.byteLength(fresh), 300000)
+  const many = '😀漢xyz'.repeat(52500)
+  const nearLimit = '  先'.repeat(75900) + ' \r\n'
+  const update = ' update 😀\n'.repeat(17200)
+  const reply = 'toolA:😀漢'.repeat(10600)
+  const failed = 'toolB:失败'.repeat(10600)
+  const assistant = '答复😀123'.repeat(17000)
+  const bigArgs = { ...args, data: 'λ'.repeat(33000) }
+  for (const [input, bodies] of [
+    [[{ role: 'user', content: fresh }], [fresh]],
+    [[{ role: 'user', content: many }, check], [many]],
+    [[{ role: 'user', content: nearLimit }], [nearLimit]],
+    [[{ role: 'user', content: 'history' }, { role: 'system', content: update },
+      { role: 'developer', content: update }, check], [update, update]],
+    [[{ role: 'user', content: 'history' }, { role: 'system', content: update }], [update]],
+    [[{ role: 'user', content: 'history' }, { role: 'developer', content: update }], [update]],
+    [[{ role: 'user', content: 'read-history' }, { role: 'assistant', content: [{ type: 'text', text: assistant },
+      call('b', 'read_file', bigArgs), call('c', 'search_files', {})] }, result('b', reply), result('c', failed, true), check],
+    [assistant, reply, failed]],
+  ]) {
+    const before = count()
+    await run(input)
+    assert.equal(count(), before + 1)
+    assertWire(count(), host.conversationId, bodies, input)
+  }
+  const wire = read(count()).flatMap(c => c.parts)
+  const historical = wire.flatMap(p => p.functionCall ?? [])
+  assert.deepEqual(historical.map(c => c.id), ['b', 'c'])
+  assert.deepEqual(historical[0].args, bigArgs)
+  assert.deepEqual(wire.flatMap(p => p.functionResponse?.id ?? []), ['b', 'c'])
+  assert.equal(wire.find(p => p.functionResponse?.id === 'b').functionResponse.parts[0].inlineData.data, png)
   await host.dispose()
   // Use the same source bytes through the other production ACP entry. Stop the
   // worker between compaction rebind and the first new user input.
@@ -191,6 +272,14 @@ try {
   assert.ok(host.nativeCheckpoint?.checkpoint.generations === 1)
   log({ ok: true, native: true, beforePrompt: candidate, afterReload: host.nativeId, requests: count() - previous,
     nativeTools: agent(count()).tools.length, checkpoint: host.nativeCheckpoint.checkpoint })
+  const nativeBefore = count()
+  host.send(fresh)
+  await host.whenIdle()
+  assert.equal(events.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
+  assert.deepEqual(events.filter(e => e.type === 'user/message').map(e => hash(e.data.content[0].text)),
+    [hash(check.content), hash(fresh)])
+  assert.equal(count(), nativeBefore + 1)
+  assertWire(count(), host.nativeId, [fresh])
 } finally {
   await host?.dispose()
   server.kill()

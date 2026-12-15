@@ -38,8 +38,15 @@ export async function verifyWebSettings({rpc,httpRequest,base,authCookie}) {
   assert.equal((await write(setPair, restored.revision)).result?.ok, true)
   const configured = await read()
   for (const [key, value] of Object.entries(pair)) assert.equal(configured.value.compactor[key], value)
+  const enabled = ['compactor', 'fallbackEnabled']
+  assert.equal(configured.value.compactor.fallbackEnabled, true)
+  assert.equal((await write([{ op: 'set', path: enabled, value: false }], configured.revision)).result?.ok, true)
+  const off = await read()
+  assert.equal(off.value.compactor.fallbackEnabled, false)
+  for (const [key, value] of Object.entries(pair)) assert.equal(off.value.compactor[key], value)
   const unsetPair = setPair.map(({ path }) => ({ op: 'unset', path }))
-  assert.equal((await write(unsetPair, configured.revision)).result?.ok, true)
+  assert.equal((await write([...unsetPair, { op: 'unset', path: enabled }], off.revision)).result?.ok, true)
   const cleared = await read()
+  assert.equal(cleared.value.compactor.fallbackEnabled, true)
   for (const key of Object.keys(pair)) assert.equal(cleared.value.compactor[key], restored.value.compactor[key])
 }

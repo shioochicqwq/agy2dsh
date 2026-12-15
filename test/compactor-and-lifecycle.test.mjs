@@ -387,7 +387,8 @@ for (const outcome of ['commit', 'save-failed', 'no-system-append', 'pruning-onl
       assert.equal(recovered.length, replayFailed ? 3 : 2)
       assert.equal(recovered.at(-1).params.sessionId, 'recovered')
       const replay = recovered.at(-1).params.prompt.map(block => block.text)
-      assert.equal(replay.filter(text => text === 'Actual next request').length, 1)
+      assert.equal(replay.filter(text => text === 'Actual next request').length, replayFailed ? 1 : 0,
+        'only a request already admitted and dispatched belongs in replay history')
       assert.equal(replay.filter(text => text === 'DSH summary').length, 1)
       assert.equal(replay.at(-1), 'Retry after repair')
       assert.equal(engineCalls, 2, 'only the post-turn check runs on recovery')

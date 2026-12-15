@@ -37,6 +37,7 @@ import {
 import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-pressure-hint.mjs'
 import { nodeRuntimeEnv } from '../node-runtime.mjs'
 import {
+  beforeSessionCreation,
   conversationStorePath,
   deleteConversation,
   forkConversation,
@@ -44,7 +45,10 @@ import {
   readConversationCheckpoint,
   verifyImport,
 } from './conversation-store.mjs'
+import { collectConversations, retainReplayHistory } from './conversation-lifetime.mjs'
 import { checkStepBudget, prepareHistory, supportsImport } from './native-history.mjs'
+import { projectPrompt, promptText } from './prompt-projection.mjs'
+import { stepByteLimit } from './step-chunks.mjs'
 import { McpBridge, mcpSchemaResourceUri } from './mcp-bridge.mjs'
 import {
   describeToolArguments,
@@ -57,6 +61,7 @@ import {
   replayPrompt,
   splitSystemAndConversation,
   stableStringify,
+  toAcpContentBlocks,
   toolResultDelivery,
   transcriptDigest,
   validateToolArgs,
@@ -358,6 +363,8 @@ export function classifyDshFailure(error, { geminiDir } = {}) {
   if (error instanceof AgyApiError) return { code: error.code, status: error.status, message: error.message }
   const message = error instanceof Error ? error.message : String(error ?? 'Antigravity CLI error')
   const code = error?.dshCode || error?.code
+  if (code === 'AGY_STEP_TOO_LARGE') return { code, message, details: error.details }
+  if (code === 'AGY_STATE_CONFLICT' || code === 'AGY_STATE_MIGRATION') return { code, message }
   if (code === 'RATE_LIMIT' || /rate limit|RESOURCE_EXHAUSTED|\b429\b/i.test(message)) {
     const isQuota = /quota reached|insufficient quota|quota exhausted/i.test(message)
     return {
@@ -819,6 +826,9 @@ export class AgyBridgeHost {
   #appDataDir
   #options
   #ownedConversations = new Set()
+  #retained = new Set()
+  #stateRevision
+  #exitFailed = false
   #exits = new Set()
   #process = undefined
   #conversation = undefined
@@ -978,6 +988,16 @@ export class AgyBridgeHost {
     try {
       if (options.signal?.aborted) onAbort()
       step.controller.signal.throwIfAborted()
+      if (options.sessionId && !options.purpose && this.#options.stateStore) {
+        step.sessionId = options.sessionId
+        step.saved = this.#options.stateStore.get(step.sessionId)
+        const revision = step.saved?.revision ?? 0
+        this.#stateRevision ??= revision
+        if (this.#stateRevision !== revision) {
+          throw Object.assign(new Error('AGY session changed. Reopen the session before retrying.'), { code: 'AGY_STATE_CONFLICT' })
+        }
+        retainReplayHistory(this.#options.stateStore, step.sessionId, messages, this.#profile(), this.#retained)
+      }
 
       const progressiveMode = this.#options.progressiveDisclosure
       const { eagerTools, lazyTools, allTools } = partitionMcpTools(options.tools, {
@@ -1059,10 +1079,33 @@ export class AgyBridgeHost {
         plan = planTurn(messages, undefined)
       }
 
-      let replay, history
+      let replay, history, resumedInput, resultBlocks
       const prepare = async () => {
-        if (this.#process?.canImport && plan.kind === 'resume' && !plan.toolResult && plan.input.length > 1) {
-          plan = { kind: 'fresh', replay: messages }
+        if (this.#process?.canImport && plan.kind === 'resume') {
+          // Never split a live MCP response into multiple executions. Import
+          // the complete call/result pair and all but the last user part
+          // before dispatch, while the old parked request can still be kept.
+          const result = plan.toolResult
+          if (result) resultBlocks = await this.#setup(toAcpContentBlocks(result.content, resolveImage))
+          const tail = await this.#setup(Promise.all(plan.input.map(async m =>
+            projectPrompt(await toAcpContentBlocks(m.content, resolveImage), m.id, 0, m.role))))
+          const oversized = result && Buffer.byteLength(promptText(resultBlocks)) > stepByteLimit('tool')
+          const budget = stepByteLimit('user')
+          // A detached result may arrive with a larger envelope than a live
+          // reply. Use the actual envelope rather than a guessed allowance.
+          const late = result && !oversized ? await lateToolResultPrompt(result, { allMessages: messages, resultBlocks }) : []
+          const prompts = tail.map(item => item.prompt)
+          if (oversized || plan.input.length > 1 || tail[0]?.promptParts || Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget) {
+            plan = { kind: 'fresh', replay: messages }
+          } else resumedInput = prompts
+        }
+        if (!this.#process?.canImport) {
+          const items = plan.kind === 'resume' ? [...(plan.toolResult ? [plan.toolResult] : []), ...plan.input] : plan.replay
+          for (const msg of items) {
+            const body = typeof msg.content === 'string' ? msg.content : (msg.content ?? []).map(b =>
+              b?.type === 'tool-call' ? b.arguments : b?.text ?? '').join('')
+            checkStepBudget(msg.role, body, { messageId: msg.id, reason: 'unsupported-worker' })
+          }
         }
         if (plan.kind === 'resume') return
         if (!this.#process?.canImport) {
@@ -1074,10 +1117,22 @@ export class AgyBridgeHost {
         if (plan.kind === 'restore' && (plan.replay.length !== 1 || !isInputMessage(plan.replay[0]))) {
           plan = { kind: 'fresh', replay: messages }
         }
-        const split = projectionBoundary(plan.replay)
-        if (split.history.length) history = await this.#setup(prepareHistory(split.history, resolveImage))
-        replay = await this.#setup(inputBlocks(split.input[0], resolveImage))
-        checkStepBudget('user', replay.map(p => p.text ?? '').join(''))
+        let split = projectionBoundary(plan.replay)
+        const input = split.input[0]
+        const projection = projectPrompt(await this.#setup(toAcpContentBlocks(input.content, resolveImage)), input.id, 0, input.role)
+        if (projection.promptParts && plan.kind === 'restore') {
+          // A checkpoint fork is a completed conversation. Never append an
+          // ungenerated prefix to it. Rebuild from the authoritative surface.
+          plan = { kind: 'fresh', replay: messages }
+          split = projectionBoundary(messages)
+        }
+        if (split.history.length || projection.promptParts) {
+          history = await this.#setup(prepareHistory(split.history, resolveImage, {
+            promptParts: projection.promptParts, promptRole: input.role, promptMessage: input,
+          }))
+        }
+        replay = projection.prompt
+        checkStepBudget('user', promptText(replay))
       }
       // Preserve an already parked ACP handoff if validation fails. A new
       // process advertises its exact storage capability during initialize.
@@ -1118,7 +1173,10 @@ export class AgyBridgeHost {
         }
       } else if (plan.kind === 'restore') {
         let forkId
+        let release
+        const fresh = beforeSessionCreation(this.#profile())
         try {
+          release = this.#options.stateStore?.lease?.({ ...this.#profile(), nativeId: plan.conversationId, kind: 'fork' })
           forkId = this.#options.forkStore(
             this.#geminiDir,
             plan.conversationId,
@@ -1129,9 +1187,9 @@ export class AgyBridgeHost {
           )
         } catch {
           /* checkpoint unavailable or stale; fall back to clean transcript replay */
-        }
-        if (forkId) {
-          this.#ownedConversations.add(forkId)
+        } finally { release?.() }
+        if (forkId && forkId !== plan.conversationId) {
+          this.#trackConversation(forkId, fresh(forkId))
           loadId = forkId
         } else {
           plan = { kind: 'fresh', replay: [...messages] }
@@ -1156,39 +1214,39 @@ export class AgyBridgeHost {
       if (plan.kind === 'fresh' && history) {
         const context = { geminiDir: this.#geminiDir, appDataDir: this.#appDataDir, cwd,
           binding: { provider: options.provider, model: options.model, effort: options.reasoningEffort, systemKey, toolsKey } }
-        const state = options.sessionId && !options.purpose ? this.#options.stateStore : undefined
-        const saved = state?.get(options.sessionId)?.bridgeImport
+        const saved = step.saved?.bridgeImport
         let receipt
         if (saved?.digest === history.digest) {
-          try { receipt = verifyImport(context, saved, history.digest) } catch { /* reproject from DSH */ }
+          try { receipt = verifyImport(context, saved, history.digest, history.projectionDigest) } catch { /* reproject from DSH */ }
         }
         const agy = this.#requireProcess()
         const meta = systemMeta(effectiveSystem)
         receipt ??= await this.#setup(createImport({ ...context, agent: BRIDGE_AGENT_NAME }, history, {
           create: () => agy.connection.newSession({ cwd, mcpServers: agy.sessionMcpServers, ...(meta ? { _meta: meta } : {}) }),
           close: sessionId => agy.connection.closeSession({ sessionId }), currentId: this.#conversation?.id, signal: step.controller.signal,
+          track: this.#options.stateStore?.lease ? id => this.#trackConversation(id, true, agy) : undefined,
+          release: this.#options.stateStore?.lease ? id => this.#releaseConversation(agy, id) : undefined,
         }))
         const id = receipt.conversationId
-        this.#ownedConversations.add(id)
+        this.#trackConversation(id, id !== saved?.conversationId, agy)
         const previous = this.#conversation
         try {
           const candidate = await this.#setup(this.#loadConversation(id, effectiveSystem, systemKey, cwd, true))
           await this.#setup(this.#configure(options.model, options.reasoningEffort, candidate))
           step.controller.signal.throwIfAborted()
-          state?.set(options.sessionId, { bridgeImport: receipt })
+          // A restart can reuse only the exact zero-generation fingerprint.
+          this.#saveState(step, receipt)
           step.controller.signal.throwIfAborted()
           await this.#setup(this.#unloadConversation())
           this.#conversation = candidate
           this.#contextTokens = 0
-          // A restart can reuse only the exact zero-generation fingerprint.
-          // Any partial writes force a new projection from the DSH surface.
-          step.imported = { state, sessionId: options.sessionId, id }
         } catch (error) {
           this.#conversation = previous
           try {
             await this.#requireProcess().connection.closeSession({ sessionId: id })
-            if (saved?.conversationId !== id && state?.get(options.sessionId)?.bridgeImport?.conversationId !== id) {
+            if (!this.#options.stateStore && saved?.conversationId !== id) {
               await this.#options.deleteStore(this.#geminiDir, id, this.#appDataDir)
+              this.#ownedConversations.delete(id)
             }
           } catch { /* never delete a candidate still open in AGY */ }
           throw error
@@ -1197,16 +1255,19 @@ export class AgyBridgeHost {
         const proc = this.#requireProcess()
         const previous = this.#conversation
         const meta = systemMeta(effectiveSystem)
-        const created = await this.#setup(
-          proc.connection.newSession({
-            cwd,
-            mcpServers: proc.sessionMcpServers ?? [],
-            ...(meta ? { _meta: meta } : {}),
-          }),
-        )
+        const fresh = beforeSessionCreation(this.#profile())
+        // setup may reject on cancellation before session/new resolves. Always
+        // account for a late session ID against the worker that created it.
+        const create = async () => {
+          const result = await proc.connection.newSession({ cwd, mcpServers: proc.sessionMcpServers ?? [],
+            ...(meta ? { _meta: meta } : {}) })
+          const id = result?.sessionId
+          if (!id || id === previous?.id) throw new Error('Antigravity CLI session/new returned no distinct sessionId')
+          this.#trackConversation(id, fresh(id), proc)
+          return result
+        }
+        const created = await this.#setup(create())
         const sid = created?.sessionId
-        if (!sid || sid === previous?.id) throw new Error('Antigravity CLI session/new returned no distinct sessionId')
-        this.#ownedConversations.add(sid)
         const candidate = {
           id: sid,
           systemKey,
@@ -1238,12 +1299,12 @@ export class AgyBridgeHost {
         pending?.expiry.cancel()
         // Image resolution may outlive cancellation. Race only the read, never
         // the side effect that dispatches the continuation or settles MCP.
-        const resultOptions = { allMessages: messages, resolveImage }
+        const resultOptions = { allMessages: messages, resolveImage, resultBlocks }
         const delivery = plan.toolResult ? await Promise.race([
           detached ? lateToolResultPrompt(plan.toolResult, resultOptions) : toolResultDelivery(plan.toolResult, resultOptions),
           step.interrupted.promise,
         ]) : undefined
-        const tailBlocks = await Promise.race([
+        const tailBlocks = resumedInput ?? await Promise.race([
           Promise.all(plan.input.map(m => inputBlocks(m, resolveImage))), step.interrupted.promise,
         ])
         step.controller.signal.throwIfAborted()
@@ -1284,12 +1345,6 @@ export class AgyBridgeHost {
       }
 
       await step.done.promise
-      if (step.imported) {
-        const { state, sessionId, id } = step.imported
-        if (state?.get(sessionId)?.bridgeImport?.conversationId === id) {
-          try { state.set(sessionId, { bridgeImport: null }) } catch (error) { this.#reportCheckpointError(error, id) }
-        }
-      }
     } catch (err) {
       // Failed replay preflight does not retire an otherwise parked prompt.
       // Its normal hold-limit and explicit abort/disposal still apply.
@@ -1299,6 +1354,55 @@ export class AgyBridgeHost {
       options.signal?.removeEventListener('abort', onAbort)
       if (this.#step === step) this.#step = undefined
       this.#armIdleStop()
+    }
+  }
+
+  #profile() {
+    return { geminiDir: this.#geminiDir, appDataDir: this.#appDataDir }
+  }
+
+  #trackConversation(nativeId, owned = false, agy = this.#requireProcess()) {
+    const store = this.#options.stateStore
+    if (!store?.lease) {
+      if (owned) this.#ownedConversations.add(nativeId)
+      return
+    }
+    const { leases } = agy
+    if (!leases.has(nativeId)) leases.set(nativeId, store.lease({ ...this.#profile(), nativeId, owned, kind: 'bridge' }))
+    if (agy.closed) {
+      void this.#releaseConversation(agy, nativeId).catch(error => this.#reportCheckpointError(error, nativeId))
+      throw new Error('Antigravity CLI exited before opening the conversation')
+    }
+  }
+
+  async #releaseConversation(agy, nativeId) {
+    if (!agy.leases.has(nativeId)) return
+    agy.leases.get(nativeId)()
+    agy.leases.delete(nativeId)
+    await collectConversations(this.#options.stateStore, this.#options.deleteStore)
+  }
+
+  #saveState(step, receipt, checkpointId) {
+    if (!step.sessionId) return
+    const resources = receipt ? [{ ...this.#profile(), nativeId: receipt.conversationId, kind: 'candidate' }] : []
+    const record = this.#options.stateStore.set(step.sessionId, { bridgeImport: receipt }, {
+      expectedRevision: this.#stateRevision, scope: 'bridge', resources,
+      retainHistory: checkpointId ? [{ ...this.#profile(), nativeId: checkpointId, kind: 'checkpoint' }] : [],
+    })
+    this.#stateRevision = record?.revision ?? this.#stateRevision
+  }
+
+  // Clearing the pending receipt and publishing its replay point must be one
+  // CAS, including when a parked tool call ends the step.
+  #retainReply(step, nativeId) {
+    if (!step.sessionId) return true
+    try {
+      this.#saveState(step, null, nativeId)
+      this.#retained.add(nativeId)
+      return true
+    } catch (error) {
+      this.#fail(error)
+      return false
     }
   }
 
@@ -1318,9 +1422,10 @@ export class AgyBridgeHost {
         this.#options.schedule,
       )
     } catch {
-      /* ignore exit timeout on teardown */
+      // Keep every outstanding lease. A later confirmed exit will release it.
+      return
     }
-    if (deleteOwned) {
+    if (deleteOwned && !this.#exitFailed && !this.#options.stateStore) {
       await Promise.allSettled(
         [...this.#ownedConversations].map((id) =>
           this.#options.deleteStore(this.#geminiDir, id, this.#appDataDir),
@@ -1412,6 +1517,7 @@ export class AgyBridgeHost {
     const agy = {
       connection: transport.connection,
       exited: transport.exited,
+      leases: new Map(),
       close: () => transport.close(),
       pid: transport.pid,
       mcpChannelMode: transport.mcpChannelMode ?? 'dual',
@@ -1430,17 +1536,21 @@ export class AgyBridgeHost {
     }
     this.#process = agy
     this.#processStarts += 1
-    this.#exits.add(transport.exited)
-    void transport.exited.then(
+    const cleanup = transport.exited.then(
       (code) => {
-        this.#exits.delete(transport.exited)
+        agy.closed = true
         if (this.#process === agy) this.#fail(new Error(`Antigravity CLI exited with code ${code}`))
+        for (const release of agy.leases.values()) release()
+        agy.leases.clear()
+        return collectConversations(this.#options.stateStore, this.#options.deleteStore)
       },
       () => {
-        this.#exits.delete(transport.exited)
+        this.#exitFailed = true
         if (this.#process === agy) this.#fail(new Error('Antigravity CLI process exit failed'))
       },
-    )
+    ).catch(error => this.#reportCheckpointError(error, this.#conversation?.id))
+    this.#exits.add(cleanup)
+    void cleanup.finally(() => this.#exits.delete(cleanup))
     const hello = await this.#setup(
       agy.connection.initialize({
         protocolVersion: 1,
@@ -1479,7 +1589,11 @@ export class AgyBridgeHost {
   async #unloadConversation() {
     const conv = this.#conversation
     if (conv?.loaded) {
-      await this.#requireProcess().connection.closeSession({ sessionId: conv.id }).catch(() => {})
+      const agy = this.#requireProcess()
+      try {
+        await agy.connection.closeSession({ sessionId: conv.id })
+        await this.#releaseConversation(agy, conv.id)
+      } catch { /* an unconfirmed close remains leased until process exit */ }
       conv.loaded = false
     }
   }
@@ -1488,6 +1602,7 @@ export class AgyBridgeHost {
     conversationStorePath(this.#geminiDir, id, this.#appDataDir)
     const agy = this.#requireProcess()
     if (!stage) await this.#unloadConversation()
+    this.#trackConversation(id, false, agy)
     const loading = {}
     this.#loading = loading
     try {
@@ -1746,6 +1861,7 @@ export class AgyBridgeHost {
     const digest = transcriptDigest(transcript)
     const checkpoint = this.#recordCheckpoint(conversationId, digest, step)
     const payload = { type: 'antigravityCli', conversationId, digest, ...(checkpoint ? { checkpoint } : {}) }
+    if (!this.#retainReply(step, conversationId)) return
     step.emitter.finish('tool-calls', payload)
     this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id }
     step.done.resolve()
@@ -1922,6 +2038,7 @@ export class AgyBridgeHost {
       ...(nativeCompacted ? { nativeCompacted: true } : {}),
       ...(checkpoint ? { checkpoint } : {}),
     }
+    if (!this.#retainReply(step, turn.conversationId)) return
     emitter.finish(response?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop', payload)
     this.#ledger = nativeCompacted ? undefined : { entries: ledgerEntries(transcript) }
     step.done.resolve()

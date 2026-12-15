@@ -35,9 +35,11 @@ window.__ModuleLoader__.load({
       disclosureHelp: 'Defers tool definitions on demand in Standard mode. Applies on the next invocation.',
       identity: 'Antigravity default identity',
       provider: 'Summary model',
+      fallbackEnabled: 'Enable compaction fallback',
+      fallbackEnabledHelp: 'If the full history exceeds the AGY replay limit, another model can summarize it. Turning this off keeps your selection and stops fallback requests.',
       fallback: 'Compaction fallback model',
       fallbackAuto: 'Host default model',
-      fallbackHelp: 'If AGY rejects the history as too large to replay, this model receives it for summarization. The host default works only if it is outside AGY.',
+      fallbackHelp: 'Only a history that exceeds the AGY replay limit is sent to this model for summarization. The host default works only if it is outside AGY.',
       nativeCheckpoint: 'Let DSH manage compaction',
       nativeCheckpointHelp: 'The plugin prepares a separate AGY worker. Turn this off to allow AGY automatic checkpoints again. Applies to new sessions.',
       inherit: 'Inherit',
@@ -52,7 +54,34 @@ window.__ModuleLoader__.load({
       cliVersion: 'CLI version',
       versionUnknown: 'Version not probed',
       missing: 'Not installed',
+      runtimeLabel: 'AGY working copy',
+      'runtime.ready': 'Ready',
+      'runtime.pending': 'Preparing',
+      'runtime.missing': 'CLI missing',
+      'runtime.error': 'Preparation failed',
       authLabel: 'Google login',
+      catalogLabel: 'ACP model discovery',
+      'catalog.idle': 'Not probed',
+      'catalog.probing': 'Probing…',
+      'catalog.live': 'Models listed by ACP',
+      'catalog.fallback': 'Unverified fallback',
+      contextLabel: 'Context windows',
+      measured: 'Observed',
+      estimated: 'Estimated',
+      lastCall: 'Last AGY model call',
+      'model.unknown': 'Unknown',
+      'model.success': 'Succeeded',
+      'model.auth': 'Sign-in required',
+      'model.denied': 'Access denied',
+      'model.quota': 'Quota exhausted',
+      'model.rate-limit': 'Rate limited',
+      'model.quota-or-rate-limit': 'Quota or rate limit',
+      'model.disabled': 'Discovery disabled',
+      'model.missing': 'CLI missing',
+      'model.runtime': 'Working copy unavailable',
+      'model.incompatible': 'Incompatible ACP server',
+      'model.empty': 'No models returned',
+      'model.failed': 'Failed',
       mcpLabel: 'Expected MCP channel',
       document: 'Host configuration',
       openDocument: 'Open',
@@ -90,9 +119,11 @@ window.__ModuleLoader__.load({
       disclosureHelp: '在 Standard 模式下按需延迟披露工具定义，下次调用生效。',
       identity: 'Antigravity 默认身份',
       provider: '压缩模型',
+      fallbackEnabled: '启用压缩回退',
+      fallbackEnabledHelp: '整段历史超过 AGY 重放上限时，可由其他模型生成摘要。关闭后保留已选模型，不再发送回退请求。',
       fallback: '压缩回退模型',
       fallbackAuto: '宿主默认模型',
-      fallbackHelp: '仅当历史超过 AGY 重放预算时，将历史交给此模型生成摘要。宿主默认模型为 AGY 时无法回退。',
+      fallbackHelp: '仅在整段历史超过 AGY 重放上限时，才会将历史交给此模型生成摘要。宿主默认模型为 AGY 时无法回退。',
       nativeCheckpoint: '由 DSH 接管压缩',
       nativeCheckpointHelp: '插件会自动准备独立的 AGY 运行副本。关闭后，AGY 也可自动生成检查点。对新会话生效。',
       inherit: '继承',
@@ -107,7 +138,34 @@ window.__ModuleLoader__.load({
       cliVersion: 'CLI 版本',
       versionUnknown: '尚未探测版本',
       missing: '未安装',
+      runtimeLabel: 'AGY 运行副本',
+      'runtime.ready': '就绪',
+      'runtime.pending': '正在准备',
+      'runtime.missing': '缺少 CLI',
+      'runtime.error': '准备失败',
       authLabel: 'Google 登录',
+      catalogLabel: 'ACP 模型探测',
+      'catalog.idle': '尚未探测',
+      'catalog.probing': '正在探测…',
+      'catalog.live': 'ACP 已列出模型',
+      'catalog.fallback': '备用目录（未验证）',
+      contextLabel: '上下文窗口',
+      measured: '已观测',
+      estimated: '估计',
+      lastCall: '最近一次 AGY 模型调用',
+      'model.unknown': '未知',
+      'model.success': '成功',
+      'model.auth': '需要登录',
+      'model.denied': '无访问权限',
+      'model.quota': '配额耗尽',
+      'model.rate-limit': '请求频率受限',
+      'model.quota-or-rate-limit': '配额或频率受限',
+      'model.disabled': '探测已禁用',
+      'model.missing': '缺少 CLI',
+      'model.runtime': '运行副本不可用',
+      'model.incompatible': 'ACP 服务版本不兼容',
+      'model.empty': '未返回模型',
+      'model.failed': '失败',
       mcpLabel: '预计 MCP 通道',
       document: '宿主配置文件',
       openDocument: '打开',
@@ -411,30 +469,27 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function HostSection({ id, call, openDocument, t }) {
+    function HostSection({ id, call, openDocument, groups, reloadCatalog, t }) {
       const [statusState, setStatusState] = R.useState({ loaded: false, data: null })
       const [querying, setQuerying] = R.useState(false)
+      const [statusTick, setStatusTick] = R.useState(0)
       const [confirm, setConfirm] = R.useState(null)
       const [running, setRunning] = R.useState(false)
       const [error, setError] = R.useState(null)
       const [docError, setDocError] = R.useState(false)
       const data = statusState.data
 
-      const refresh = async () => {
+      R.useEffect(() => {
+        let active = true
         setQuerying(true)
-        try {
-          const status = await call('status')
+        const finish = status => {
+          if (!active) return
           setStatusState({ loaded: true, data: status?.ok ? status : null })
-        } catch {
-          setStatusState({ loaded: true, data: null })
-        } finally {
           setQuerying(false)
         }
-      }
-
-      R.useEffect(() => {
-        void refresh()
-      }, [call])
+        void call('status').then(finish, () => finish(null))
+        return () => { active = false }
+      }, [call, groups, statusTick])
 
       const run = async () => {
         if (!confirm || running || !data?.actions?.[confirm]) return
@@ -448,7 +503,7 @@ window.__ModuleLoader__.load({
         } finally {
           setRunning(false)
           setConfirm(null)
-          void refresh()
+          setStatusTick(n => n + 1)
         }
       }
 
@@ -463,12 +518,15 @@ window.__ModuleLoader__.load({
       }
 
       const actions = ['install', 'update', 'login'].filter((k) => data?.actions?.[k])
-      const versionText = data
-        ? data.runtime?.state === 'ready' ? `${data.runtime.version} (agy2dsh)`
-          : data.runtime?.state === 'error' ? data.runtime.code : data.binary.found
-          ? (data.binary.version ?? t('versionUnknown')) + (data.binary.source ? ' (' + data.binary.source + ')' : '')
-          : t('missing')
-        : null
+      const versionText = data?.binary.found
+        ? (data.binary.version ?? t('versionUnknown')) + (data.binary.source ? ' (' + data.binary.source + ')' : '')
+        : t('missing')
+      const { runtime, catalog } = data ?? {}
+      const fact = (label, value, divider = true) => h(
+        'div', { style: styles.factRow(divider) },
+        h('dt', { style: styles.factTerm }, t(label)),
+        h('dd', { style: styles.factValue }, value),
+      )
 
       return h(
         Section,
@@ -485,7 +543,7 @@ window.__ModuleLoader__.load({
               size: 'sm',
               disabled: querying || running,
               icon: h(IconRefreshOutlineRegular, { size: 12 }),
-              onClick: refresh,
+              onClick: () => { reloadCatalog(); setStatusTick(n => n + 1) },
             },
             t('refresh'),
           ),
@@ -494,24 +552,13 @@ window.__ModuleLoader__.load({
           ? h(
               'dl',
               { style: styles.facts },
-              h(
-                'div',
-                { style: styles.factRow(false) },
-                h('dt', { style: styles.factTerm }, t('cliVersion')),
-                h('dd', { style: styles.factValue }, versionText),
-              ),
-              h(
-                'div',
-                { style: styles.factRow(true) },
-                h('dt', { style: styles.factTerm }, t('authLabel')),
-                h('dd', { style: styles.factValue }, t('auth.' + data.auth)),
-              ),
-              h(
-                'div',
-                { style: styles.factRow(true) },
-                h('dt', { style: styles.factTerm }, t('mcpLabel')),
-                h('dd', { style: styles.factValue }, data.mcp.detected),
-              ),
+              fact('cliVersion', versionText, false),
+              runtime && fact('runtimeLabel', [t('runtime.' + runtime.state), runtime.state === 'ready' ? runtime.version : runtime.code].filter(Boolean).join(' · ')),
+              fact('authLabel', t('auth.' + data.auth)),
+              catalog && fact('catalogLabel', [t('catalog.' + catalog.source), catalog.count || null, catalog.issue && t('model.' + catalog.issue)].filter(Boolean).join(' · ')),
+              catalog?.count > 0 && fact('contextLabel', `${t('measured')} ${catalog.observed} · ${t('estimated')} ${catalog.estimated} · ${t('model.unknown')} ${catalog.count - catalog.observed - catalog.estimated}`),
+              catalog && fact('lastCall', t('model.' + catalog.lastCall)),
+              fact('mcpLabel', data.mcp.detected),
             )
           : statusState.loaded
             ? h('p', { style: styles.mutedStatus }, t('hostUnavailable'))
@@ -650,6 +697,7 @@ window.__ModuleLoader__.load({
         { id: 'external', label: t('external') },
       ]
 
+      const fallbackEnabled = effective('compactor.fallbackEnabled') !== false
       function modelRow(kind) {
         const isFallback = kind === 'fallback'
         const pk = `compactor.${kind}Provider`
@@ -684,7 +732,7 @@ window.__ModuleLoader__.load({
           label, labelId, htmlFor: id, divider: isFallback,
           help: isFallback ? t('fallbackHelp') : undefined,
           control: h(Picker, {
-            id, labelId, label, value, valueLabel, options, disabled,
+            id, labelId, label, value, valueLabel, options, disabled: disabled || (isFallback && !fallbackEnabled),
             pick: (next) => {
               const [provider, model] = next ? JSON.parse(next) : [null, null]
               change({ [pk]: provider, [mk]: model })
@@ -788,6 +836,16 @@ window.__ModuleLoader__.load({
           Section,
           { id: baseId + '-compactor', title: t('sectionCompactor'), first: false },
           modelRow('summarization'),
+          h(SettingRow, {
+            label: t('fallbackEnabled'),
+            help: t('fallbackEnabledHelp'),
+            control: h(Switch, {
+              checked: fallbackEnabled,
+              disabled,
+              label: t('fallbackEnabled'),
+              onChange: (v) => change({ 'compactor.fallbackEnabled': v }),
+            }),
+          }),
           modelRow('fallback'),
           catalogBad
             ? h(
@@ -817,7 +875,7 @@ window.__ModuleLoader__.load({
             }),
           }),
         ),
-        h(HostSection, { id: baseId + '-host', call: hostAction, openDocument, t }),
+        h(HostSection, { id: baseId + '-host', call: hostAction, openDocument, groups, reloadCatalog: () => setCatalogTick(n => n + 1), t }),
       )
     }
 

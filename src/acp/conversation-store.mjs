@@ -10,13 +10,13 @@
  * operate exclusively on a fresh `VACUUM INTO` copy with a new UUID.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_APP_DATA_DIR } from './agy-auth.mjs'
-import { IMPORT_SCHEMA, rebindHistory, verifyWorkspace, writeHistory } from './native-history.mjs'
+import { IMPORT_SCHEMA, projectionDigest, rebindHistory, verifyWorkspace, writeHistory } from './native-history.mjs'
 import { stableStringify } from './reconcile.mjs'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -109,7 +109,7 @@ function prefixFingerprint(db, checkpoint) {
 
 // A pristine import has no generation or executor records. Keep its receipt
 // distinct from a rewindable completed checkpoint, including for zero-row DBs.
-function importReceipt(db, conversationId, digest, binding) {
+function importReceipt(db, conversationId, digest, binding, projection) {
   assertImportSchema(db)
   assertIdentity(db, conversationId)
   const checkpoint = highWaterMarks(db)
@@ -121,15 +121,18 @@ function importReceipt(db, conversationId, digest, binding) {
       db.prepare('SELECT 1 FROM steps WHERE idx < 0 LIMIT 1').get()) {
     throw new Error('AGY import requires an intact ungenerated history')
   }
-  const fingerprint = createHash('sha256').update(prefixFingerprint(db, checkpoint))
+  const layout = projectionDigest(digest, projection)
+  const fingerprint = createHash('sha256').update(prefixFingerprint(db, checkpoint)).update(layout)
     .update(JSON.stringify(db.prepare('SELECT * FROM trajectory_meta').all()))
     .update(JSON.stringify(db.prepare('SELECT * FROM trajectory_metadata_blob ORDER BY id').all())).digest('hex')
   return { kind: 'imported', schema: IMPORT_SCHEMA, conversationId, trajectoryId, digest, checkpoint,
+    projection, projectionDigest: layout,
     binding: createHash('sha256').update(stableStringify(JSON.parse(JSON.stringify(binding)))).digest('hex'), fingerprint: `import:${fingerprint}` }
 }
 
-export function verifyImport({ geminiDir, appDataDir, cwd, binding }, receipt, digest) {
-  if (!receipt || receipt.kind !== 'imported' || receipt.schema !== IMPORT_SCHEMA || receipt.digest !== digest) {
+export function verifyImport({ geminiDir, appDataDir, cwd, binding }, receipt, digest, expectedProjectionDigest) {
+  if (!receipt || receipt.kind !== 'imported' || receipt.schema !== IMPORT_SCHEMA || receipt.digest !== digest ||
+      (expectedProjectionDigest !== undefined && receipt.projectionDigest !== expectedProjectionDigest)) {
     throw new Error('AGY import transcript or schema mismatch')
   }
   const store = conversationStorePath(geminiDir, receipt.conversationId, appDataDir)
@@ -138,7 +141,7 @@ export function verifyImport({ geminiDir, appDataDir, cwd, binding }, receipt, d
     const db = new DatabaseSync(file, { readOnly: true })
     try {
       db.exec('BEGIN')
-      return importReceipt(db, receipt.conversationId, digest, { cwd, binding })
+      return importReceipt(db, receipt.conversationId, digest, { cwd, binding }, receipt.projection)
     } finally { db.close() }
   })
   if (stableStringify(actual) !== stableStringify(receipt) || stableStringify(actual) !== stableStringify(recorded)) {
@@ -172,7 +175,7 @@ export function importConversation({ geminiDir, appDataDir, cwd, binding, agent 
       assertIdentity(db, seedId)
       writeHistory(db, history, { cwd, agent }, id, randomUUID())
       if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new Error('AGY import integrity check failed')
-      receipt = importReceipt(db, id, history.digest, { cwd, binding })
+      receipt = importReceipt(db, id, history.digest, { cwd, binding }, history.projection)
       db.exec('COMMIT')
     } finally { db.close() } // SQLite rolls back any unfinished transaction.
     writeFileSync(`${tmp}.checkpoints`, JSON.stringify(receipt) + '\n', { mode: 0o600, flag: 'wx', flush: true })
@@ -187,15 +190,36 @@ export function importConversation({ geminiDir, appDataDir, cwd, binding, agent 
   }
 }
 
-export async function createImport(context, history, { create, close, currentId, signal }) {
+/** A worker may return an existing store. Only a new UUID can confer ownership. */
+export function beforeSessionCreation({ geminiDir, appDataDir = DEFAULT_APP_DATA_DIR }) {
+  const existing = new Set()
+  for (const subdir of ['conversations', 'brain', 'annotations']) {
+    try {
+      for (const name of readdirSync(path.join(geminiDir, appDataDir, subdir))) existing.add(name.split('.')[0].toLowerCase())
+    } catch (error) {
+      if (error.code !== 'ENOENT') return () => false
+    }
+  }
+  return id => typeof id === 'string' && UUID_RE.test(id) && !existing.has(id.toLowerCase())
+}
+
+export async function createImport(context, history, { create, close, currentId, signal, track, release }) {
+  const fresh = beforeSessionCreation(context)
   const { sessionId } = await create()
-  if (!sessionId || sessionId === currentId) throw new Error('Expected a distinct AGY seed session')
+  if (!fresh(sessionId) || sessionId === currentId) throw new Error('Expected a distinct AGY seed session')
+  track?.(sessionId)
   await close(sessionId)
-  signal?.throwIfAborted()
-  const receipt = importConversation(context, history, sessionId)
-  // Only a successfully validated, empty session owned by this call is removable.
-  await deleteConversation(context.geminiDir, sessionId, context.appDataDir).catch(() => {})
-  return receipt
+  try {
+    signal?.throwIfAborted()
+    const receipt = importConversation(context, history, sessionId)
+    // Lease the copy before async cleanup can race a cancellation or disposal.
+    track?.(receipt.conversationId)
+    if (!release) await deleteConversation(context.geminiDir, sessionId, context.appDataDir).catch(() => {})
+    return receipt
+  } finally {
+    // Failed session/close leaves the seed leased until process exit.
+    await release?.(sessionId)
+  }
 }
 
 /**

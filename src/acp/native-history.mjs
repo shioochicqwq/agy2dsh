@@ -2,10 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { fields, one, proto, replace } from './protobuf.mjs'
-import { toAcpContentBlocks, transcriptDigest } from './reconcile.mjs'
+import { stableStringify, toAcpContentBlocks, transcriptDigest } from './reconcile.mjs'
+import { checkStepBudget, planStepParts, STEP_PROJECTION_VERSION, stepByteLimit, stepMarker, stepTooLarge } from './step-chunks.mjs'
+
+export { checkStepBudget }
 
 // Import only into a copy of a pristine session from the current worker.
-export const IMPORT_SCHEMA = 'agy-1.5.28/steps-1'
+export const IMPORT_SCHEMA = 'agy-1.5.28/steps-2'
 export function supportsImport(hello) {
   return hello?.protocolVersion === 1 && hello.agentInfo?.name === 'Antigravity ACP Server' &&
     hello.agentInfo.version === '1.5.28' && hello.agentCapabilities?.loadSession === true
@@ -15,13 +18,17 @@ function check(condition, reason) {
   if (!condition) throw new Error(`AGY SQLite history: ${reason}`)
 }
 
-// Leave space for AGY's own wrappers. Never split a result into unrelated
-// calls, change the role of a long message or let the serializer clip it.
-export function checkStepBudget(role, text) {
-  const limit = role === 'tool' ? 48_000 : 190_000
-  const size = Buffer.byteLength(text)
-  if (size > limit) throw Object.assign(new Error(`AGY ${role} step is ${size} bytes, above the safe ${limit}-byte limit. Compact the retained history. No prompt was sent.`),
-    { code: 'CONTEXT_LENGTH_EXCEEDED', dshCode: 'CONTEXT_WINDOW_EXCEEDED' })
+export function checkImageBlock(image) {
+  check(/^image\/(png|jpeg|webp|gif)$/.test(image.mimeType) && typeof image.data === 'string' && image.data &&
+    Buffer.from(image.data, 'base64').toString('base64') === image.data, 'invalid retained image')
+}
+
+const sha256 = text => createHash('sha256').update(text).digest('hex')
+
+// Keep the public transcript digest stable for DSH checkpoints. Bind the
+// separately versioned physical layout (including an unsent tail) alongside it.
+export function projectionDigest(digest, projection) {
+  return sha256(stableStringify({ digest, projection }))
 }
 
 function callData(block) {
@@ -33,16 +40,101 @@ function callData(block) {
   return { id, name, json, args }
 }
 
-/** Prepare and validate the whole retained surface before touching a worker. */
-export async function prepareHistory(messages, resolveImage) {
+// Map one logical body to its physical rows. Retain hashes, never duplicate
+// large text or argument values in the reusable import receipt.
+function describeParts(parts, source, text) {
+  const { role, messageIndex, call, error } = source
+  const group = parts[0].group
+  const partCount = parts.length
+  check(partCount > 1 && /^[a-f0-9]{24}$/.test(group), 'invalid step group')
+  const hash = createHash('sha256')
+  const records = parts.map((part, partIndex) => {
+    const marker = stepMarker({ role, group, partIndex, partCount, isError: error })
+    check(part.group === group && part.partIndex === partIndex && part.partCount === partCount &&
+      part.body.isWellFormed() && part.text === marker + part.body, 'step group order or marker mismatch')
+    const wrapped = wrapInput(role, part.text)
+    checkStepBudget(role, wrapped, { messageIndex, group, partIndex, partCount })
+    hash.update(part.body)
+    return { partIndex, bytes: Buffer.byteLength(part.body), sha256: sha256(part.body),
+      stepSha256: sha256(wrapped) }
+  })
+  const digest = hash.digest('hex')
+  check(digest === sha256(text), 'step group text mismatch')
+  return { messageIndex, role, group, partCount, bytes: Buffer.byteLength(text), sha256: digest,
+    ...(call ? { callId: call.id, isError: error } : {}), parts: records }
+}
+
+export function wrapInput(role, text) {
+  return role === 'developer' || role === 'system' ? `<${role}-update>\n${text}\n</${role}-update>` : text
+}
+
+function physicalHistory(logical, messages, promptParts, promptMessage) {
   const steps = []
+  const projection = { version: STEP_PROJECTION_VERSION, groups: [] }
+  const continuations = []
+  const append = (step, record) => {
+    if (record) record.stepIndex = steps.length
+    steps.push(step)
+  }
+  for (const source of logical) {
+    const { role, messageIndex, text, calls, images, phase, execution, error } = source
+    const maxBytes = stepByteLimit(role) - Buffer.byteLength(wrapInput(role, ''))
+    // AGY matches the *last* contiguous set of calls to the following results.
+    // Never divide parallel calls between rows or splice their JSON arguments.
+    const callBytes = calls?.reduce((n, c) => n + Buffer.byteLength(c.id + c.name + c.json), 0) ?? 0
+    if (callBytes > maxBytes) throw stepTooLarge(role, callBytes, maxBytes, {
+      messageIndex, reason: 'tool-call-batch', callIds: calls.map(c => c.id),
+    })
+    const parts = source.promptParts ?? planStepParts(role, text, { messageId: `${messageIndex}:${messages[messageIndex]?.id ?? ''}`,
+      maxBytes, lastBytes: maxBytes - callBytes, isError: error })
+    const group = parts.length > 1 ? describeParts(parts, source, text) : undefined
+    if (group) projection.groups.push(group)
+    for (const part of parts) {
+      const { partIndex, partCount } = part
+      const record = group?.parts[partIndex]
+      const last = partIndex === partCount - 1
+      if (source.promptParts && last) {
+        record.dispatch = true
+        continue
+      }
+      const body = wrapInput(role, part.text)
+      const base = { role, text: body, phase, execution, ...(group && { group: group.group, partIndex, partCount }) }
+      if (source.type === 15) {
+        append({ ...base, type: 15, calls: last ? calls : [] }, record)
+      } else if (source.type === 14) {
+        append({ ...base, type: 14, images: partIndex === 0 ? images : [] }, record)
+      } else if (partIndex === 0) {
+        append({ ...base, type: 132, call: source.call, images, error }, record)
+      } else {
+        // 1.5.28 ignores duplicate type 132 rows, and a type 15 between
+        // parallel results drops every remaining pair. Send inert, explicitly
+        // labelled tool_result data only after the complete batch of 132s.
+        continuations.push([{ ...base, type: 15, calls: [], phase: phase + 1 }, record])
+      }
+    }
+    if (source.closesBatch) {
+      for (const [step, record] of continuations) append(step, record)
+      continuations.length = 0
+    }
+  }
+  check(!continuations.length && steps.length, 'unfinished or empty retained surface')
+  const tail = logical.at(-1)
+  // The pending dispatch can carry attachments and multiple text blocks. Bind
+  // the receipt to the original DSH surface, including those block boundaries.
+  const digest = transcriptDigest(promptParts ? [...messages, promptMessage ?? { role: tail.role, content: tail.text }] : messages)
+  return { steps, digest, projection, projectionDigest: projectionDigest(digest, projection) }
+}
+
+/** Prepare and validate the whole retained surface before touching a worker. */
+export async function prepareHistory(messages, resolveImage, { promptParts, promptMessage, promptRole = 'user' } = {}) {
+  const logical = []
   const pending = new Map()
   const seen = new Set()
   let execution = randomUUID()
   // Observed generation ordinal. Parallel calls and all their results share
   // one ordinal. A follow-up model response advances it even in the same turn.
   let phase = 0
-  for (const message of messages) {
+  for (const [messageIndex, message] of messages.entries()) {
     const { role, content } = message
     check(['user', 'developer', 'system', 'assistant', 'tool'].includes(role), 'unsupported role')
     const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : content
@@ -62,9 +154,8 @@ export async function prepareHistory(messages, resolveImage) {
     }
     const blocks = await toAcpContentBlocks(data, resolveImage)
     const images = blocks.filter(p => p.type === 'image')
-    for (const image of images) check(/^image\/(png|jpeg|webp|gif)$/.test(image.mimeType) && image.data &&
-      Buffer.from(image.data, 'base64').toString('base64') === image.data, 'invalid retained image')
-    let text = blocks.filter(p => p.type === 'text').map(p => p.text).join('')
+    for (const image of images) checkImageBlock(image)
+    const text = blocks.filter(p => p.type === 'text').map(p => p.text).join('')
     if (role === 'assistant' && !text && !calls.length && parts.some(p => p.type === 'reasoning')) continue
     check(text || calls.length || images.length || role === 'tool', `empty ${role} message`)
     if (role === 'tool') {
@@ -74,13 +165,13 @@ export async function prepareHistory(messages, resolveImage) {
         (!message.source?.callId || message.source.callId === id), 'unmatched tool result')
       pending.delete(id)
       check(!message.isError || (text && !images.length), 'tool errors require a text result without images')
-      checkStepBudget(role, text)
-      steps.push({ type: 132, text, images, call, error: Boolean(message.isError), phase, execution })
+      logical.push({ role, messageIndex, type: 132, text, images, call, error: Boolean(message.isError), phase, execution,
+        closesBatch: !pending.size })
       if (!pending.size) phase++
     } else if (role === 'assistant') {
       // ACP emits one DSH assistant/message per call in a parallel batch.
       // Recombine only adjacent, still-open calls before their first result.
-      const batch = pending.size ? steps.at(-1) : undefined
+      const batch = pending.size ? logical.at(-1) : undefined
       if (batch) check(batch.type === 15 && !text && calls.length, 'assistant response before tool completion')
       for (const call of calls) {
         check(!seen.has(call.id), 'duplicate tool ID')
@@ -88,22 +179,22 @@ export async function prepareHistory(messages, resolveImage) {
         pending.set(call.id, call)
       }
       if (batch) batch.calls.push(...calls)
-      else steps.push({ type: 15, text, calls, phase, execution })
+      else logical.push({ role, messageIndex, type: 15, text, calls, phase, execution })
       if (!calls.length) phase++
     } else {
       check(!pending.size, 'input before tool completion')
-      if (role !== 'user') text = `<${role}-update>\n${text}\n</${role}-update>`
-      checkStepBudget(role, text)
       execution = randomUUID()
-      steps.push({ type: 14, text, images, phase, execution })
+      logical.push({ role, messageIndex, type: 14, text, images, phase, execution })
     }
   }
   check(!pending.size, 'unfinished tool calls cannot be imported')
-  check(steps.length, 'empty retained surface')
-  for (const step of steps) if (step.type === 15) {
-    checkStepBudget('assistant', step.text + step.calls.map(c => c.id + c.name + c.json).join(''))
+  if (promptParts) {
+    check(['user', 'system', 'developer'].includes(promptRole), 'invalid live prompt role')
+    check(Array.isArray(promptParts) && promptParts.length > 1, 'missing prompt prefix')
+    logical.push({ role: promptRole, messageIndex: messages.length, type: 14, promptParts,
+      text: promptParts.map(p => p.body).join(''), images: [], phase, execution: randomUUID() })
   }
-  return { steps, digest: transcriptDigest(messages) }
+  return physicalHistory(logical, messages, promptParts, promptMessage)
 }
 
 const callBytes = call => proto([1, call.id], [2, call.name], [3, call.json])
@@ -182,7 +273,41 @@ export function verifyWorkspace(db, { cwd, agent }) {
   return uri
 }
 
-export function writeHistory(db, { steps }, context, id, trajectory) {
+function verifyProjection({ steps, digest, projection, projectionDigest: expected }) {
+  check(projection?.version === STEP_PROJECTION_VERSION && projectionDigest(digest, projection) === expected,
+    'projection digest mismatch')
+  const mapped = new Set()
+  for (const group of projection.groups) {
+    const { role, partCount, parts } = group
+    let previous = -1
+    check(parts.length === partCount, 'missing step part')
+    for (const [partIndex, part] of parts.entries()) {
+      check(partIndex === part.partIndex, 'step group order mismatch')
+      if (part.dispatch) {
+        check(['user', 'system', 'developer'].includes(role) && partIndex === partCount - 1 && previous === steps.length - 1 &&
+          group === projection.groups.at(-1) && part.stepIndex === undefined, 'invalid live prompt tail')
+        continue
+      }
+      const step = steps[part.stepIndex]
+      check(step && !mapped.has(part.stepIndex) && part.stepIndex > previous && step.role === role &&
+        step.group === group.group && step.partIndex === partIndex && step.partCount === partCount, 'step mapping mismatch')
+      if (role === 'tool') {
+        check(partIndex === 0 ? step.type === 132 && step.call.id === group.callId && step.error === group.isError
+          : step.type === 15 && !step.calls.length, 'tool continuation mismatch')
+      } else if (role === 'assistant') {
+        check(step.type === 15 && (!step.calls.length || partIndex === partCount - 1), 'assistant continuation mismatch')
+      } else check(step.type === 14, 'input continuation mismatch')
+      check(sha256(step.text) === part.stepSha256, 'step body mismatch')
+      mapped.add(part.stepIndex)
+      previous = part.stepIndex
+    }
+  }
+  check(steps.every((step, i) => !step.group || mapped.has(i)), 'unmapped step part')
+}
+
+export function writeHistory(db, history, context, id, trajectory) {
+  verifyProjection(history)
+  const { steps } = history
   const start = Date.now() - steps.length
   for (const table of ['steps', 'gen_metadata', 'executor_metadata', 'parent_references', 'battle_mode_infos']) {
     check(!db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get(), 'expected a pristine ACP session')

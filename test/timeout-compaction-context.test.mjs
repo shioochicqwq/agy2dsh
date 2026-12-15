@@ -11,7 +11,7 @@ import { NATIVE_COMPACT_MAX_OVERRIDE } from '../src/acp/agy-pressure-hint.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { DEFAULT_CONFIG, normalizeConfig } from '../src/config.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
-import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
+import { createAgyLlmAdapter, getCompactionFallbackRoute } from '../src/dsh-plugin/llm-provider.mjs'
 import { nodeRuntimeEnv } from '../src/node-runtime.mjs'
 
 function createMockChild() {
@@ -342,7 +342,10 @@ test('AGY compaction that overflows the replay budget is summarized by the fallb
 
   // 1. Configured fallback route replaces the failed AGY summary, not the error.
   const configured = makeAdapter({ compactor: { fallbackProvider: 'deepseek-official', fallbackModel: 'deepseek-flash' } })
-  assert.deepEqual(await collect(configured), summary)
+  const chunks = await collect(configured)
+  assert.deepEqual(chunks, summary)
+  assert.deepEqual(getCompactionFallbackRoute(chunks.at(-1)), { provider: 'deepseek-official', model: 'deepseek-flash' })
+  assert.equal(getCompactionFallbackRoute(summary.at(-1)), undefined, 'never annotate a shared provider chunk')
   assert.equal(delegated.length, 1)
   assert.equal(delegated[0].provider, 'deepseek-official')
   assert.equal(delegated[0].model, 'deepseek-flash')
@@ -354,10 +357,13 @@ test('AGY compaction that overflows the replay budget is summarized by the fallb
   assert.deepEqual(disposals, [{ deleteOwned: true }])
   const legacy = overflow.reason.failure.message
   overflow.reason.failure.message = 'AGY tool step is 48001 bytes, above the safe 48000-byte limit. Compact the retained history. No prompt was sent.'
-  assert.deepEqual(await collect(configured), summary)
+  assert.deepEqual(await collect(configured), [overflow])
   assert.deepEqual(await collect(configured, { ...request, purpose: undefined }), [overflow])
-  assert.equal(delegated.length, 2)
   overflow.reason.failure.message = legacy
+  overflow.reason.failure.code = 'AGY_STEP_TOO_LARGE'
+  assert.deepEqual(await collect(configured), [overflow])
+  overflow.reason.failure.code = 'CONTEXT_WINDOW_EXCEEDED'
+  assert.equal(delegated.length, 1)
   await configured.disposeAll()
 
   // 2. Unset falls back to the deployment default model, not to AGY.
@@ -395,4 +401,16 @@ test('AGY compaction that overflows the replay budget is summarized by the fallb
   assert.deepEqual(await collect(sessionTurn, { ...request, purpose: undefined }), [overflow])
   assert.equal(delegated.length, 0)
   await sessionTurn.disposeAll()
+
+  // Disabling fallback blocks explicit and automatic routes without clearing either.
+  assert.equal(normalizeConfig({}).compactor.fallbackEnabled, true)
+  for (const pair of [{}, { fallbackProvider: 'other', fallbackModel: 'summary' }]) {
+    const config = normalizeConfig({ compactor: { ...pair, fallbackEnabled: false } })
+    assert.equal(config.compactor.fallbackEnabled, false)
+    assert.equal(config.compactor.fallbackModel, pair.fallbackModel ?? '')
+    const disabled = makeAdapter(config, { defaultSelection: { provider: 'default', model: 'digest' } })
+    assert.deepEqual(await collect(disabled), [overflow])
+    assert.equal(delegated.length, 0)
+    await disabled.disposeAll()
+  }
 })

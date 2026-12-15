@@ -480,21 +480,62 @@ function matchKeyOf(kind, args, locations) {
 	return { kind: kind || '', target: path || cmd || '' };
 }
 
-/** ACP tool result content is canonical data, not a display preview. */
-export function nativeToolResultParts(content, rawOutput) {
+function unwrapResult(item) {
+	return item?.type === 'content' ? item.content : item;
+}
+
+function resultBlocks(content) {
 	const blocks = [];
 	for (const item of Array.isArray(content) ? content : []) {
-		const part = item?.type === 'content' ? item.content : item;
+		const part = unwrapResult(item);
 		if (!part) continue;
 		if (part.type === 'text' && typeof part.text === 'string') {
 			blocks.push({ type: 'text', text: part.text });
-		} else if (part.type === 'image' && typeof part.data === 'string' && typeof part.mimeType === 'string') {
-			blocks.push({ type: 'image', data: part.data, mediaType: part.mimeType });
+		} else if (part.type === 'image') {
+			// Even malformed image blocks must reach batch admission. Serializing
+			// them as text would expose their bytes and admit only part of a result.
+			const mediaType = part.mimeType ?? part.mediaType;
+			blocks.push({ type: 'image', ...(part.data !== undefined ? { data: part.data } : {}),
+				...(mediaType !== undefined ? { mediaType } : {}) });
 		} else {
 			blocks.push({ type: 'text', text: JSON.stringify(part) });
 		}
 	}
-	if (blocks.length === 0) {
+	return blocks;
+}
+
+/** ACP tool result content is canonical data, not a display preview. */
+export function nativeToolResultParts(content, rawOutput, structured = false) {
+	let blocks = resultBlocks(content);
+	// An MCP result can arrive in rawOutput alone, or alongside the same ACP
+	// content. Preserve the original in meta.agy, never JSON-encode its images
+	// into model text. Distinct occurrences within one source remain distinct.
+	const rawParts = Array.isArray(rawOutput?.content) ? rawOutput.content : Array.isArray(rawOutput) ? rawOutput : [rawOutput];
+	if (rawParts.some(item => unwrapResult(item)?.type === 'image')) {
+		const original = blocks.slice();
+		let missing = [];
+		for (const part of resultBlocks(rawParts)) {
+			const match = original.findIndex(block => block.type === part.type && (part.type === 'image'
+				? block.mediaType === part.mediaType && block.data === part.data : block.text === part.text));
+			if (match === -1) { missing.push(part); continue; }
+			const [anchor] = original.splice(match, 1);
+			// A text-only ACP mirror can omit images between two text blocks.
+			if (missing.length) {
+				const index = blocks.indexOf(anchor);
+				blocks = blocks.slice(0, index).concat(missing, blocks.slice(index));
+				missing = [];
+			}
+		}
+		blocks = blocks.concat(missing);
+		const rest = rawOutput.content === rawParts ? { ...rawOutput } : {};
+		delete rest.content;
+		rawOutput = Object.keys(rest).length ? rest : undefined;
+	}
+	if (structured && rawOutput != null) {
+		// Preserve all structured fields, including ones absent from the display label.
+		const text = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput);
+		if (text && !blocks.some(part => part.type === 'text' && part.text === text)) blocks.push({ type: 'text', text });
+	} else if (blocks.length === 0) {
 		const text = extractTextFromContent(undefined, rawOutput);
 		if (text) blocks.push({ type: 'text', text });
 	}
@@ -610,13 +651,7 @@ export function createToolTracker() {
 				record.settled = true;
 				record.finishedAt = now;
 				const structured = supportsNativeResult(record.rawName);
-				const parts = nativeToolResultParts(record.content, structured ? undefined : record.rawOutput);
-				// Keep the complete JSON value in replayable history. A display label
-				// or one property (e.g. message) can omit the rest of the result.
-				if (structured && record.rawOutput != null) {
-					const text = typeof record.rawOutput === 'string' ? record.rawOutput : JSON.stringify(record.rawOutput);
-					if (text && !parts.some(part => part.type === 'text' && part.text === text)) parts.push({ type: 'text', text });
-				}
+				const parts = nativeToolResultParts(record.content, record.rawOutput, structured);
 				// ACP can leave a progress label in content and put the actual
 				// command output only in rawOutput. DSH replays message parts, not meta.
 				const output = record.rawOutput?.output;

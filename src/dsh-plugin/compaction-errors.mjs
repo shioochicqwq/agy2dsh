@@ -11,7 +11,8 @@ export function nativeFailure(error) {
   const code = facts?.code ?? chain.find(item => typeof item.code === 'string')?.code
     ?? (status === 402 ? 'QUOTA' : status === 429 ? 'RATE_LIMIT' : 'UNKNOWN');
   const message = facts?.message ?? chain.find(item => item.status === status && status)?.message ?? (typeof error?.message === 'string' ? error.message : String(error ?? 'Unknown error'));
-  return { ...facts, code, message, ...(status ? { status } : {}) };
+  const details = code === 'AGY_STEP_TOO_LARGE' && chain.find(item => item.details)?.details;
+  return { ...facts, code, message, ...(status ? { status } : {}), ...(details ? { details } : {}) };
 }
 
 /** The pinned upstream BasicCompactionEngine chooses the last answered route,

@@ -62,6 +62,8 @@ export function createHostActionHandler(getConfig, {
   policy = hostActionPolicy(),
   inspectBinary = inspectAgyBinary,
   runtimeStatus,
+  catalogStatus,
+  refreshModels,
   inspectAuth = inspectAgyAuth,
   update = updateAgyBinary,
   login = runNativeAgyLogin,
@@ -120,6 +122,7 @@ export function createHostActionHandler(getConfig, {
           ok: true,
           binary: { found: binary.found === true, source: binary.source, version },
           ...(runtimeStatus ? { runtime: runtimeStatus() } : {}),
+          ...(catalogStatus ? { catalog: catalogStatus() } : {}),
           auth: READABLE_STATUS.has(auth.status) ? auth.status : 'unknown',
           mcp: { configured: mode, detected: mode !== 'auto' ? mode : unified === null ? 'unknown' : unified ? 'unified' : 'dual' },
           actions: {
@@ -147,6 +150,7 @@ export function createHostActionHandler(getConfig, {
         // Interactive login UI (including URL) stays in the administrator's
         // existing local host terminal. It is never returned over WebUI.
         await login({ executable: binary.path, geminiDir: acp.geminiDir, signal: AbortSignal.any([req.signal, AbortSignal.timeout(300_000)]) })
+        refreshModels?.()
         return reply(200, { ok: true })
       }
       if ((action === 'install' && binary.found) || (action === 'update' && binary.source !== 'managed')) {
@@ -156,6 +160,7 @@ export function createHostActionHandler(getConfig, {
       req.signal.throwIfAborted()
       const result = await update(managedDir, { force: action === 'update', signal: AbortSignal.any([req.signal, AbortSignal.timeout(300_000)]) })
       versionSnapshot = undefined
+      refreshModels?.()
       return reply(200, { ok: true, version: numericVersion(result.version), installed: result.installed === true })
     } catch (error) {
       return reply(503, { ok: false, code:

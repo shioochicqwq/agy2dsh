@@ -65,6 +65,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     interceptNativeAutoCheckpoint: true,
     summarizationProvider: '',
     summarizationModel: '',
+    fallbackEnabled: true,
     // Route used to summarize when the AGY replay budget rejects the history.
     // Empty means "the deployment default model", read from the host.
     fallbackProvider: '',
@@ -154,6 +155,7 @@ export function normalizeConfig(raw = {}) {
     nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
     summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',
     summarizationModel: summarizeProvider && summarizeModel ? summarizeModel : '',
+    fallbackEnabled: rawComp.fallbackEnabled !== false,
     fallbackProvider: fallbackProvider && fallbackModel ? fallbackProvider : '',
     fallbackModel: fallbackProvider && fallbackModel ? fallbackModel : '',
   }

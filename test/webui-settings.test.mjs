@@ -171,6 +171,27 @@ test('compaction fallback excludes AGY and stages both keys for selection and re
   dispose()
 })
 
+test('switching compaction fallback off keeps the saved model and leaves the main picker active', async () => {
+  const value = { compactor: { fallbackProvider: 'other', fallbackModel: 'digest' } }
+  const env = loadClient({ value })
+  const control = (label) => findAll(env.render(), n => n.props?.label === label && (n.props.pick || n.type === 'Switch'))[0].props
+  assert.equal(control('fallbackEnabled').checked, true)
+  control('fallbackEnabled').onChange(false)
+  assert.equal(control('fallback').disabled, true)
+  assert.equal(control('fallback').valueLabel, 'other / digest')
+  assert.equal(control('provider').disabled, false)
+  await env.render().props.onSave()
+  value.compactor.fallbackEnabled = false
+  assert.equal(control('fallbackEnabled').checked, false)
+  control('fallbackEnabled').onChange(true)
+  assert.equal(control('fallback').disabled, false)
+  assert.equal(control('fallback').valueLabel, 'other / digest')
+  await env.render().props.onSave()
+  assert.deepEqual(JSON.parse(JSON.stringify(env.ops)), [false, true].map(enabled => [
+    [{ op: 'set', path: ['compactor', 'fallbackEnabled'], value: enabled }], 11,
+  ]))
+})
+
 test('settings page keeps bilingual parity, uses tooltips instead of inline prose, and gates read-only controls', async () => {
   const env = loadClient({
     value: {
@@ -199,7 +220,7 @@ test('settings page keeps bilingual parity, uses tooltips instead of inline pros
   const rowByLabel = Object.fromEntries(rows.map((r) => [r.props.label, r.props]))
   assert.equal(rowByLabel.provider.help, undefined)
   assert.equal(rowByLabel.identity.help, undefined)
-  for (const explained of ['mode', 'channel', 'piEdit', 'disclosure', 'fallback', 'nativeCheckpoint']) {
+  for (const explained of ['mode', 'channel', 'piEdit', 'disclosure', 'fallbackEnabled', 'fallback', 'nativeCheckpoint']) {
     assert.ok(typeof rowByLabel[explained].help === 'string' && rowByLabel[explained].help.length > 0, explained)
   }
 
@@ -228,4 +249,19 @@ test('host read samples current volatile values without dropping unedited host-o
   assert.equal(readSettings(x).acp.standardAutoDefer, true)
   mode = false
   assert.deepEqual(readSettings(x), { acp: { standardAutoDefer: false, executable: '/host/agy' }, extra: ['x'] })
+})
+
+test('host diagnostics keep the installed CLI, worker, cached login, listing and actual quota outcome distinct', async () => {
+  const env = loadClient()
+  env.props.hostAction = async () => ({ ok: true, binary: { found: true, version: '1.5.31' },
+    runtime: { state: 'ready', version: '1.5.28' }, auth: 'authenticated', mcp: { detected: 'unknown' },
+    catalog: { source: 'fallback', issue: 'empty', count: 3, observed: 1, estimated: 2, lastCall: 'quota' } })
+  env.expand(env.render())
+  // The last mounted effect in the expanded tree belongs to HostSection.
+  const dispose = env.loadCatalog()
+  await new Promise(resolve => setImmediate(resolve))
+  const values = findAll(env.expand(env.render()), n => n.type === 'dd').map(n => n.children[0])
+  assert.deepEqual(values, ['1.5.31', 'runtime.ready · 1.5.28', 'auth.authenticated', 'catalog.fallback · 3 · model.empty',
+    'measured 1 · estimated 2 · model.unknown 0', 'model.quota', 'unknown'])
+  dispose()
 })

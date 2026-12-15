@@ -423,11 +423,11 @@ export async function replayPrompt(replay, { allMessages = replay, resolveImage,
  * oversized text (>8 KiB) and multimodal images are never offloaded by AGY into
  * unreadable files.
  */
-export async function toolResultDelivery(toolMessage, { allMessages = [], resolveImage } = {}) {
+export async function toolResultDelivery(toolMessage, { allMessages = [], resolveImage, resultBlocks } = {}) {
   const callId = String(toolMessage.toolCallId ?? toolMessage.source?.callId ?? '')
   const toolName = findToolName(allMessages, callId)
   const isError = Boolean(toolMessage.isError)
-  const resolved = await toAcpContentBlocks(toolMessage.content, resolveImage)
+  const resolved = resultBlocks ?? await toAcpContentBlocks(toolMessage.content, resolveImage)
 
   const texts = []
   const images = []
@@ -461,11 +461,11 @@ export async function toolResultDelivery(toolMessage, { allMessages = [], resolv
 }
 
 /** Deliver a delayed tool result after AGY's prior turn was cancelled at the 165s hold limit. */
-export async function lateToolResultPrompt(toolMessage, { allMessages = [], resolveImage } = {}) {
+export async function lateToolResultPrompt(toolMessage, { allMessages = [], resolveImage, resultBlocks } = {}) {
   const callId = String(toolMessage.toolCallId ?? toolMessage.source?.callId ?? '')
   const toolName = findToolName(allMessages, callId)
   const isError = Boolean(toolMessage.isError)
-  const blocks = await toAcpContentBlocks(toolMessage.content, resolveImage)
+  const blocks = resultBlocks ?? await toAcpContentBlocks(toolMessage.content, resolveImage)
   return [
     {
       type: 'text',

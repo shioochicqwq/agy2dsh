@@ -77,7 +77,8 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
   emitAgentEvent,
 } = {}) {
   const config = resolveSharedConfig(ctx, rawConfig)
-  const store = stateStore ?? ctx.get?.('agy2dsh')?.stateStore ?? new AgyStateStore(config.stateFile)
+  const shared = stateStore ?? ctx.get?.('agy2dsh')?.stateStore
+  const store = shared ?? new AgyStateStore(config.stateFile)
   const liveAgyAgents = new Map()
   const lifecycles = new Set()
   let stopped = false
@@ -256,6 +257,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
     async disposeAll() {
       stopped = true
       const results = await Promise.allSettled([...lifecycles].map(dispose => dispose()))
+      if (!shared) store.close()
       const failures = results.filter(result => result.status === 'rejected').map(result => result.reason)
       if (failures.length) throw new AggregateError(failures, 'agy2dsh: agent disposal failed')
     },

@@ -370,7 +370,9 @@ for (const phase of ['primary', 'steer']) {
     await new Promise(resolve => setImmediate(resolve))
     primary.resolve({ stopReason: 'end_turn' })
     await agent.whenIdle()
-    assert.equal(launches[0].requests.filter(r => r.method === 'session/prompt').length, phase === 'primary' ? 0 : 1)
+    // A primary image can be canceled during preflight, before ACP launches.
+    const prompts = launches.flatMap(launch => launch.requests.filter(r => r.method === 'session/prompt'))
+    assert.equal(prompts.length, phase === 'primary' ? 0 : 1)
     assert.equal(session.events.at(-1).data.reason.kind, 'aborted')
     assert.equal(agent.nativeContextDirty, phase === 'steer')
   })
@@ -455,8 +457,9 @@ for (const scenario of ['retained', 'summarized', 'no pressure', 'unknown', 'uns
       sessions: { flush() {} },
       approval: { request() { approvals++; return 'rejected' } },
       agentPresets: { serviceFor: (_, key) => key === 'compaction' ? engine : undefined },
+      llm: { resolveModelInfo() { return { inputModalities: ['text', 'image'] } } },
       attachments: {
-        saveImage({ mediaType }) { return { attachmentId: 'saved', mediaType } },
+        saveImages(inputs) { return inputs.map(({ mediaType }) => ({ attachmentId: 'saved', mediaType })) },
         readImage(ref) { return { ref, data: Buffer.from(png, 'base64') } },
       },
     }
@@ -753,7 +756,6 @@ test('an unavailable or incorrectly acknowledged native model never sends an ACP
 
 test('Preview routes only admitted generation, defers a switch through tool completion and rolls back a rejected candidate', async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'agy-orthogonal-'))
-  t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const session = makeFakeSession('orthogonal', cwd)
   session.deriveMessages = () => session.events.flatMap(e => e.type === 'user/message' ? [e.data]
     : e.type === 'assistant/message' || e.type === 'tool/result' ? [e.data.message] : [])
@@ -803,7 +805,12 @@ test('Preview routes only admitted generation, defers a switch through tool comp
   const store = new AgyStateStore(join(cwd, 'state'))
   const agent = new AgyAcpAgent({ ctx: { get: key => key === 'llm' ? llm : undefined }, session,
     presetId: 'agy-optimized-preview', stateStore: store, config: normalizeConfig({ acp: { executable: '/unused', geminiDir: cwd } }), connect })
-  t.after(() => agent.dispose())
+  t.after(async () => {
+    try { await agent.dispose() } finally {
+      store.close()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
   async function send(text) {
     agent.send(text)
     await agent.whenIdle()
