@@ -46,9 +46,10 @@ function native(t, prior = []) {
   const session = { id: 'native', header: { cwd }, snapshotEvents: () => events,
     append: (type, data) => events.push({ type, data }),
     deriveMessages: () => [...prior, ...events.flatMap(({ type, data }) => type === 'user/message' ? [data]
-      : type === 'assistant/message' ? [data.message] : [])] }
+      : ['assistant/message','tool/result','developer/message'].includes(type) ? [data.message] : [])] }
   const control = {}
-  const agent = new AgyAcpAgent({ ctx: { get: key => key === 'compaction' ? {
+  const agent = new AgyAcpAgent({ ctx: { get: key => key === 'sessions' ? { flush: async () => {} } : key === 'compaction' ? {
+    config: { auto: control.auto },
     compactIfNeeded: async (_, trigger) => { compact.push(trigger) },
   } : undefined }, session, stateStore: store, presetId: 'agy-native', options: selection,
   config: normalizeConfig({ acp: { executable: '/unused', geminiDir: cwd } }),
@@ -63,6 +64,7 @@ function native(t, prior = []) {
     }
     if (method === 'session/prompt') {
       prompts.push(params)
+      if (control.tool && prompts.length === 1) return control.tool(opts, params)
       await control.onPrompt?.()
       opts.onUpdate(update(params.sessionId))
       return { stopReason: 'end_turn' }
@@ -77,6 +79,55 @@ function native(t, prior = []) {
     return events.findLast(e => e.type === 'turn/end').data.reason
   }
   return { db, agent, control, events, prompts, loads, compact, session, store, run }
+}
+
+for (const mode of ['exact', 'split', 'unconfirmed', 'load', 'cancel', 'mismatch']) {
+  test(`Native current tool boundary without auto compaction: ${mode}`, { timeout: 4_000 }, async t => {
+    const { agent, control, compact, prompts, events, loads, run, store, session } = native(t)
+    const full = '汉'.repeat(16_000) + (mode === 'exact' ? '' : 'x')
+    const old = Promise.withResolvers()
+    const ready = Promise.withResolvers()
+    const tool = { id: 'native-id', name: 'mcp_test_large' }
+    let executions = 0, stops = 0, group
+    control.auto = false
+    control.failure = mode
+    control.tool = (opts, { sessionId }) => {
+      executions++
+      const send = update => opts.onUpdate({ sessionId, update: { toolCallId: tool.id, name: tool.name, ...update } })
+      send({ sessionUpdate: 'tool_call', status: 'in_progress', rawInput: {} })
+      send({ sessionUpdate: 'tool_call_update', status: 'failed', rawOutput: full })
+      ready.resolve({ tools: [mode === 'mismatch' ? { ...tool, id: 'unrelated' } : tool] })
+      return old.promise
+    }
+    agent.stepBarrier = () => ({
+      reached: ready.promise,
+      terminate() { stops++; old.resolve({ stopReason: 'end_turn' }) },
+      retire: () => mode !== 'unconfirmed',
+      release() { old.resolve({ stopReason: 'end_turn' }) },
+    })
+    control.onPrompt = () => { group = store.get(session.id).nativeImport?.projection.groups.find(g => g.callId === tool.id) }
+    const reason = await run('execute once')
+    const failed = ['load', 'unconfirmed', 'cancel'].includes(mode)
+    assert.equal(reason.kind, failed ? mode === 'cancel' ? 'aborted' : 'error' : 'completed')
+    assert.equal(stops, Number(mode !== 'exact' && mode !== 'mismatch'))
+    assert.equal(prompts.length, mode === 'split' ? 2 : 1)
+    if (failed) {
+      assert.equal(agent.nativeContextDirty, true)
+      assert.equal(loads.length, mode === 'unconfirmed' ? 0 : 1)
+      control.failure = undefined
+      agent.stepBarrier = undefined
+      assert.equal((await run('continue')).kind, 'completed')
+    }
+    if (mode === 'split' || failed) {
+      assert.equal(group.partCount, 2)
+      assert.equal(group.sha256, hash(full))
+      assert.equal(group.isError, true)
+    }
+    assert.equal(executions, 1)
+    assert.equal(events.filter(e => e.type === 'tool/call').length, 1)
+    assert.equal(events.filter(e => e.type === 'tool/result').length, 1)
+    assert.deepEqual(compact, [])
+  })
 }
 
 test('an ACP usage update without a size cannot inherit another model’s context window', async t => {

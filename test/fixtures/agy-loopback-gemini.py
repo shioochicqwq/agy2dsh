@@ -126,7 +126,16 @@ class Handler(BaseHTTPRequestHandler):
                 (handoff_dir / "second-result").touch()
             if not roundtripped and any("{}" in part.get("text", "") and "agy-acp/write_file" in part["text"] for part in parts):
                 (handoff_dir / "candidate-json").touch()
-        if fn and fn in declared and not roundtripped and not handoff:
+        if self.server.first_read and fn in declared and not handoff:
+            # Same ACP prompt, two native tool boundaries. The handoff above
+            # contains history, so only an unprojected first read can reach here.
+            if not roundtripped:
+                chunks = [response({"functionCall": {"name": "read_file", "args": {"Path": self.server.first_read}}}, True)]
+            elif not any(part.get('functionResponse', {}).get('name') == fn for part in parts):
+                chunks = [response({"functionCall": {"name": fn, "args": self.server.fixture_args[0]}}, True)]
+            else:
+                chunks = [response({"text": MARKER}, True)]
+        elif fn and fn in declared and not roundtripped and not handoff:
             args = self.server.fixture_args if isinstance(self.server.fixture_args, list) else [self.server.fixture_args]
             chunks = [response({"functionCall": {"name": fn, "args": arg}}, i == len(args) - 1) for i, arg in enumerate(args)]
         elif action == "streamGenerateContent":
@@ -148,6 +157,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--fixture-tool", help="Only call this exact declared test tool")
+    parser.add_argument("--first-read", help="Read this scratch file once before the fixture tool")
     parser.add_argument("--fixture-args", default="{}", help="JSON args for the test tool; supply only safe scratch paths")
     parser.add_argument("--max-requests", type=int, default=12)
     parser.add_argument("--save-contents", type=Path, help="Save synthetic fixture contents only, never headers or URLs")
@@ -164,6 +174,7 @@ def main():
         server.requests = 0
         server.request_lock = threading.Lock()
         server.fixture_tool = args.fixture_tool
+        server.first_read = args.first_read
         server.fixture_args = fixture_args
         server.hold_dir = args.hold_dir
         server.handoff_dir = args.handoff_dir

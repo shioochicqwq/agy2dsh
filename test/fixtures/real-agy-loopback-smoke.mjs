@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { AgyAcpAgent } from '../../src/dsh-plugin/acp-agent.mjs'
 import { AgyStateStore } from '../../src/acp/state-store.mjs'
+import { conversationStorePath } from '../../src/acp/conversation-store.mjs'
+import { stepMarker } from '../../src/acp/step-chunks.mjs'
 import { createAgyLlmAdapter } from '../../src/dsh-plugin/llm-provider.mjs'
 import { normalizeConfig } from '../../src/config.mjs'
 import { nativeReplayPrompt } from '../../src/dsh-plugin/native-checkpoint.mjs'
@@ -24,6 +26,7 @@ const hookMulti = process.argv.includes('--hook-multi')
 const hookSkip = process.argv.includes('--hook-skip')
 const hookWrite = process.argv.includes('--hook-write')
 const probe = process.argv.find(a => a.startsWith('--native-size='))?.split('=')[1]
+const firstRead = probe === 'error' && process.argv.includes('--first-read')
 const useHooks = !!probe || hookWrite || hookImage || hookMulti || hookSkip || process.argv.includes('--hook-read')
 const nativeMcp = ['mcp', 'blocks', 'error'].includes(probe)
 const hookTool = nativeMcp ? 'mcp_fixture_large' : probe === 'command' ? 'run_command' : hookWrite ? 'write_file' : 'read_file'
@@ -61,6 +64,7 @@ const hookArgs = nativeMcp ? [{toolSummary:'Get the synthetic sample once'}]
   : hookMulti ? [{ Path: sample }, { Path: sample + '.second' }] : [{ Path: sample }]
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', '12', ...(toolGate ? [
+  ...(firstRead ? ['--first-read', `${sample}.short`] : []),
   ...(probe ? ['--save-contents', scratch] : []), ...(handoff || overlap ? ['--handoff-dir', scratch] : []), ...(handoff ? [] : ['--hold-dir', scratch]),
   ...(failCandidate ? ['--fail-candidate'] : []), '--fixture-tool', useHooks ? hookTool : 'run_command',
   '--fixture-args', JSON.stringify(useHooks ? hookArgs : multi ? specs : specs[0]),
@@ -93,6 +97,7 @@ try {
       tools: { large: { eager: true } },
     }}}))
     if (useHooks) {
+      if (firstRead) writeFileSync(`${sample}.short`, 'Small first result')
       if (!hookWrite) writeFileSync(sample, probe ? probeData : hookImage ? Buffer.from(png, 'base64') : 'FIXTURE_NATIVE_OUTPUT')
       if (hookMulti) writeFileSync(hookArgs[1].Path, 'FIXTURE_SECOND_OUTPUT')
     }
@@ -259,20 +264,50 @@ try {
           const recorded = session.snapshotEvents()
           if (probe) {
             const count = type => recorded.filter(e => e.type === type).length
-            const data = recorded.find(e => e.type === 'tool/result')?.data
+            const data = recorded.findLast(e => e.type === 'tool/result')?.data
             const dsh = data?.message.content.map(p => p.text ?? '').join('') ?? ''
             const requests = []
             for (let i = 1; existsSync(join(scratch,`contents-${i}.json`)); ++i) requests.push(JSON.parse(readFileSync(join(scratch, `contents-${i}.json`))))
-            const parts = requests.flat(1).flatMap(t => t.parts)
-            const results = parts.flatMap(p => p.functionResponse ?? [])
+            const replies = requests.filter(c => c.some(t => t.parts.some(p => p.functionResponse?.name === hookTool)))
+            const parts = replies.flat(1).flatMap(t => t.parts.map(p => ({ ...p, role:t.role })))
+            const results = parts.flatMap(p => p.functionResponse?.name === hookTool ? [p.functionResponse] : [])
             const out = results[0]?.response?.output ?? results[0]?.response?.error ?? ''
             const truncated = Number(out.match(/<truncated (\d+) bytes>/)?.[1] ?? 0)
             const status = recorded.findLast(e=>e.type==='turn/end')?.data.reason.kind
-            console.log(JSON.stringify({ probe, original, canImport: agent.canImport, hooks: !!agent.invocationHooks,
+            const hash = value => createHash('sha256').update(value).digest('hex')
+            const steps = []
+            let reconstructed = out
+            if (probe === 'error' && agent.generation > 1) {
+              const path = conversationStorePath(geminiDir, agent.nativeId)
+              const receipt = JSON.parse(readFileSync(`${path}.checkpoints`, 'utf8').split('\n')[0])
+              const group = receipt.projection.groups.find(g => g.callId === data.message.toolCallId)
+              assert.ok(group.isError && group.partCount > 1)
+              assert.equal(results[0].id, group.callId)
+              assert.equal(parts.filter(p => p.functionCall?.id === group.callId).length, 1)
+              const bodies = []
+              let previous = -1
+              for (const { partIndex, stepSha256, sha256 } of group.parts) {
+                const marker = stepMarker({ ...group, partIndex })
+                const index = parts.findIndex(p => (p.text ?? p.functionResponse?.response?.error ?? '').includes(marker))
+                assert.ok(index > previous && index === parts.findLastIndex(p => (p.text ?? p.functionResponse?.response?.error ?? '').includes(marker)))
+                previous = index
+                const part = parts[index]
+                if (partIndex) assert.ok(part.role === 'model' && part.text && !part.functionCall && !part.functionResponse)
+                else assert.equal(part.functionResponse.id, group.callId)
+                const text = part.text ?? part.functionResponse.response.error
+                const payload = text.slice(text.indexOf(marker))
+                const body = payload.slice(marker.length)
+                assert.ok(Buffer.byteLength(payload) <= 48_000 && hash(payload) === stepSha256 && hash(body) === sha256)
+                steps.push(Buffer.byteLength(payload))
+                bodies.push(body)
+              }
+              reconstructed = bodies.join('')
+            }
+            console.log(JSON.stringify({ probe, firstRead, original, canImport: agent.canImport, hooks: !!agent.invocationHooks,
               lowPressure: process.argv.includes('--low-pressure'), status, toolStatus: data?.meta?.agy?.status,
-              input:Buffer.byteLength(probeData), dsh:Buffer.byteLength(dsh), wire:Buffer.byteLength(out), responses:results.length,
-              preview:/^The tool's output was truncated/.test(out), partial:/^Partial read/.test(out), truncated, end:out.includes('END_TOKEN'),
-              equal: dsh === out, sha256: createHash('sha256').update(dsh).digest('hex'),
+              input:Buffer.byteLength(probeData), dsh:Buffer.byteLength(dsh), firstField:Buffer.byteLength(out), steps, responses:results.length,
+              preview:/^The tool's output was truncated/.test(out), partial:/^Partial read/.test(out), truncated, end:reconstructed.includes('END_TOKEN'),
+              equal: dsh === reconstructed, ...(probe === 'error' && { sha256: hash(reconstructed) }),
               generation: agent.generation, calls: count('tool/call'), results: count('tool/result'), summaries: count('compaction/summary'),
               runs: existsSync(marker) ? readFileSync(marker).length : undefined }))
             assert.equal(original, true)
@@ -283,12 +318,18 @@ try {
             assert.equal(count('turn/start'),1)
             assert.equal(data?.meta?.agy?.status, probe === 'error' ? 'failed' : 'completed')
             if (probe === 'command' || nativeMcp) assert.equal(readFileSync(marker,'utf8'),'x')
-            assert.equal(count('tool/call'), 1)
-            assert.equal(count('tool/result'), 1)
+            assert.equal(count('tool/call'), firstRead ? 2 : 1)
+            assert.equal(count('tool/result'), firstRead ? 2 : 1)
+            if (firstRead) assert.equal(parts.filter(p => p.functionResponse?.name === 'read' && p.functionResponse.response.output.includes('Small first result')).length,1)
             assert.equal(results.length, 1)
+            assert.equal(replies.length, 1)
             if (probe === 'error') {
-              assert.ok(dsh === probeData && truncated > 0 && !out.includes('END_TOKEN'))
+              assert.ok(dsh === probeData && !truncated && dsh === reconstructed)
+              assert.equal(agent.generation, 2)
+              assert.equal(count('developer/message'), 1)
+              assert.equal(count('user/message'), 1)
             } else {
+              assert.equal(agent.generation, 1)
               assert.ok(dsh === out && Buffer.byteLength(dsh) < 48_000)
               assert.ok(probe === 'read' ? dsh.includes('46080-byte limit') : dsh.startsWith("The tool's output was truncated"))
             }

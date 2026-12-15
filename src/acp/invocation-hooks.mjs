@@ -102,32 +102,45 @@ export async function openInvocationHooks({ geminiDir } = {}) {
     path, geminiDir: view,
     arm({ nativeId, signal }) {
       if (active || closing || signal.aborted) return
-      const { promise: reached, resolve } = Promise.withResolvers()
-      const tools = []
-      let started = false
+      let pending = Promise.withResolvers()
+      let tools = []
+      let expected = 0
       let waiting
       let terminating = false
       let stopped = false
       const gate = {
-        nativeId, reached,
+        nativeId,
+        get reached() { return pending.promise },
         accept(event, socket) {
           if (event.hookEventName === 'Stop') {
             stopped = terminating && event.terminationReason === 'TERMINAL_CUSTOM_HOOK' && event.fullyIdle === true
           } else if (!waiting && event.hookEventName === 'PostToolUse') {
             if (tools.length <= 32) tools.push({ id: event.id, name: event.name })
           } else if (!waiting && event.hookEventName === 'PreInvocation') {
-            if (!started && event.invocationNum === 0) started = true
-            else if (started && event.invocationNum === 1 && tools.length && tools.length <= 32) {
+            if (event.invocationNum !== expected) gate.release()
+            else if (expected === 0) expected++
+            else if (tools.length && tools.length <= 32) {
               waiting = socket
               socket.setTimeout(0)
               // Once admitted, losing the DSH process must not silently send a
               // stale generation. The command hook defaults to terminate now.
               socket.write('hold\n')
-              resolve({ tools })
+              pending.resolve({ tools })
               return true
             } else gate.release()
           }
           return false
+        },
+        // Release just this generation. Another tool in the same ACP prompt
+        // can exceed the step budget even after a small, ordinary first call.
+        advance() {
+          if (active !== gate || !waiting || waiting.destroyed || waiting.writableEnded || terminating) return false
+          pending = Promise.withResolvers()
+          tools = []
+          expected++
+          waiting.end('{}')
+          waiting = undefined
+          return true
         },
         terminate() {
           if (!waiting || waiting.destroyed || waiting.writableEnded) throw new Error('AGY invocation hook disconnected')
@@ -139,7 +152,7 @@ export async function openInvocationHooks({ geminiDir } = {}) {
           if (active !== gate) return
           active = undefined
           signal.removeEventListener('abort', gate.release)
-          resolve(false)
+          pending.resolve(false)
           if (waiting && !waiting.writableEnded) waiting.end(signal.aborted ? '{"terminationBehavior":"terminate"}' : '{}')
         },
       }

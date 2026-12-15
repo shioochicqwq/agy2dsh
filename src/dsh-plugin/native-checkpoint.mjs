@@ -62,9 +62,9 @@ function supportedResult(record, images) {
 
 /** Require agreement across PostToolUse, the live ACP tracker and the durable
  * DSH call/result pair. Status from settleOpen or a permission hint cannot qualify. */
-export function nativeSettledResults(events, after, tracker, tools, images) {
+export function nativeSettledResults(events, after, tracker, tools, images, { project = false, preceding = 0 } = {}) {
   if (!tracker.hasStableIds() || !tracker.allSettled() || !tools.length || tools.length > 32 ||
-      tracker.size() !== tools.length || new Set(tools.map(t => t.id)).size !== tools.length) return
+      tracker.size() !== preceding + tools.length || new Set(tools.map(t => t.id)).size !== tools.length) return
   const own = events.slice(after)
   const calls = own.filter(e => e.type === 'tool/call')
   const results = own.filter(e => e.type === 'tool/result')
@@ -84,11 +84,16 @@ export function nativeSettledResults(events, after, tracker, tools, images) {
         !['completed', 'failed'].includes(status) || status !== record.state || message.isError !== (status === 'failed') ||
         ['interrupted', 'rejected'].includes(error?.code) || meta.unresolvedAcpImages) return
     if (name === 'run_command') {
-      const command = nativeCommandReceipt(events, after, id)
+      const command = project ? nativeCommandResult(events, after, id) : nativeCommandReceipt(events, after, id)
       if (!command) return
       receipts.push({ ...command, name, status, message })
     } else {
-      if (!supportsNativeResult(name) || !supportedResult(record, images)) return
+      // A terminal MCP text result can cross the native serializer limit even
+      // when successful calls on this server normally return short previews.
+      // Never read output paths or accept an opaque launch receipt as text.
+      const mcpText = project && name.startsWith('mcp_') && typeof record.rawOutput === 'string' &&
+        message.content.length === 1 && message.content[0].type === 'text' && message.content[0].text === record.rawOutput
+      if (!(supportsNativeResult(name) || mcpText) || !supportedResult(record, images)) return
       receipts.push({ id, name, status, message })
     }
   }

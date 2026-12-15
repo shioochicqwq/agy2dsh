@@ -620,7 +620,7 @@ export class AgyAcpAgent {
 
   async _loadHistory(conn, params, messages, signal, timeout = 30_000, projection) {
     const context = this._importContext()
-    const history = await prepareHistory(messages, this._imageResolver(signal), projection)
+    const history = projection?.prepared ?? await prepareHistory(messages, this._imageResolver(signal), projection)
     signal?.throwIfAborted()
     const receipt = await createImport({ ...context, agent: this.workerAgent }, history, {
       create: () => conn.request('session/new', params, timeout),
@@ -751,7 +751,7 @@ export class AgyAcpAgent {
         Object.assign(extraEnv, { GOOGLE_GEMINI_BASE_URL: relay.origin, GEMINI_API_KEY: relay.key, AGY_CLI_DISABLE_AUTO_UPDATE: '1' })
       }
       if (this.policy.compactor.enabled && this.config.acp.nativeInvocationHooks && !external &&
-          this.connect === openAgyAcp && this._canCompactBetweenTools(this._activeTurn?.selectedModel ?? this.binding)) {
+          this.connect === openAgyAcp && (this._canWatchNativeResults() || this._canCompactBetweenTools(this._activeTurn?.selectedModel ?? this.binding))) {
         if (this.config.acp.nativeStepEndpoint) throw new Error('Choose only one AGY step handoff mechanism')
         hooks = await openInvocationHooks({ geminiDir: this.config.acp.geminiDir || defaultGeminiDir() })
         this.invocationHooks = hooks
@@ -1305,7 +1305,7 @@ export class AgyAcpAgent {
         }
         try { this._persistState() } catch (error) { turnState.error = error; stopReason = 'error' }
       }
-      if (stopReason === 'end_turn' && !turnState.handoffCommitted) {
+      if (stopReason === 'end_turn' && !turnState.compactedBetweenTools) {
         try { await this._considerDshCompaction(abort.signal) }
         catch (error) { turnState.error = error; stopReason = 'error' }
       }
@@ -1332,6 +1332,11 @@ export class AgyAcpAgent {
 
   }
 
+  _canWatchNativeResults() {
+    return this.policy.presetId === 'agy-native' && this.binding.provider === AGY_PROVIDER_ID &&
+      typeof this.session.deriveMessages === 'function' && typeof this._service('sessions')?.flush === 'function'
+  }
+
   _canCompactBetweenTools(selectedModel) {
     const engine = this._compactionEngine()
     // The owner must attest an independent existing summary route. Stock
@@ -1345,10 +1350,12 @@ export class AgyAcpAgent {
       typeof this.session.surface?.replaceGeneration === 'number')
   }
 
-  /** One attempt per DSH turn. Only the existing local command path can
-   * overlap running tasks. Official invocation hooks require settled results. */
+  /** Only the first boundary may try side compaction. Projection is per
+   * settled batch and does not require a compactor or a pressure signal. */
   async _continueAtGeneration({ conn, turnState: ts, prompt, stepBarrier, eventOffset: after, ownerSeq, signal, promptTimeout }) {
-    if (!this._canCompactBetweenTools(ts.selectedModel)) return await prompt
+    const canCompact = !ts.handoffCommitted && this._canCompactBetweenTools(ts.selectedModel)
+    const canProject = this.canImport && !!(this.invocationHooks || this.stepBarrier) && this._canWatchNativeResults()
+    if (!canCompact && !canProject) return await prompt
     const engine = this._compactionEngine()
     const oldId = this.nativeId
     const oldGeneration = this.generation
@@ -1393,32 +1400,82 @@ export class AgyAcpAgent {
     let marker
     let candidateAckText = ''
     let candidateReceipt
+    let splitHistory
+    let prepared
     let originalStopped = false
     const settled = prompt.then(value => ({ value }), error => ({ error }))
     void settled.then(() => { originalStopped = true })
+    const compact = async tools => {
+      before = this.session.surface.replaceGeneration
+      let result
+      try {
+        result = await engine.compactIfNeeded(this, 'pressure', signal)
+      } catch (error) {
+        // Never release a stale prompt after a failed summary transaction.
+        if (!tools || signal.aborted) throw error
+        throw await compactionFailure(error, engine, this)
+      }
+      committed = this.session.surface.replaceGeneration !== before
+      return Boolean(result || committed)
+    }
     try {
-      const result = await Promise.race([settled, gate.reached.then(reached => ({ reached }))])
-      if ('error' in result) { gate.release(); throw result.error }
-      if (!result.reached) { gate.release(); return 'value' in result ? result.value : await prompt }
-      ts.handoff = true
-      await ts.updateTail
-      if (!owns()) return await resumeOriginal()
-      let receipts
-      const tools = result.reached.tools
-      const overlapped = Array.isArray(result.reached) && this.stepLoopback
-      const commandsAtGate = calls().filter(e => e.data.name === 'bash')
-      if (tools) {
-        receipts = nativeSettledResults(this.session.snapshotEvents(), after, ts.toolTracker, tools,
-          this.acpCaps?.promptCapabilities?.image === true)
-        if (!receipts || originalStopped || this._nativeHasRunningTasks()) return await resumeOriginal()
-        admittedUpdates = ts.updateTail
-        // Make sure the batch itself fits replay, including stored attachments,
-        // before asking the preset to mutate the retained history.
-        if (this.canImport) await prepareHistory(this.session.deriveMessages(), this._imageResolver(signal))
-        else await nativeReplayPrompt([], nativeSettledNotice(receipts, [], makeMessageId()), this._imageResolver(signal))
-        signal.throwIfAborted()
+      let receipts, tools, overlapped, preceding = 0
+      for (;;) {
+        const result = await Promise.race([settled, gate.reached.then(reached => ({ reached }))])
+        if ('error' in result) { gate.release(); throw result.error }
+        if (!result.reached) { gate.release(); return 'value' in result ? result.value : await prompt }
+        ts.handoff = true
+        await ts.updateTail
         if (!owns() || originalStopped) return await resumeOriginal()
-      } else if (calls().some(e => e.data.name !== 'bash') || !commandsAtGate.length || commandsAtGate.length > 32) {
+        tools = result.reached.tools
+        overlapped = Array.isArray(result.reached) && this.stepLoopback
+        if (!tools) break
+
+        const events = this.session.snapshotEvents()
+        const large = canProject ? events.slice(after).filter(e => e.type === 'tool/result' &&
+          e.data.message.content.reduce((size, p) => size + (p.type === 'text' ? Buffer.byteLength(p.text) : 0), 0) > stepByteLimit('tool')) : []
+        receipts = large.length || (canCompact && !preceding)
+          ? nativeSettledResults(events, after, ts.toolTracker, tools,
+            this.acpCaps?.promptCapabilities?.image === true, { project: !!large.length, preceding })
+          : undefined
+        if (large.length && !receipts) return await resumeOriginal()
+        if (receipts) {
+          if (this._nativeHasRunningTasks()) return await resumeOriginal()
+          admittedUpdates = ts.updateTail
+          if (large.length) {
+            // Check every current id and its exact payload. A large result
+            // imported on a previous turn cannot trigger another handoff.
+            splitHistory = this.session.deriveMessages()
+            prepared = await prepareHistory(splitHistory, this._imageResolver(signal))
+            signal.throwIfAborted()
+            if (!owns() || originalStopped || transcriptDigest(this.session.deriveMessages()) !== prepared.digest) {
+              throw new Error('AGY history changed while projecting current tool results')
+            }
+            for (const { data: { message } } of large) {
+              const sha = createHash('sha256').update(message.content.map(p => p.text ?? '').join('')).digest('hex')
+              if (!prepared.projection.groups.some(g => g.role === 'tool' && g.callId === message.toolCallId &&
+                  g.isError === !!message.isError && g.sha256 === sha)) {
+                throw new Error('AGY cannot verify the oversized tool result on the retained surface')
+              }
+            }
+            break
+          }
+          // Validate the batch before the preset can mutate the surface.
+          if (this.canImport) await prepareHistory(this.session.deriveMessages(), this._imageResolver(signal))
+          else await nativeReplayPrompt([], nativeSettledNotice(receipts, [], makeMessageId()), this._imageResolver(signal))
+          signal.throwIfAborted()
+          if (!owns() || originalStopped) return await resumeOriginal()
+          if (await compact(tools)) break
+          before = undefined
+        }
+        if (!canProject || !owns() || signal.aborted || !gate.advance?.()) return await resumeOriginal()
+        preceding += tools.length
+        after = events.length
+        admittedUpdates = undefined
+        ts.handoff = false
+      }
+      const commandsAtGate = calls().filter(e => e.data.name === 'bash')
+      if (!tools && (!canCompact || calls().some(e => e.data.name !== 'bash') || !commandsAtGate.length || commandsAtGate.length > 32)) {
         return await resumeOriginal()
       }
       const prepareCandidate = async (history, projection) => {
@@ -1529,23 +1586,11 @@ export class AgyAcpAgent {
         if (committed) throw new Error('AGY original task ownership changed after compaction')
         return await resumeOriginal()
       }
-      if (!overlapped) {
-        before = this.session.surface.replaceGeneration
-        let result
-        try {
-          result = await engine.compactIfNeeded(this, 'pressure', signal)
-        } catch (error) {
-          // With settled tools the hook can end this invocation safely. Releasing
-          // it here would hide the provider failure and retry at turn end.
-          if (!tools || signal.aborted) throw error
-          throw await compactionFailure(error, engine, this)
-        }
-        committed = this.session.surface.replaceGeneration !== before
-        if (!result && !committed) return await resumeOriginal()
-      }
+      if (!tools && !overlapped && !(await compact(false))) return await resumeOriginal()
       const checkpoint = latestNativeCheckpoint(this.session)
       ts.handoffCommitted = true
-      const retained = overlapped ? null : this.session.deriveMessages()
+      if (!splitHistory) ts.compactedBetweenTools = true
+      const retained = overlapped ? null : splitHistory ?? this.session.deriveMessages()
       const continuation = tools ? nativeSettledNotice(receipts, retained, makeMessageId()) : nativeTaskHandoffMessage(receipts, makeMessageId())
       const recordContinuation = () => this.session.append('developer/message', { turn: ts.turn, step: ts.step,
         message: { ...continuation, role: 'developer', source: { kind: 'agy-native-handoff' } } }, { surfaceOp: 'append' })
@@ -1586,7 +1631,7 @@ export class AgyAcpAgent {
         if (projection?.promptParts) {
           projection.promptRole = 'developer'
           projection.promptMessage = { ...continuation, role: 'developer' }
-        }
+        } else if (prepared) projection.prepared = prepared
         await prepareCandidate(project ? retained : undefined, projection)
         signal.throwIfAborted()
         if (!owns() || this._nativeHasRunningTasks()) throw new Error('AGY changed after stopping the previous invocation')
@@ -1630,12 +1675,18 @@ export class AgyAcpAgent {
       this.nativeImport = candidateReceipt ?? null
       this.nativeCheckpoint = null
       switched = true
-      return await conn.request('session/prompt', { sessionId: candidateId, prompt: markGeneration(replay, ts) }, promptTimeout,
+      const eventOffset = this.session.snapshotEvents().length
+      const next = conn.request('session/prompt', { sessionId: candidateId, prompt: markGeneration(replay, ts) }, promptTimeout,
         { resetOnActivity: promptTimeout !== null })
+      if (tools && canProject && this.invocationHooks) {
+        ts.handoff = false
+        return this._continueAtGeneration({ conn, turnState: ts, prompt: next, stepBarrier, eventOffset, ownerSeq, signal, promptTimeout })
+      }
+      return await next
     } catch (error) {
       committed ||= before !== undefined && this.session.surface.replaceGeneration !== before
       ts.handoffCommitted ||= committed
-      if (!(error instanceof CompactionFailure) && !committed && !retiring && !signal.aborted) return await resumeOriginal()
+      if (!(error instanceof CompactionFailure) && !splitHistory && !committed && !retiring && !signal.aborted) return await resumeOriginal()
       if (gate.terminate) {
         if (!switched && !gateRetired && this.conn === conn) {
           if (!retiring && !signal.aborted) {
