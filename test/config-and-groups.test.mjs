@@ -137,7 +137,7 @@ test('parsePresetId resolves canonical IDs and shorthands cleanly', () => {
 
 test('package.json and cordis.patch.yml pin DSH 0.3.0-rc.2 and declare compatible presets', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.version, '0.3.0')
+  assert.equal(pkg.version, '0.3.1')
   assert.equal(AGY2DSH_VERSION, pkg.version)
   assert.equal(pkg.engines.dsh, '0.3.0-rc.2')
   assert.equal(pkg.engines.dsh, DSH_PINNED_VERSION)

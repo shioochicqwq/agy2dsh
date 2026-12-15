@@ -1,6 +1,6 @@
 # agy2dsh
 
-`agy2dsh 0.3.0` 将 Antigravity CLI（AGY）接入 DeepSeek Harness（DSH）`0.3.0-rc.2`。你可以在 DSH 里使用 AGY 原生工具，也可以保留熟悉的 DSH 预设和第三方工具，只把推理交给 AGY。
+`agy2dsh 0.3.1` 将 Antigravity CLI（AGY）接入 DeepSeek Harness（DSH）`0.3.0-rc.2`。你可以在 DSH 里使用 AGY 原生工具，也可以保留熟悉的 DSH 预设和第三方工具，只把推理交给 AGY。
 
 **开始使用**　插件支持 Linux x64（glibc）和 Windows x64 宿主。用运行 DSH 的用户登录 AGY，在 DSH 中准备好可用模型，按常规方式[安装并启用组合包](docs/install.md)即可。无需手动切换 AGY 版本、准备副本、配置网关或注册钩子。
 
