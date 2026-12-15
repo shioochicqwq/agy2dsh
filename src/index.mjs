@@ -1,4 +1,5 @@
 import { installStandardToolOrigins } from './dsh-native/standard-tool-origins.mjs'
+import { installLegacyNativeSource } from './dsh-plugin/legacy-native-source.mjs'
 /**
  * agy2dsh — Official DSH 0.3.0-rc.2 plugin entry.
  *
@@ -84,6 +85,9 @@ export function apply(ctx, rawConfig = {}) {
   }
   const current = () => normalizeConfig(readSettings(rawConfig))
   const stateStore = new AgyStateStore(current().stateFile)
+  if (typeof ctx?.accessor === 'function' && typeof ctx?.plugin === 'function') {
+    ctx.plugin(scope => installLegacyNativeSource(scope, stateStore))
+  }
   const deletion = watchSessionDeletion(ctx, stateStore)
   ctx?.effect?.(() => async () => {
     try {

@@ -273,13 +273,21 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
 
     // 2. Real DSH plugin install into isolated web profile
     const previous = !productProbe && process.env.AGY2DSH_PREVIOUS_TARBALL
+    const installed = join(dshHome, 'profiles/web/node_modules/agy2dsh')
+    const verifyInstall = () => {
+      for (const file of ['package.json', 'src/index.mjs', 'src/dsh-plugin/legacy-native-source.mjs', 'src/acp/compatible-runtime.mjs']) {
+        assert.deepEqual(readFileSync(join(installed, file)), readFileSync(join(ROOT, file)), file)
+      }
+    }
     if (previous) {
       runDsh(['plugin', '--profile', 'web', 'add', previous])
       assert.match(runDsh(['--profile', 'web', '--dump-config']), /agy2dsh\/agent-factory/)
+      console.log('Previous version', JSON.parse(readFileSync(join(installed, 'package.json'))).version)
     }
     standardOperation('dsh-plugin-add', () => runDsh(['plugin', '--profile', 'web', 'add', tgzPath,
       ...(installerPaths ? ['--store-dir', installerPaths.npm_config_store_dir, '--offline'] : [])]))
     earlyPhase('dsh-plugin-add-verified')
+    if (!productProbe) verifyInstall()
     if (standardProductProbe) console.log('DSH Standard startup: private installer completed')
 
     // 3. Real DSH --dump-config verification
@@ -581,6 +589,14 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     //     and creates a live session on real `dsh web` over the same Typert Remote surface!
     const thirdPartyToolDir = join(ROOT, 'test', 'fixtures', 'acme-third-party-tools')
     const thirdPartyPresetDir = join(ROOT, 'test', 'fixtures', 'acme-third-party-preset')
+    if (previous && env.AGY2DSH_CHECK_PREPARATION === '1') {
+      runDsh(['plugin', '--profile', 'web', 'remove', 'agy2dsh'])
+      assert.doesNotMatch(runDsh(['--profile', 'web', '--dump-config']), /agy2dsh\//)
+      assert.ok(existsSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh-guarded/agy')))
+      runDsh(['plugin', '--profile', 'web', 'add', tgzPath])
+      verifyInstall()
+      console.log('Reinstalled verified candidate before reopening persisted sessions')
+    }
     runDsh(['plugin', '--profile', 'web', 'add', thirdPartyToolDir])
     runDsh(['plugin', '--profile', 'web', 'add', thirdPartyPresetDir])
 
@@ -600,6 +616,23 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       const cookie2 = (login2.headers['set-cookie'] || []).map((c) => c.split(';')[0]).find((c) => c.startsWith('dsh-auth-'))
       assert.ok(cookie2)
       const rpc = webRpc(`http://127.0.0.1:${port2}`, cookie2)
+      if (!productProbe && env.AGY2DSH_CHECK_PREPARATION === '1') {
+        verifyInstall()
+        const base = `http://127.0.0.1:${port2}`
+        const deadline = Date.now() + 45_000
+        for (;;) {
+          const status = await httpRequest(`${base}/api/agy2dsh.host-actions`, { method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', Origin: base, Cookie: cookie2 }, body: '{"action":"status"}' })
+          const { runtime } = JSON.parse(status.body)
+          if (runtime.state === 'ready' && runtime.intercept && runtime.version === '1.5.28') break
+          assert.ok(runtime.state === 'pending' && Date.now() < deadline)
+          await new Promise(resolve => setTimeout(resolve, 300))
+        }
+        const binary = join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh-guarded/agy')
+        const hash = createHash('sha256').update(readFileSync(binary)).digest('hex')
+        assert.equal(hash, '692c05f6c6affff185b5f786b64a9d22111f67786a6f24523f35cd30f298c3d9')
+        console.log('Reopened Web ready, verified executable', binary, hash, 'sessions to verify', history.size)
+      }
       if (!productProbe) {
         await verifyPicker(rpc, ['acme-custom-harness'], 'ptc')
         const implicit = await rpc('session/create', { request: { cwd: workDir } })
