@@ -282,6 +282,10 @@ export function fuzzyFindText(content        , oldText        )                 
 function countOccurrences(content        , oldText        )         {
 	const fuzzyContent = normalizeForFuzzyMatch(content);
 	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+	// Known issue inherited from Pi upstream; local fix deferred (2026-12-15).
+	// split() misses overlapping candidates, e.g. "aa" appears twice in "aaa".
+	// Issue: https://github.com/earendil-works/pi/issues/9697
+	// Proposed fix: https://github.com/earendil-works/pi/pull/10225
 	return fuzzyContent.split(fuzzyOldText).length - 1;
 }
 
@@ -385,6 +389,11 @@ export function applyEditsToNormalizedContent(
 	}
 
 	const baseContent = normalizedContent;
+	// Known issue inherited from Pi upstream; local fix deferred (2026-12-15).
+	// A fuzzy match in any edit rewrites every touched line from normalized text,
+	// which can change Unicode/whitespace outside the requested spans on those lines.
+	// Issue: https://github.com/earendil-works/pi/issues/10655
+	// Related proposal: https://github.com/earendil-works/pi/pull/5898
 	const replacements = usedFuzzyMatch
 		? widenReplacementsToLines(normalizedContent, replacementBaseContent, matchedEdits)
 		: matchedEdits;
