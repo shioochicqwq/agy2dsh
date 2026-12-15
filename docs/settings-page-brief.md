@@ -75,8 +75,9 @@ window.__ModuleLoader__.load({id:'agy2dsh',factory(require){
 | `prompt.identity.enabled` | boolean，`true` | AGY 默认身份 |
 | `enhancements.fileEditBackend` | `pi`\|`stock`\|`external`，`pi` | 文件编辑后端 |
 | `compactor.summarizationProvider` + `.summarizationModel` | string | **成对提交**，取值来自模型目录的"模型组 / 模型"，不写死模型名 |
-| `compactor.fallbackProvider` + `.fallbackModel` | string，空=自动 | 压缩回退模型：AGY 重放预算拒收历史时用它生成摘要。空值表示用宿主默认模型（`agentDefaultModel`），选项里**不列** `antigravity-acp` 的模型 |
-| `compactor.interceptNativeAutoCheckpoint` | boolean，`false` | 用补丁副本关闭 AGY 自动 checkpoint |
+| `compactor.fallbackEnabled` | boolean，`true` | 关闭时保留并禁用回退模型选择器，停止回退请求 |
+| `compactor.fallbackProvider` + `.fallbackModel` | string，空=自动 | AGY 整段文本重放预算拒收摘要历史时使用。空值表示用宿主默认模型（`agentDefaultModel`），选项里**不列** `antigravity-acp` 的模型 |
+| `compactor.interceptNativeAutoCheckpoint` | boolean，`true` | 用补丁副本关闭 AGY 自动 checkpoint |
 
 禁止新增可写键：可执行路径、shell 参数、token 目录、沙箱路径都属于宿主 bootstrap 配置，不能出现在表单里。
 
