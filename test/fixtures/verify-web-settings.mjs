@@ -21,16 +21,16 @@ export async function verifyWebSettings({rpc,httpRequest,base,authCookie}) {
   // The executable path is a bootstrap administrator setting, not a browser RPC.
   assert.equal((await write([{op:'set',path:['acp','executable'],value:'/not-a-command'}],clean.revision)).result?.ok,false)
   const checkpoint=['compactor','interceptNativeAutoCheckpoint']
-  assert.equal(clean.value.compactor.interceptNativeAutoCheckpoint,false)
+  assert.equal(clean.value.compactor.interceptNativeAutoCheckpoint,true)
   for(const key of ['nativeCheckpointExecutable','nativeCheckpointSha256']) {
     assert.equal((await write([{op:'set',path:['compactor',key],value:'not-writable'}],clean.revision)).result?.ok,false)
   }
-  assert.equal((await write([{op:'set',path:checkpoint,value:true}],clean.revision)).result?.ok,true)
-  const enabled=await read()
-  assert.equal(enabled.value.compactor.interceptNativeAutoCheckpoint,true)
-  assert.equal((await write([{op:'unset',path:checkpoint}],enabled.revision)).result?.ok,true)
+  assert.equal((await write([{op:'set',path:checkpoint,value:false}],clean.revision)).result?.ok,true)
+  const disabled=await read()
+  assert.equal(disabled.value.compactor.interceptNativeAutoCheckpoint,false)
+  assert.equal((await write([{op:'unset',path:checkpoint}],disabled.revision)).result?.ok,true)
   const restored=await read()
-  assert.equal(restored.value.compactor.interceptNativeAutoCheckpoint,false)
+  assert.equal(restored.value.compactor.interceptNativeAutoCheckpoint,true)
 
   // Exercise the actual volatile settings schema with a pair, without invoking a model.
   const pair = { fallbackProvider: 'fixture', fallbackModel: 'offline-summary' }

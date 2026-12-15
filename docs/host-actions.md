@@ -1,28 +1,44 @@
-# Antigravity adapter: host actions in DSH Web
+# 插件设置与宿主操作
 
-Install the bundle in the official DSH 0.3.0-rc.2 Web profile. Open the adapter under installed plugins in Settings. Status is read from the authenticated DSH host connection. It reports binary availability, source and a version where known, cached Google sign-in state, and the expected MCP channel. It never returns account identifiers, credential filenames, environment variables, commands, or raw child-process output.
+在 DSH `0.3.0-rc.2` 的 **插件 → 已安装 → AGY2DSH** 打开设置。完成 AGY 登录、准备好 DSH 模型并[安装组合包](install.md)后即可使用。以下设置均为可选项。修改后点「保存」。只读部署无法在此修改。若提示设置已变更或保存失败，重新打开页面核对后再试。
 
-## Explicit host opt-in
+## 压缩器
 
-Host-side actions are disabled by default. A host administrator can configure the **DSH Web host process** (not a browser setting) with, for example:
+| 设置 | 默认行为 | 何时调整 |
+|---|---|---|
+| 由 DSH 接管压缩 | 开启。插件在独立的 AGY 1.5.28 副本中关闭 AGY 自动检查点，由预设的 DSH 压缩器管理历史 | 若希望保留 AGY 自动压缩，或 Windows 宿主要求有效的原始签名，关闭后新建会话。新会话使用未修改的 1.5.28，DSH 压缩和 `/compact` 仍可用 |
+| 压缩模型 | 「继承」。AGY Native 和恢复的 Preview 会话默认按 DSH 规则选择摘要模型。DSH 原生和第三方预设沿用各自的压缩器 | 希望 AGY Native 用指定模型做摘要时，从模型目录选择。独立的非 AGY 摘要模型还允许在原生工具完成后检查压缩压力 |
+| 压缩回退模型 | 「宿主默认模型」。仅当 `antigravity-acp` 的摘要请求超过文本重放或结构化单步预算时，才尝试宿主默认的非 AGY 模型 | 宿主默认模型也走 AGY，或需要限定谁可接收历史时，选择可用的非 AGY 模型 |
 
-```sh
-export AGY2DSH_WEB_ACTION_ORIGIN=https://dsh.example.org
-export AGY2DSH_WEB_ACTIONS=version,install,update,login
-```
+**「继承」与「宿主默认模型」的区别**　压缩器若已为当前模型指定摘要策略，优先按该策略处理。没有指定策略或摘要模型时，DSH 内置压缩器优先沿用最后一条助手消息的提供商和模型，其次检查最近请求，再查会话启动选项。刚切换主模型、尚未收到新回答时，手动压缩仍可能使用上一模型。回退时则查询宿主新会话的默认模型。选回「继承」或「宿主默认模型」会同时清除对应的提供商和模型覆盖值。
 
-Use the actual browser origin exactly (no trailing slash, path or wildcard). HTTPS is required outside loopback. Only enable the actions needed. The authenticated endpoint additionally checks the request shape and origin; it accepts no executable, command, provider endpoint, or configuration path from the browser. Reload the host process after changing this operator policy. On multi-user or shared hosts, do not opt in unless all browser principals authorized by that DSH host may run these fixed actions.
+回退会把同一份待摘要历史交给另一提供商。请确认该提供商可以处理这些数据。回退只影响本次摘要，不改会话主模型，也不会单独启用同轮钩子。普通推理、登录失败或配额错误不会触发此回退。
 
-- **version**: allow the host to run the already configured/detected executable with only `--version` and a bounded timeout. Without this opt-in, the managed install record can still supply a version, but other installed versions are shown as unprobed.
-- **install / update**: installs only when no executable is already available. Updates only the plugin's own managed installation, never an executable selected by host configuration or PATH. Uses the official manifest, pinned download hostname, SHA-512 verification, a disk headroom check, and atomic active-record replacement. A live ACP process keeps its current binary; a new process uses the selected version. This action does not pin a new AGY version for service deployment.
-- **login**: starts the existing interactive `agy acp --login` in the DSH administrator's attached host terminal, only when that terminal supports interaction. Complete the official Google flow there. OAuth prompts and any device code remain on that terminal. Headless deployments do not expose the button; use the host terminal's `agy2dsh auth login` instead. The WebUI does not broker, copy, display, or forward OAuth credentials.
+## 失败后继续
 
-## File edit selection
+- **单步过长**　缩短当前输入或限制单次工具输出。若超限的是旧历史，可先使用 `/compact`。无法再分的单个步骤可能仍需缩小内容。插件不会静默截短或拆开成对的工具记录。
+- **摘要失败**　查看错误中的模型、状态和原因。宿主默认模型为空或仍为 AGY 时没有可用的默认回退。回退调用抛错时，宿主记录原因并保留原超限错误。修复模型可用性或选用可处理该历史的模型后再试。
+- **摘要已保存，恢复 AGY 会话失败**　保留旧会话，等在途任务结束并排除报错原因。AGY Native 重试 `/compact` 时会先尝试加载已经提交的摘要，恢复成功后无需再生成一次。下一轮输入也会检查尚未应用的摘要。
+- **切换模型失败**　在原 DSH 会话中选择可用模型再继续。若有原生后台任务，先用原模型完成收尾。切换不会搬迁运行中的命令。
 
-The Settings form writes `enhancements.fileEditBackend` to the official DSH configuration. This applies on a profile reload to Standard, PTC, Creator and their legacy aliases:
+## 适配器
 
-- `pi` (default): Pi batch `edit`, plus all unaffected stock filesystem tools.
-- `stock`: official DSH `edit`.
-- `external`: no `edit` registered by this bundle. Use when a third-party plugin owns that name.
+| 设置 | 作用范围 |
+|---|---|
+| 适配器回退模式 | 未指定预设时的插件回退值，默认为 AGY Native。DSH 全局选择保留。旧 Preview 和 E2 默认值读成 `agy-native` |
+| MCP 通道 | 默认 `auto`，兼容的 1.5.28 使用单通道。改动在新的 ACP 进程生效 |
+| 文件编辑后端 | Standard、PTC、Creator 及其旧别名默认使用 Pi 批量编辑。可选 DSH 原生 `edit`，或选「第三方 edit」让同作用域的插件独立注册。重载配置后生效。三种选择都保留 `apply_patch`，Minimal 与独立第三方预设不变 |
+| Standard 渐进披露 | 默认按需加载能确认来源的次要内置工具。第三方同名工具不自动继承此策略。工具显式声明的 `deferLoading` 优先 |
+| Antigravity 默认身份 | DSH 通过 `antigravity-acp` 推理时，替换精确匹配的上游默认身份。保留 Creator 附加说明、自定义身份及其他提供商的提示词。AGY Native 保留原生身份 |
 
-Stock `apply_patch` is retained for all three choices. Minimal and independent custom presets are not patched. A later full profile override keeps normal Cordis precedence. The package also includes `scripts/generate-presets.mjs`; `--stock-edit-overlay` emits an upstream-equivalent stock edit composition when a profile owner prefers declarative override.
+## 宿主 CLI 与管理权限
+
+「宿主 CLI」显示本机登录缓存、版本信息和预计 MCP 通道。兼容副本就绪时优先显示 `1.5.28 (agy2dsh)`，准备失败时可显示错误码。「刷新」更新诊断信息。登录缓存和版本信息无法证明某个在线模型的权限或可用额度。模型目录会优先探测 AGY，探测失败可显示内置列表，实际可用模型和推理强度以 AGY 对当前账号的响应为准。
+
+**自动准备运行副本与浏览器管理操作相互独立。** 宿主加载插件后会自动准备兼容副本。浏览器触发的版本探测、托管 CLI 安装、更新和交互登录默认关闭，不影响自动准备。宿主若已授权这些操作，页面只显示当前条件允许的按钮。
+
+- `version` 只运行已发现的 CLI 的 `--version`。`install` 只在没有 CLI 时可用，`update` 只更新插件管理的 CLI。两者按 Google 官方清单校验下载，不替换系统程序，也不会改变兼容副本锁定的版本。
+- `login` 需要宿主已连接交互终端。Google 登录过程、授权链接和设备码留在宿主终端。浏览器不接收凭据、账号、凭据路径或子进程原始输出。
+- 管理策略由宿主端的 `AGY2DSH_WEB_ACTIONS` 与 `AGY2DSH_WEB_ACTION_ORIGIN` 限定。只有已认证的连接、明确授权的操作与完全匹配的浏览器来源才可执行。来源须为 HTTPS 或回环 HTTP，不能含路径或通配符。请求只接受固定动作，不能指定程序、参数、目录或下载地址。共享宿主上的授权适用于该来源下所有获准访问的用户。
+
+实现见[设置表单](../src/webui/client.js)、[宿主操作](../src/webui/host-actions.mjs)和[摘要回退](../src/dsh-plugin/llm-provider.mjs)。

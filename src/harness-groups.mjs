@@ -1,5 +1,5 @@
 /**
- * Authoritative 3-group Harness catalog for agy2dsh (pinned to DSH 0.3.0-rc.2).
+ * New-session Harness catalog for agy2dsh (pinned to DSH 0.3.0-rc.2).
  *
  * Group 1 — AGY Native (`agy-native`):
  *   Unmodified Antigravity harness, prompt, tools, and ACP behavior.
@@ -14,8 +14,7 @@
  *     3. Keep fs-observation-policy disabled (no read-before-edit observation tax).
  *     4. Progressive tool disclosure ONLY on `standard` mode.
  *
- * Group 3 — AGY Optimized (`agy-optimized-preview`):
- *   The existing E2 benchmark remains frozen outside the selection roster.
+ * Historical IDs stay in the lookup table below for restore and research.
  */
 
 /** Upstream coding modes selected directly from @deepseek-ai/dsh-web-app@0.3.0-rc.2/presets/*.patch.yml */
@@ -154,23 +153,6 @@ export const HARNESS_GROUPS = Object.freeze([
       ),
     ),
   }),
-  Object.freeze({
-    id: 'agy-optimized',
-    name: 'AGY Optimized',
-    experimental: false,
-    description: 'AGY loop with additional guidance for editing and verification.',
-    presets: Object.freeze([
-      Object.freeze({
-        presetId: 'agy-optimized-preview',
-        order: 21,
-        name: 'AGY Optimized',
-        description: 'AGY loop with additional guidance for editing and verification.',
-        group: 'agy-optimized',
-        dshNativeMode: null,
-        experimental: false,
-      }),
-    ]),
-  }),
 ])
 
 export const ALL_PRESETS = Object.freeze(
@@ -178,10 +160,17 @@ export const ALL_PRESETS = Object.freeze(
 )
 
 const PRESET_BY_ID = new Map(ALL_PRESETS.map((p) => [p.presetId, p]))
+// Keep Preview's original execution policy (including HTTP error handling).
+// The experimental flag controls frozen E2 semantics, not catalog visibility.
+PRESET_BY_ID.set('agy-optimized-preview', Object.freeze({
+  presetId: 'agy-optimized-preview', order: 21, name: 'AGY Optimized',
+  description: 'Historical AGY Optimized Preview sessions.', group: 'agy-optimized', dshNativeMode: null,
+  compatibility: true, experimental: false,
+}))
 PRESET_BY_ID.set('agy-optimized-e2', Object.freeze({
   presetId: 'agy-optimized-e2', order: 20, name: 'AGY Optimized (Experimental · Frozen E2)',
   description: 'Frozen E2 control.', group: 'agy-optimized', dshNativeMode: null,
-  frozenArm: 'e2', experimental: true,
+  compatibility: true, frozenArm: 'e2', experimental: true,
 }))
 for (const mode of DSH_NATIVE_MODES) {
   const canonical = PRESET_BY_ID.get(mode.presetId)
@@ -191,10 +180,14 @@ for (const mode of DSH_NATIVE_MODES) {
 }
 const DSH_MODE_BY_ID = new Map(DSH_NATIVE_MODES.map((m) => [m.id, m]))
 
-// Only for the new-session roster and implicit defaults. Explicit IDs, including
-// the projection used by session resume, always resolve to their original rows.
+export function isRetiredAgyPresetId(id) {
+  return PRESET_BY_ID.get(id)?.group === 'agy-optimized'
+}
+
+// Only for the new-session roster and implicit defaults. The projection used
+// by session resume always resolves to the original row.
 export function newSessionPresetId(id) {
-  if (id === 'agy-optimized-e2') return 'agy-optimized-preview'
+  if (isRetiredAgyPresetId(id)) return 'agy-native'
   const preset = PRESET_BY_ID.get(id)
   return preset?.compatibility ? preset.upstreamPresetId : id
 }
@@ -235,5 +228,5 @@ export function parsePresetId(input) {
   if (key === 'e2' || key === 'experimental-e2') {
     return PRESET_BY_ID.get('agy-optimized-e2')
   }
-  throw new Error(`agy2dsh: unknown harness preset "${input}" (valid: ${[...PRESET_BY_ID.keys()].join(', ')})`)
+  throw new Error(`agy2dsh: unknown harness preset "${input}" (available: ${ALL_PRESETS.map(p => p.presetId).join(', ')})`)
 }

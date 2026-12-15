@@ -1,7 +1,7 @@
 {
   "name": "agy2dsh",
-  "version": "0.2.2",
-  "description": "Antigravity ACP provider, AGY Native and AGY Optimized for the DSH 0.3.0-rc.2 Web profile and third-party presets.",
+  "version": "0.3.0",
+  "description": "Antigravity ACP for AGY Native, DSH Native and third-party presets on DSH 0.3.0-rc.2 with structured history and DSH compaction.",
   "type": "module",
   "main": "./src/index.mjs",
   "bin": {

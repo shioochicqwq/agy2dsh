@@ -1,20 +1,28 @@
-# 发布清单
+# agy2dsh 0.3.0 发布清单
 
-按[兼容矩阵](compatibility.md)限定发布声明。每次更换包、宿主或 CLI 版本后重新检查对应项目。
+目标宿主为 DSH `0.3.0-rc.2`。以下是待核对项目。将每项实际结果、证据、跳过原因与适用版本记入交付记录。旧版实测见[历史记录](research/native-host-services-audit.md)，不得直接作为本版验收结果。
 
-## 候选包
+## 版本与交付包
 
-- [ ] 记录 Git 提交、包版本、系统和架构、Node、DSH、pnpm、AGY 版本。当前包为 `0.2.2`。正式发版前确认目标仓库的可用版本号和变更说明。
-- [ ] 使用目标安装的 `@deepseek-ai/dsh-web-app` 运行 `node scripts/generate-presets.mjs <包目录> --check`，核对四个预设、上游工具、压缩和权限配置。不要用版本豁免代替验收。
-- [ ] 在独立空白用户目录，设置 `AGY2DSH_DSH_DIR` 指向包含 `node_modules/@deepseek-ai/dsh` 的父目录（目标 `0.3.0-rc.2`），设 `AGY_BIN` 为不存在的测试路径，`AGY2DSH_DISABLE_LIVE_PROBE=1`。运行 `npm test`，逐条记录失败和跳过。现有 Web 测试会短暂启动回环进程。Linux 运维脚本和 POSIX 文件权限测试不作为 Windows 验收依据。
-- [ ] `git diff --check`、`npm pack --dry-run --json` 和实际打包。检查包中有入口、补丁、客户端、语言包、脚本、使用文档和许可声明，排除本机状态、测试数据及构建产物。
-- [ ] 按[安装指引](install.md)在一次性 Web profile 安装旧包、换新包、移除和重装。验证实际加载的代码、四个原生预设、两个 AGY 预设、旧 ID 和第三方扩展。验证卸载去掉注册并保留会话状态。正式版本号确定后再测跨版本升级和回退。
+- [ ] 记录提交、包版本、平台和架构、Node、DSH、pnpm、AGY 原版及运行副本摘要。核对 `engines.dsh`、可选 peer、包描述、语言资源、CLI、ACP/MCP 版本和设置页文案。
+- [ ] 用目标宿主的 `@deepseek-ai/dsh-web-app` 核对生成结果，运行 `node scripts/generate-presets.mjs <包目录> --check`。检查四个原生预设、上游 Chat、预设顺序、各自的压缩器和权限策略。
+- [ ] 在隔离环境运行仓库回归，记录成功、失败和跳过的项目。离线回归、原生 ACP 回环、真实账号推理和生产部署分开报告。对日志、截图和样本脱敏。
+- [ ] 核对 `git diff --check`、`npm pack --dry-run --json` 和实际打包清单。比对交付包 SHA-256 和解包内容，确认包含运行环境准备模块、钩子入口、预设、客户端、语言资源、文档与许可，不夹带本地二进制、会话、登录资料或验收数据。
+- [ ] 在独立 Web profile 按[安装说明](install.md)用交付包验证安装、加载、升级、回退、移除与重装，核对实际版本、设置、原生预设还原及会话状态保留。
 
-## 运行边界
+## 用户路径与兼容性
 
-- [ ] 开启编码工具后目录有六个正式项，关闭后符合上游规则。历史四个 `agy-dsh-*` 及 E2 可恢复，不重新出现在新建目录。RCM 独立核对，不由插件写配置。
-- [ ] 检查 Pi 批量编辑、Minimal 原生行为、第三方 edit 互斥、Standard 延迟工具、显式披露、第三方预设及压缩器、失败后无重复摘要、分支恢复和图片回放。
-- [ ] 在声明支持的平台检查 `initialize`、stdio 退出、MCP、附件读回和含空格路径。若要声明新版 AGY 登录后可用，需另行在获准的测试账户验证 `session/new`、工具刷新、恢复、取消和附件。空白目录收到 `agy-auth-required` 仅记录为认证边界。
-- [ ] Windows Optimized 在默认 `workspace-write` 下验证 `pwsh` 读写、退出码、输出和取消。dj-pc 仅有 Windows PowerShell 5.1，尚无 PowerShell 7 实测；不再以 MSYS2、Git Bash 或 `bash.exe` 作为验收条件。保留非 Linux 外部隔离限制。
-- [ ] 若要扩大支持声明，补 rc.2 的 [Desktop 独立 profile 和 GUI](compatibility.md#windows-desktop)、macOS、Termux、Go Local/PRoot 和 Go Remote 真机验收。参照 [Local](research/dsh-go-local.md) 和 [Remote](research/dsh-go-remote.md) 的各自清单。
-- [ ] 发布前由维护者确认版本、回退包和发布范围。测试通过不触发部署、推送、合并或发布。
+- [ ] 在 Linux x64（glibc）、Windows x64 分别记录实机环境与验证范围。使用已有 AGY 登录与 DSH 模型，按常规方式安装，无手工副本、网关、钩子或额外配置。
+- [ ] 分别核对本机原版匹配、版本不匹配自动下载 Google 历史包、缓存复用、校验失败及恢复。验证固定 AGY 1.5.28，下载包 SHA-512、原版与目标文件 SHA-256 均匹配，系统安装保持原样。
+- [ ] 核对「由 DSH 接管压缩」默认开启，关闭后新会话使用未修改的 1.5.28。分别记录原生自动检查点、手动压缩和历史保留，勿以检查点数推断完整上下文。Windows 单列原件签名、修改后副本签名失效及实际执行结果。
+- [ ] 新建入口为 AGY Native、Standard、PTC、Minimal、Creator 及获准的第三方预设。核对宿主 Chat 和编码工具开关。验证 Preview、E2 不能新建或切入，旧默认值读为 `agy-native`，原会话按旧 ID 恢复。核对四个 `agy-dsh-*` 默认映射与旧会话恢复。
+- [ ] 验证 AGY Native 原生工具、ACP 审批和 Markdown 交付物，DSH 原生及第三方预设使用 `antigravity-acp` 时仍走 DSH 工具和审批。覆盖 Pi 批量编辑、第三方 `edit` 互斥、Minimal 原生行为、Standard 渐进披露以及第三方压缩器。
+
+## 会话与失败恢复
+
+- [ ] 同一 DSH 会话切换提供商、模型和推理强度。核对实际推理路由、工具与结果唯一配对、轮中选择的生效时机、取消与下一轮恢复。
+- [ ] 核对 SQLite 独立副本、原库保留、首轮前重启、完成后分支、长历史多步、并行工具、错误与图片。检查普通步骤 190,000 字节和工具结果正文 48,000 字节的边界，单步超限须明确拒绝。
+- [ ] 检查压缩模型继承、指定模型、非 AGY 宿主默认回退、无可用回退及回退失败。验证摘要提交后重绑失败可复用原检查点，主模型不因回退而改变。
+- [ ] 检查 AGY Native 在有独立非 AGY 摘要路由时按需生成和清理临时钩子视图，原全局钩子保持不变。覆盖低压力放行、已结算工具同轮续接、未结算任务、停止确认缺失和失败恢复。无独立路由时检查轮次边界压缩与 `/compact`。
+- [ ] 核对[设置页](host-actions.md)的桌面和窄屏布局、读写、回退选项、宿主状态与默认关闭的管理操作。按[兼容范围](compatibility.md)分别记录 Web、Desktop 和远程客户端的验证条件。只对经过验证的环境给出运行结论。
+- [ ] 发布前确认交付包、回退包、版本组合和目标范围。验收、发布与部署独立记录。

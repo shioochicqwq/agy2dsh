@@ -10,6 +10,7 @@ import {
   DSH_NATIVE_MODES,
   HARNESS_GROUPS,
   isAgyManagedPresetId,
+  isRetiredAgyPresetId,
   newSessionPresetId,
   parsePresetId,
 } from '../src/harness-groups.mjs'
@@ -26,23 +27,30 @@ import {
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
-test('offers six product modes, preserving exact historical identities outside the picker', () => {
-  assert.deepEqual(HARNESS_GROUPS.map((g) => g.id), ['agy-native', 'dsh-native', 'agy-optimized'])
+test('offers five product modes, preserving exact historical identities outside the picker', () => {
+  assert.deepEqual(HARNESS_GROUPS.map((g) => g.id), ['agy-native', 'dsh-native'])
   assert.equal(HARNESS_GROUPS[0].experimental, false)
   assert.equal(HARNESS_GROUPS[1].experimental, false)
-  assert.equal(HARNESS_GROUPS[2].experimental, false)
   assert.equal(parsePresetId('agy-optimized-preview').name, 'AGY Optimized')
   assert.equal(parsePresetId('agy-optimized').presetId, 'agy-optimized-preview')
   assert.equal(parsePresetId('agy-optimized-e2').experimental, true)
-  assert.equal(newSessionPresetId('agy-optimized-e2'), 'agy-optimized-preview')
-  const cfg = normalizeConfig({ defaultPreset: 'agy-optimized-e2' })
-  assert.equal(cfg.defaultPreset, 'agy-optimized-preview')
-  assert.equal(resolveEffectiveSessionPolicy(cfg, { presetId: 'agy-optimized-e2' }).presetId, 'agy-optimized-e2')
+  for (const presetId of ['agy-optimized-e2', 'agy-optimized-preview']) {
+    assert.equal(isRetiredAgyPresetId(presetId), true)
+    assert.equal(parsePresetId(presetId).compatibility, true)
+    assert.equal(newSessionPresetId(presetId), 'agy-native')
+    const settings = Object.freeze({ defaultPreset: presetId })
+    const cfg = normalizeConfig(settings)
+    assert.equal(cfg.defaultPreset, 'agy-native')
+    assert.equal(resolveEffectiveSessionPolicy(cfg).presetId, 'agy-native')
+    assert.equal(resolveEffectiveSessionPolicy(cfg, { presetId }).presetId, presetId)
+  }
   for (const mode of DSH_NATIVE_MODES) {
     assert.equal(parsePresetId(mode.legacyPresetId).presetId, mode.legacyPresetId)
     assert.equal(newSessionPresetId(mode.legacyPresetId), mode.id)
+    assert.equal(normalizeConfig({ defaultPreset: mode.legacyPresetId }).defaultPreset, mode.id)
   }
-  for (const id of [undefined, 'agy-dsh-custom', 'agy-optimized-extra', 'acme']) {
+  for (const id of [undefined, 'agy-dsh-custom', 'agy-optimized-extra', 'agy-optimized', 'e2', 'chat', 'acme']) {
+    assert.equal(isRetiredAgyPresetId(id), false)
     assert.equal(newSessionPresetId(id), id)
   }
 
@@ -54,7 +62,6 @@ test('offers six product modes, preserving exact historical identities outside t
       'ptc',
       'minimal',
       'cordis',
-      'agy-optimized-preview',
     ],
   )
 })
@@ -130,7 +137,7 @@ test('parsePresetId resolves canonical IDs and shorthands cleanly', () => {
 
 test('package.json and cordis.patch.yml pin DSH 0.3.0-rc.2 and declare compatible presets', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.version, '0.2.2')
+  assert.equal(pkg.version, '0.3.0')
   assert.equal(AGY2DSH_VERSION, pkg.version)
   assert.equal(pkg.engines.dsh, '0.3.0-rc.2')
   assert.equal(pkg.engines.dsh, DSH_PINNED_VERSION)
@@ -142,12 +149,13 @@ test('package.json and cordis.patch.yml pin DSH 0.3.0-rc.2 and declare compatibl
   for (const lang of ['en', 'zh']) {
     const { meta } = JSON.parse(readFileSync(join(ROOT, 'locale', lang + '.json'), 'utf8'))
     assert.ok(meta.description.includes(DSH_PINNED_VERSION), lang)
+    assert.doesNotMatch(meta.description, /Optimized|Experimental|E2/, lang)
   }
 
   const yml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.doesNotMatch(yml, /includeHarnessIdentity/)
   assert.doesNotMatch(yml, /id:\s*fs-observation-policy/)
-  for (const id of ['agy-native', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']) {
+  for (const id of ['agy-native', 'agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2', 'agy-optimized-preview']) {
     assert.ok(yml.includes(`id: ${id}`), `missing preset ${id} in cordis.patch.yml`)
   }
   assert.match(yml, /^- id: preset-standard$/m)

@@ -23,6 +23,7 @@ import { openInvocationHooks } from '../acp/invocation-hooks.mjs'
 import { LOCAL_GEMINI_MARKER, openStepLoopback } from '../acp/step-loopback.mjs'
 import { DSH_APP_DATA, ensureDshProfile, markGeneration, openDshGeneration, prepareGeneration } from '../acp/dsh-generation.mjs'
 import { defaultGeminiDir, resolveAgyBinary, verifyNativeCheckpointBinary } from '../acp/agy-binary.mjs'
+import { prepareRuntime } from '../acp/compatible-runtime.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
@@ -582,7 +583,11 @@ export class AgyAcpAgent {
     const staleImport = this.nativeImport && (this.nativeContextDirty || this.nativeImport.conversationId !== this.nativeId ||
       next.model !== this.binding.model || next.reasoningEffort !== this.binding.reasoningEffort ||
       this.nativeImport.digest !== transcriptDigest(this.session.deriveMessages()))
-    if (this.nativeId && !changed && !missing && !staleImport) return
+    // A completed conversation can also go stale without a provider switch.
+    // E.g. the host may append or replace history while the worker is idle.
+    const staleCompleted = this.nativeCheckpoint?.digest && this.session.deriveMessages &&
+      this.nativeCheckpoint.digest !== transcriptDigest(splitSystemAndConversation({ messages: this.session.deriveMessages() }).messages)
+    if (this.nativeId && !changed && !missing && !staleImport && !staleCompleted) return
     if (this.previewJobs.size) throw new Error('Collect the final Preview job_output on the current model before switching')
     if (this.historyIncomplete || (this.nativeId && this._nativeHasRunningTasks()) || this.pendingPermissions.size || this.pendingQuestions.size) {
       throw new Error('AGY cannot switch models until the current tools and history have settled')
@@ -646,7 +651,10 @@ export class AgyAcpAgent {
     if (this.conn && this.launchPolicy?.key === launch.key) return this.conn
     if (this.conn) await this._closeAcp()
     const patched = this.policy.compactor.enabled ? nativeCheckpointBinary(this.config) : undefined
-    const executable = patched
+    const managed = this.policy.compactor.enabled && this.connect === openAgyAcp && !patched
+      ? await prepareRuntime({ executable: this.config.acp.executable,
+        intercept: this.config.compactor.interceptNativeAutoCheckpoint, signal: this.activeAbort?.signal }) : undefined
+    const executable = managed ? managed.path : patched
       ? await verifyNativeCheckpointBinary(patched, { executable: this.config.acp.executable, signal: this.activeAbort?.signal })
       : await this._resolveExecutable()
     const overlay = this._buildOverlay(launch)
@@ -654,7 +662,7 @@ export class AgyAcpAgent {
     const extraEnv = {
       ...(this.policy.compactor.enabled && this.policy.compactor.nativeAutoCompactOverride
         ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: this.policy.compactor.nativeAutoCompactOverride } : {}),
-      ...(patched ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}),
+      ...(patched || managed ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}),
     }
     let relay, hooks, conn
     const external = this.binding.provider !== AGY_PROVIDER_ID
@@ -668,11 +676,13 @@ export class AgyAcpAgent {
         this.stepLoopback = relay
         Object.assign(extraEnv, { GOOGLE_GEMINI_BASE_URL: relay.origin, GEMINI_API_KEY: relay.key, AGY_CLI_DISABLE_AUTO_UPDATE: '1' })
       }
-      if (this.policy.compactor.enabled && this.config.acp.nativeInvocationHooks) {
+      if (this.policy.compactor.enabled && this.config.acp.nativeInvocationHooks && !external &&
+          this.connect === openAgyAcp && this._canCompactBetweenTools(this._activeTurn?.selectedModel ?? this.binding)) {
         if (this.config.acp.nativeStepEndpoint) throw new Error('Choose only one AGY step handoff mechanism')
-        hooks = await openInvocationHooks()
+        hooks = await openInvocationHooks({ geminiDir: this.config.acp.geminiDir || defaultGeminiDir() })
         this.invocationHooks = hooks
         extraEnv.AGY2DSH_INVOCATION = hooks.path
+        if (process.versions.electron) extraEnv.ELECTRON_RUN_AS_NODE = '1'
       } else if (!external && this.policy.compactor.enabled && this.config.acp.nativeStepEndpoint) {
         const { geminiDir, appDataDir } = this.config.acp
         if (!geminiDir || !isAbsolute(geminiDir) || resolve(geminiDir) === defaultGeminiDir() || appDataDir !== 'antigravity-cli') {
@@ -689,7 +699,7 @@ export class AgyAcpAgent {
       conn = this.connect({
         executable,
         cwd: launch.cwd,
-        geminiDir: this.config.acp.geminiDir,
+        geminiDir: hooks?.geminiDir ?? this.config.acp.geminiDir,
         ...(this._appDataDir() !== DEFAULT_APP_DATA_DIR ? { appDataDir: this._appDataDir() } : {}),
         agent: overlay?.agentName,
         permissionPreset: launch.mode,
@@ -722,6 +732,7 @@ export class AgyAcpAgent {
       }
       this.acpCaps = hello.agentCapabilities ?? {}
       this.canImport = this.policy.compactor.enabled && supportsImport(hello)
+      if ((managed || patched) && !this.canImport) throw new Error('AGY worker did not confirm 1.5.28 SQLite history and session/load support')
       const params = this._sessionParams(launch.cwd, overlay)
       if (params._meta && !this.acpCaps._meta?.antigravity?.systemPrompt?.append) {
         throw new Error('AGY did not advertise support for appending the configured persona')
@@ -1209,20 +1220,24 @@ export class AgyAcpAgent {
 
   }
 
-  /** One attempt per DSH turn. Only the existing local command path can
-   * overlap running tasks. Official invocation hooks require settled results. */
-  async _continueAtGeneration({ conn, turnState: ts, prompt, stepBarrier, eventOffset: after, ownerSeq, signal, promptTimeout }) {
+  _canCompactBetweenTools(selectedModel) {
     const engine = this._compactionEngine()
     // The owner must attest an independent existing summary route. Stock
     // per-model overrides could otherwise route back into the held AGY worker.
     const side = engine?.config?.modelPolicies?.find(p =>
-      p.provider === ts.selectedModel.provider && p.model === ts.selectedModel.model)
+      p.provider === selectedModel.provider && p.model === selectedModel.model)
     const summaryProvider = side?.summarizationProvider ?? engine?.config?.summarizationProvider
     const summaryModel = side?.summarizationModel ?? engine?.config?.summarizationModel
-    if (!summaryProvider || summaryProvider === AGY_PROVIDER_ID || !summaryModel || engine.config?.auto === false ||
-        typeof engine.compactIfNeeded !== 'function' ||
-        !this.session.deriveMessages || !this._service('sessions')?.flush ||
-        typeof this.session.surface?.replaceGeneration !== 'number') return await prompt
+    return Boolean(summaryProvider && summaryProvider !== AGY_PROVIDER_ID && summaryModel && engine.config?.auto !== false &&
+      typeof engine.compactIfNeeded === 'function' && this.session.deriveMessages && this._service('sessions')?.flush &&
+      typeof this.session.surface?.replaceGeneration === 'number')
+  }
+
+  /** One attempt per DSH turn. Only the existing local command path can
+   * overlap running tasks. Official invocation hooks require settled results. */
+  async _continueAtGeneration({ conn, turnState: ts, prompt, stepBarrier, eventOffset: after, ownerSeq, signal, promptTimeout }) {
+    if (!this._canCompactBetweenTools(ts.selectedModel)) return await prompt
+    const engine = this._compactionEngine()
     const oldId = this.nativeId
     const oldGeneration = this.generation
     let admittedUpdates

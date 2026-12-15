@@ -6,18 +6,18 @@
  * ~/.dsh profiles or running services:
  *   1. Packs agy2dsh (`npm pack`) into a real installable tarball.
  *   2. Installs it via real `dsh plugin --profile web add <tgz>` on 0.3.0-rc.2.
- *   3. Verifies `dsh --profile web --dump-config` loads all 3 harness groups,
+ *   3. Verifies `dsh --profile web --dump-config` loads both harness groups,
  *      upstream canonical IDs, legacy IDs, and `agy2dsh/agent-factory`.
  *   4. Boots real `dsh web` (0.3.0-rc.2) on loopback, performs exact
  *      `ccch1mneyyy/dsh-Go` (`packages/dsh_client`) auth cookie login +
  *      Typert Remote HTTP RPC calls (`session/list`, `session/create`, `models/catalog` across
- *      AGY Native / DSH Native / Experimental E2 presets, model catalog check).
+ *      AGY Native / DSH Native, historical preset recovery, model catalog check).
  *   5. Uninstalls cleanly via real `dsh plugin --profile web remove agy2dsh`.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -197,7 +197,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     DSH_HOME: dshHome,
     DSH_TELEMETRY_DISABLED: '1',
     AGY2DSH_DISABLE_LIVE_PROBE: '1',
-    ...(productProbe ? { HOME: productProbe.home, AGY_BIN: productProbe.wrapper } : {}),
+    ...(productProbe ? { HOME: productProbe.home, AGY_BIN: productProbe.wrapper } : { HOME: workDir, USERPROFILE: workDir }),
     ...(installerPaths ? {
       ...installerPaths, npm_config_offline: 'true', COREPACK_ENABLE_NETWORK: '0',
       npm_config_userconfig: join(installerPaths.XDG_CONFIG_HOME, 'npm-user.conf'),
@@ -209,6 +209,12 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
 
   // Only the probe parent may write the receipt; subprocesses never see its path.
   if (standardProductProbe) delete env.AGY2DSH_STANDARD_PRIVATE_RECEIPT
+  if (!productProbe) {
+    delete env.DSH_PROFILE_DIR
+    assert.equal(existsSync(join(env.HOME, '.gemini')), false)
+    assert.equal(existsSync(dshHome), false)
+    console.log('Initial DSH and AGY homes empty, no plugin configuration or agent definition')
+  }
 
   const runDsh = (args) => execFileSync(process.execPath, [DSH_BIN, ...args], {
     cwd: workDir,
@@ -266,6 +272,11 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     earlyPhase('npm-pack-verified')
 
     // 2. Real DSH plugin install into isolated web profile
+    const previous = !productProbe && process.env.AGY2DSH_PREVIOUS_TARBALL
+    if (previous) {
+      runDsh(['plugin', '--profile', 'web', 'add', previous])
+      assert.match(runDsh(['--profile', 'web', '--dump-config']), /agy2dsh\/agent-factory/)
+    }
     standardOperation('dsh-plugin-add', () => runDsh(['plugin', '--profile', 'web', 'add', tgzPath,
       ...(installerPaths ? ['--store-dir', installerPaths.npm_config_store_dir, '--offline'] : [])]))
     earlyPhase('dsh-plugin-add-verified')
@@ -308,13 +319,24 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     const port = 34000 + Math.floor(Math.random() * 4000)
     const liveOverlay = join(workDir, 'product-probe.patch.yml')
     const browserProbe = !productProbe && env.AGY2DSH_TEST_CHROME && env.AGY2DSH_TEST_SCREENSHOTS
-    if (browserProbe) {
-      // Keep the browser's first-use workspace in the fixture, even without xdg-user-dir.
-      writeFileSync(liveOverlay, `- id: workspace-controller\n  config:\n    documentsDirectory: ${JSON.stringify(workDir)}\n`)
-    }
+    const formal = ['standard', 'ptc', 'minimal', 'cordis', 'agy-native']
+    const legacy = ['agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis']
+    const retired = ['agy-optimized-e2', 'agy-optimized-preview']
+    const historical = productProbe ? retired.filter(id => productProbe.modes.includes(id)) : [...legacy, ...retired]
+    const seeded = historical.map(presetId => ({ sessionId: randomUUID(), presetId }))
+    const seedPatch = seeded.length ? [
+      '- insert:',
+      '    - id: test-preset-history',
+      `      name: ${JSON.stringify(new URL('./fixtures/preset-history.mjs', import.meta.url).href)}`,
+      `      config: ${JSON.stringify({ cwd: workDir, sessions: seeded })}`,
+      '',
+    ].join('\n') : ''
+    // Keep the browser's first-use workspace in the fixture, even without xdg-user-dir.
+    const workspacePatch = browserProbe ? `- id: workspace-controller\n  config:\n    documentsDirectory: ${JSON.stringify(workDir)}\n` : ''
+    if (!productProbe) writeFileSync(liveOverlay, workspacePatch + seedPatch)
     if (productProbe) {
       const extra = standardProductProbe ? makeStandardProductOverlay(dump, standardProductProbe) : ''
-      writeFileSync(liveOverlay, '- id: session-title-llm\n  disabled: true\n' + extra)
+      writeFileSync(liveOverlay, '- id: session-title-llm\n  disabled: true\n' + seedPatch + extra)
       const probeConfig = runDsh(['--profile', 'web', '--patch', liveOverlay, '--dump-config'])
       const titleGenerator = probeConfig.split('\n- id: session-title-llm\n')[1]?.split('\n- ')[0]
       assert.ok(!titleGenerator || /\bdisabled:\s*true\b/.test(titleGenerator),
@@ -332,8 +354,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     }
     const nativeKeyImport = standardProductProbe?.credentialsInMemory ?
       ['--import', new URL('./fixtures/standard-native-deepseek-key.mjs', import.meta.url).href] : []
-    const child = spawn(process.execPath, [...nativeKeyImport, DSH_BIN, 'web',
-      ...(productProbe || browserProbe ? ['--patch', liveOverlay] : []),
+    const child = spawn(process.execPath, [...nativeKeyImport, DSH_BIN, 'web', '--patch', liveOverlay,
       '--host', '127.0.0.1', '--port', String(port),
       '--no-open'], {
       cwd: workDir,
@@ -348,8 +369,6 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
-    const formal = ['standard', 'ptc', 'minimal', 'cordis', 'agy-native', 'agy-optimized-preview']
-    const historical = ['agy-dsh-standard', 'agy-dsh-ptc', 'agy-dsh-minimal', 'agy-dsh-cordis', 'agy-optimized-e2']
     const history = new Map()
     const launchUrl = await waitForWebLaunch(child, standardProductProbe ?
       { diagnosticPort: port, timeoutMs: 55_000 } : undefined)
@@ -386,7 +405,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       assert.deepEqual(rows.filter(row => row.broken !== undefined), [])
       assert.deepEqual(rows.filter(row => row.isDefault).map(row => row.id), [defaultId])
       assert.deepEqual(rows.slice(0, 5).map(row => row.name), Array(5).fill(undefined))
-      assert.deepEqual(rows.slice(5, 7).map(row => row.name), ['AGY Native', 'AGY Optimized'])
+      assert.equal(rows[5].name, 'AGY Native')
     }
     async function records(rpc, sessionId) {
       const { result } = await rpc('session/events', { request: { address: { kind: 'session', sessionId } } })
@@ -435,7 +454,26 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
         headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"status"}' })
       assert.equal(hostStatus.status, 200, 'enabled bundle exposes the authenticated diagnostics endpoint')
       const safeStatus = JSON.parse(hostStatus.body)
-      assert.deepEqual(Object.keys(safeStatus).sort(), ['actions', 'auth', 'binary', 'mcp', 'ok'])
+      assert.deepEqual(Object.keys(safeStatus).sort(), ['actions', 'auth', 'binary', 'mcp', 'ok', 'runtime'])
+      assert.ok(Object.keys(safeStatus.runtime).every(key => ['state', 'version', 'intercept', 'code'].includes(key)))
+      assert.ok(['pending', 'missing', 'ready', 'error'].includes(safeStatus.runtime.state))
+      assert.equal(safeStatus.runtime.version, '1.5.28')
+      assert.equal(safeStatus.runtime.intercept, true)
+      if (process.env.AGY2DSH_CHECK_PREPARATION === '1') {
+        const deadline = Date.now() + 45_000
+        while (safeStatus.runtime.state === 'pending' && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 300))
+          const next = await httpRequest(hostPath, { method: 'POST',
+            headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"status"}' })
+          safeStatus.runtime = JSON.parse(next.body).runtime
+        }
+        assert.equal(safeStatus.runtime.state, 'ready', JSON.stringify(safeStatus.runtime))
+        const runtime = JSON.parse(readFileSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh/runtime.json')))
+        assert.equal(runtime.sha256, 'd738e6b807fc2cf7b7bfce45088b85610855dd2bc7e772f9760b3333523d1553')
+        assert.ok(existsSync(join(env.HOME, '.gemini/config/agents/agy2dsh-bridge.md')))
+        console.log(`Official Web ${previous ? 'upgrade' : 'fresh install'} ready, worker ${runtime.version} ${runtime.sha256}`)
+      }
+      if (safeStatus.runtime.code !== undefined) assert.match(safeStatus.runtime.code, /^[A-Z0-9_]+$/)
       assert.deepEqual(Object.keys(safeStatus.binary).sort(), ['found', 'source', 'version'])
       assert.deepEqual(safeStatus.actions, { install: false, update: false, login: false })
       const refusedInstall = await httpRequest(hostPath, { method: 'POST',
@@ -462,11 +500,10 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       const agyGroup = (catalog.result.value?.groups ?? []).find((g) => g.id === 'antigravity-acp')
       assert.ok(agyGroup && agyGroup.models.length > 0, 'antigravity-acp group should advertise models')
 
-      // Verify creating sessions across all 3 Harness Groups over the Typert Remote surface a dsh-Go client uses!
+      // Exercise the same Remote creation boundary used by Web and dsh-Go.
       const createdIds = []
       const sessionsForProbe = new Map()
-      // Seed historical IDs explicitly. The picker must never offer them.
-      const presetsToCreate = productProbe?.existingLoginNativeOnly ? ['agy-native'] : [...formal, ...historical, ...(!productProbe ? ['chat'] : [])]
+      const presetsToCreate = productProbe?.existingLoginNativeOnly ? ['agy-native'] : [...formal, ...(!productProbe ? ['chat'] : [])]
       for (const presetId of presetsToCreate) {
         const created = await rpc('session/create', { request: { cwd: workDir, agentPreset: presetId } })
         assert.equal(created.status, 200, `session/create ${presetId}: ${JSON.stringify(created.envelope)}`)
@@ -494,6 +531,14 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
         }
       }
 
+      for (const { sessionId, presetId } of seeded) {
+        const before = await records(rpc, sessionId)
+        assert.equal(before[0]?.event.type, 'session/title', presetId)
+        const projection = await rpc('session/projections', { request: { sessionId } })
+        assert.equal(projection.result?.value?.values.agentPreset, presetId)
+        if (productProbe) sessionsForProbe.set(presetId, sessionId)
+        else history.set(sessionId, { presetId, before })
+      }
       if (productProbe) await runProductModelProbe(rpc, { config: productProbe, sessions: sessionsForProbe })
 
       // Verify sessions are persisted and visible in session/list (dsh-Go reconnect/resync contract)
@@ -506,6 +551,22 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
         assert.equal(row.agentAvailable, true, `expected agentAvailable=true for ${id}`)
       }
       if (!productProbe) {
+        const sessionId = sessionsForProbe.get('standard')
+        for (const agentPreset of retired) {
+          for (const request of [{ cwd: workDir, agentPreset }, { cwd: workDir, agentPreset, sessionId }]) {
+            const denied = await rpc('session/create', { request })
+            assert.equal(denied.result?.error?.code, 'agent-preset/invalid', agentPreset)
+          }
+          const selected = await rpc('agentPresets/select', { agentId: sessionId, agentPreset })
+          assert.equal(selected.result?.error?.code, 'agent-preset/invalid', agentPreset)
+          const projection = await rpc('session/projections', { request: { sessionId } })
+          assert.equal(projection.result?.value?.values.agentPreset, 'standard')
+          const oldDefault = await rpc('settings/update', { ns: 'agent-preset-registry', patch: { selectedDefault: agentPreset } })
+          assert.equal(oldDefault.result?.ok, true)
+          await verifyPicker(rpc, [], 'agy-native')
+          const implicit = await rpc('session/create', { request: { cwd: workDir } })
+          assert.equal(implicit.result?.value?.agentPreset, 'agy-native')
+        }
         const saved = await rpc('settings/update', { ns: 'agent-preset-registry', patch: { selectedDefault: 'agy-dsh-ptc' } })
         assert.equal(saved.result?.ok, true, JSON.stringify(saved.result))
       }
@@ -556,7 +617,10 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
         const after = await records(rpc, sessionId)
         assert.deepEqual(after.slice(0, before.length), before)
         const appended = after.slice(before.length).map(row => row.event.type)
-        assert.deepEqual(appended, ['session/end-seed', 'session/title'], presetId)
+        // First restore persists resolved permission defaults for these unmounted seeds.
+        const defaults = before.some(row => row.event.type === 'permission/preset') ? [] : ['permission/preset', 'sandbox/mode', 'approval/policy']
+        assert.deepEqual(appended, ['session/end-seed', ...defaults, 'session/title'], presetId)
+        console.log(`Cold resume preserved ${presetId} and ${before.length} original records`)
         assert.equal(after.at(-1).event.seq, resumed.result.value.seq)
       }
     } finally {

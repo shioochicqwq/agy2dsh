@@ -2,7 +2,7 @@
  * Centralized orthogonal configuration for agy2dsh.
  *
  * Orthogonal dimensions:
- *   1. Harness selection (3 groups: agy-native, dsh-native:<mode>, agy-optimized-preview,
+ *   1. Harness selection (2 groups: agy-native, dsh-native:<mode>,
  *      PLUS any third-party / stock DSH preset using the `antigravity-acp` provider)
  *   2. Permission preset & optional OS sandbox (read-only / workspace-write / danger-full-access)
  *   3. Compactor mode (native vs external; DSH Native & third-party presets use DSH `ctx.compaction`)
@@ -62,7 +62,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   compactor: Object.freeze({
     // A hint consumed by AGY where supported; not a proven ACP disabler.
     nativeAutoCompactOverride: NATIVE_COMPACT_MAX_OVERRIDE,
-    interceptNativeAutoCheckpoint: false,
+    interceptNativeAutoCheckpoint: true,
     summarizationProvider: '',
     summarizationModel: '',
     // Route used to summarize when the AGY replay budget rejects the history.
@@ -106,8 +106,7 @@ export function normalizeConfig(raw = {}) {
     // Host-only opt-in for a dedicated, keyless, owner-operated Gemini gateway.
     nativeStepEndpoint: typeof rawAcp.nativeStepEndpoint === 'string' && rawAcp.nativeStepEndpoint.trim()
       ? rawAcp.nativeStepEndpoint.trim() : undefined,
-    // Requires separately registered AGY command hooks. Never install them here.
-    nativeInvocationHooks: rawAcp.nativeInvocationHooks === true,
+    nativeInvocationHooks: rawAcp.nativeInvocationHooks !== false && !rawAcp.nativeStepEndpoint,
     turnTimeoutMs: rawAcp.turnTimeoutMs === 0 || rawAcp.turnTimeoutMs === null
       ? 0
       : clampInt(rawAcp.turnTimeoutMs, DEFAULT_CONFIG.acp.turnTimeoutMs, 10_000, 86_400_000),
@@ -150,7 +149,7 @@ export function normalizeConfig(raw = {}) {
   const fallbackModel = typeof rawComp.fallbackModel === 'string' ? rawComp.fallbackModel.trim() : ''
   const compactor = {
     nativeAutoCompactOverride,
-    interceptNativeAutoCheckpoint: rawComp.interceptNativeAutoCheckpoint === true,
+    interceptNativeAutoCheckpoint: rawComp.interceptNativeAutoCheckpoint !== false,
     nativeCheckpointExecutable: typeof rawComp.nativeCheckpointExecutable === 'string' ? rawComp.nativeCheckpointExecutable.trim() : '',
     nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
     summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',
@@ -187,10 +186,11 @@ export function normalizeConfig(raw = {}) {
   }
 }
 
-/** Select only the owner-pinned artifact. No environment or PATH discovery for the copy. */
+/** Preserve an existing administrator pin. Automatic preparation handles empty settings. */
 export function nativeCheckpointBinary(config) {
   const { interceptNativeAutoCheckpoint, nativeCheckpointExecutable, nativeCheckpointSha256 } = config.compactor
-  return interceptNativeAutoCheckpoint ? { path: nativeCheckpointExecutable, sha256: nativeCheckpointSha256 } : undefined
+  return interceptNativeAutoCheckpoint && (nativeCheckpointExecutable || nativeCheckpointSha256)
+    ? { path: nativeCheckpointExecutable, sha256: nativeCheckpointSha256 } : undefined
 }
 
 /**

@@ -28,6 +28,8 @@ test('product probe requires explicit marked independent test profile and bounde
     assert.deepEqual(requestedProductProbe({
       ...env, AGY2DSH_PRODUCT_MODES: PRODUCT_MODES.join(','),
     }).modes, PRODUCT_MODES)
+    assert.deepEqual(PRODUCT_MODES, ['agy-native', 'standard', 'ptc', 'minimal', 'cordis'])
+    assert.deepEqual(requestedProductProbe({ ...env, AGY2DSH_PRODUCT_MODES: 'agy-optimized-preview' }).modes, ['agy-optimized-preview'])
     assert.throws(() => requestedProductProbe({ ...env, AGY2DSH_PRODUCT_MODES: 'standard,standard' }), /invalid/)
     assert.throws(() => requestedProductProbe({ ...env, AGY2DSH_PRODUCT_MODES: 'agy-optimized-e2' }), /invalid/)
     const reusedLogin = { ...env, AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY: '1' }

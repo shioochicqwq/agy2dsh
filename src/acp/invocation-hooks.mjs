@@ -1,8 +1,55 @@
-import { mkdtemp, rmdir } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+// AGY finds hooks relative to --gemini-dir. Give the worker a temporary
+// configuration view, leaving the actual login, stores and global hooks alone.
+async function workerProfile(geminiDir) {
+  const root = resolve(geminiDir)
+  const base = join(root, 'agy2dsh', 'workers')
+  await mkdir(base, { recursive: true, mode: 0o700 })
+  const view = await mkdtemp(join(base, 'acp-'))
+  async function mount(subdir, skip) {
+    const src = join(root, subdir)
+    const dest = join(view, subdir)
+    await mkdir(dest, { recursive: true, mode: 0o700 })
+    const names = await readdir(src).catch(error => { if (error.code === 'ENOENT') return []; throw error })
+    for (const name of names) {
+      if (skip.includes(name.toLowerCase())) continue
+      const from = join(src, name), to = join(dest, name)
+      if (process.platform !== 'win32') await symlink(from, to)
+      else if ((await stat(from)).isDirectory()) await symlink(from, to, 'junction')
+      else await link(from, to)
+    }
+  }
+  try {
+    await mkdir(join(root, 'antigravity-cli'), { recursive: true, mode: 0o700 })
+    await mount('', ['config', 'agy2dsh'])
+    await mount('config', ['hooks.json'])
+    const old = await readFile(join(root, 'config', 'hooks.json'), 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return '{}'
+      throw error
+    })
+    let config
+    try { config = JSON.parse(old) } catch { throw new Error('Invalid AGY config/hooks.json') }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Expected an AGY hooks object')
+    const script = fileURLToPath(new URL('../../bin/agy-invocation-hook.mjs', import.meta.url))
+    const quote = value => process.platform === 'win32' ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`
+    const command = `${quote(process.execPath)} ${quote(script)}`
+    const hook = { command, timeout: 120 }
+    if (!Object.values(config).some(c => c?.PreInvocation?.some?.(h => h.command?.includes('agy-invocation-hook.mjs')))) {
+      config[`agy2dsh-${randomUUID()}`] = { PreInvocation: [hook], PostToolUse: [{ matcher: '*', hooks: [hook] }], Stop: [hook] }
+    }
+    await writeFile(join(view, 'config', 'hooks.json'), JSON.stringify(config), { flag: 'wx', mode: 0o600 })
+    return view
+  } catch (error) {
+    await rm(view, { recursive: true, force: true })
+    throw error
+  }
+}
 
 /** A Windows named pipe has no filesystem entry, so it needs no temporary
  * directory or cleanup. */
@@ -14,7 +61,7 @@ export function invocationPipePath({ pid = process.pid, id = randomUUID() } = {}
  * directory and socket; Windows uses a named pipe. The hook supplies timing
  * and correlation only. Tool data and permission decisions stay on the
  * original ACP connection. */
-export async function openInvocationHooks() {
+export async function openInvocationHooks({ geminiDir } = {}) {
   const dir = process.platform === 'win32' ? undefined : await mkdtemp(join(tmpdir(), 'agy2dsh-'))
   const path = dir ? join(dir, 'invocation.sock') : invocationPipePath()
   let active
@@ -45,9 +92,14 @@ export async function openInvocationHooks() {
     if (dir) await rmdir(dir).catch(() => {})
     throw error
   }
-  let closing
+  let view, closing
+  try { if (geminiDir) view = await workerProfile(geminiDir) } catch (error) {
+    server.close()
+    if (dir) await rmdir(dir).catch(() => {})
+    throw error
+  }
   return {
-    path,
+    path, geminiDir: view,
     arm({ nativeId, signal }) {
       if (active || closing || signal.aborted) return
       const { promise: reached, resolve } = Promise.withResolvers()
@@ -98,7 +150,9 @@ export async function openInvocationHooks() {
     close() {
       active?.release()
       for (const socket of sockets) socket.destroy()
-      return closing ??= new Promise(resolve => server.close(resolve)).then(() => dir && rmdir(dir))
+      return closing ??= new Promise(resolve => server.close(resolve)).then(() => Promise.all([
+        dir && rmdir(dir), view && rm(view, { recursive: true, force: true, maxRetries: 3 }),
+      ]))
     },
   }
 }

@@ -5,8 +5,10 @@ import { userInfo } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
 export const PRODUCT_MODES = Object.freeze([
-  'agy-native', 'standard', 'ptc', 'minimal', 'cordis', 'agy-optimized-preview',
+  'agy-native', 'standard', 'ptc', 'minimal', 'cordis',
 ])
+// Explicit isolated Preview probes resume the stored fixture in the Web test.
+const PROBE_MODES = [...PRODUCT_MODES, 'agy-optimized-preview']
 
 /**
  * Opt-in only. The DSH HOME and workspace stay isolated. The wrapper normally
@@ -32,7 +34,7 @@ export function requestedProductProbe(env = process.env) {
   }
   const modes = env.AGY2DSH_PRODUCT_MODES?.split(',') ?? ['agy-native']
   if (modes.length === 0 || new Set(modes).size !== modes.length ||
-      modes.some((name) => !PRODUCT_MODES.includes(name))) {
+      modes.some((name) => !PROBE_MODES.includes(name))) {
     throw new Error('invalid product probe mode list')
   }
   const existingLoginNativeOnly = env.AGY2DSH_PRODUCT_EXISTING_LOGIN_NATIVE_ONLY === '1'

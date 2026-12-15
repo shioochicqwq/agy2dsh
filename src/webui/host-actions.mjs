@@ -61,6 +61,7 @@ async function requireFreeSpace(directory) {
 export function createHostActionHandler(getConfig, {
   policy = hostActionPolicy(),
   inspectBinary = inspectAgyBinary,
+  runtimeStatus,
   inspectAuth = inspectAgyAuth,
   update = updateAgyBinary,
   login = runNativeAgyLogin,
@@ -118,6 +119,7 @@ export function createHostActionHandler(getConfig, {
         return reply(200, {
           ok: true,
           binary: { found: binary.found === true, source: binary.source, version },
+          ...(runtimeStatus ? { runtime: runtimeStatus() } : {}),
           auth: READABLE_STATUS.has(auth.status) ? auth.status : 'unknown',
           mcp: { configured: mode, detected: mode !== 'auto' ? mode : unified === null ? 'unknown' : unified ? 'unified' : 'dual' },
           actions: {

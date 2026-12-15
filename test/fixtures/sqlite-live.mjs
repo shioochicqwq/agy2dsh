@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { AgyBridgeHost } from '../../src/acp/agy-bridge-host.mjs'
+import { openAgyAcp } from '../../src/acp/agy-acp.mjs'
 import { conversationStorePath } from '../../src/acp/conversation-store.mjs'
 import { AgyStateStore } from '../../src/acp/state-store.mjs'
 import { planTurn, transcriptDigest } from '../../src/acp/reconcile.mjs'
@@ -167,6 +168,8 @@ try {
     deriveMessages: () => [...messages, ...events.flatMap(e => e.type === 'user/message' ? [e.data]
       : e.type === 'assistant/message' ? [e.data.message] : [])] }
   const native = () => new AgyAcpAgent({ ctx: {}, session, stateStore: new AgyStateStore(stateFile), presetId: 'agy-native',
+    // This reference test deliberately wraps the stock CLI in a network-isolated shell.
+    connect: options => openAgyAcp({ ...options, executable }),
     options: { model: opts.model, reasoningEffort: 'low' }, config: normalizeConfig({ acp: { executable, geminiDir } }) })
   const previous = count()
   host = native()

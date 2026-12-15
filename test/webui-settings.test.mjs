@@ -107,25 +107,29 @@ test('native bundle page registers only while served; stages a version-fenced mo
   const first = env.render()
   assert.equal(first.type, 'SettingsForm')
   const pickerByLabel = (view, label) => findAll(view, (n) => typeof n.type === 'function' && n.props?.label === label && typeof n.props?.pick === 'function')[0].props
-  assert.equal(pickerByLabel(first, 'mode').value, 'agy-optimized-preview')
+  assert.equal(pickerByLabel(first, 'mode').value, 'agy-native')
   assert.deepEqual(
     Array.from(pickerByLabel(first, 'mode').options.slice(1), (item) => item.label),
-    ['DSH Standard', 'PTC', 'Minimal', 'Creator', 'AGY Native', 'AGY Optimized'],
+    ['DSH Standard', 'PTC', 'Minimal', 'Creator', 'AGY Native'],
   )
+  value.defaultPreset = 'agy-optimized-preview'
+  assert.equal(pickerByLabel(env.render(), 'mode').value, 'agy-native')
+  assert.equal(value.defaultPreset, 'agy-optimized-preview')
+  assert.deepEqual(env.ops, [])
   value.defaultPreset = 'agy-dsh-cordis'
   assert.equal(pickerByLabel(env.render(), 'mode').value, 'cordis')
   assert.equal(env.render().props.state.dirty, false)
 
   const checkpointSwitch = findAll(first, (n) => n.type === 'Switch' && n.props?.label === 'nativeCheckpoint')[0]
-  assert.equal(checkpointSwitch.props.checked, false)
-  checkpointSwitch.props.onChange(true)
+  assert.equal(checkpointSwitch.props.checked, true)
+  checkpointSwitch.props.onChange(false)
   pickerByLabel(first, 'provider').pick(JSON.stringify(['other', 'example']))
   assert.equal(env.ops.length, 0)
   await env.render().props.onSave()
   assert.deepEqual(
     JSON.parse(JSON.stringify(env.ops)),
     [[[
-      { op: 'set', path: ['compactor', 'interceptNativeAutoCheckpoint'], value: true },
+      { op: 'set', path: ['compactor', 'interceptNativeAutoCheckpoint'], value: false },
       { op: 'set', path: ['compactor', 'summarizationProvider'], value: 'other' },
       { op: 'set', path: ['compactor', 'summarizationModel'], value: 'example' },
     ], 11]],

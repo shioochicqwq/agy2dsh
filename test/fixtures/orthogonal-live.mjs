@@ -10,9 +10,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const mode = process.argv[2]
 const long = process.argv.includes('--long')
+// Exercise the AGY Native loop with the already configured DSH provider when
+// this machine has no independent Google login. Never report this as Hydrogen.
+const externalOnly = process.argv.includes('--external-only')
 const useGpt = mode === 'A' && (!long || process.argv.includes('--gpt'))
 const emit = data => process.stdout.write(JSON.stringify(data) + '\n')
 const diagnostic = err => err?.message === 'no adapter registered for provider "unregistered-acceptance-provider"'
@@ -31,8 +35,8 @@ async function registerProviders(ctx, load, anchor) {
   const config = id => entries.find(row => row.id === id && !row.disabled)?.config
   const official = config('llm-deepseek')
   const magpie = config('llm-pi-ai')?.providers?.magpie
-  check(official?.apiKeyEnv && !official.baseURL && !process.env.DEEPSEEK_BASE_URL)
-  const withGpt = useGpt || ['providers', 'smoke'].includes(mode)
+  check(entries.some(row => row.id === 'llm-deepseek' && !row.disabled) && !official?.baseURL && !process.env.DEEPSEEK_BASE_URL)
+  const withGpt = useGpt || mode === 'providers' || (mode === 'smoke' && process.argv[3] !== deep.provider)
   if (withGpt) {
     check(magpie?.apiKeyEnv && magpie.models.some(m => m.id === gpt.model))
     check(new URL(magpie.baseURL).origin === 'http://127.0.0.1:3425')
@@ -142,12 +146,21 @@ const ordered = positions => positions.every((pos, i) => pos >= 0 && (!i || pos 
 async function sqlitePositions(geminiDir, id, external, history) {
   const { DatabaseSync } = await import('node:sqlite')
   const { conversationStorePath } = await import('../../src/acp/conversation-store.mjs')
+  const { one } = await import('../../src/acp/protobuf.mjs')
   const { DSH_APP_DATA } = await import('../../src/acp/dsh-generation.mjs')
   const db = new DatabaseSync(conversationStorePath(geminiDir, id, external ? DSH_APP_DATA : undefined), { readOnly: true })
   try {
-    const rows = db.prepare('SELECT idx FROM steps WHERE step_type = ? AND instr(step_payload, ?) > 0')
+    // A live reply or reasoning block can quote a receipt. Match the complete
+    // message in BOTH AGY text fields, never a substring of a protobuf blob.
+    const rows = db.prepare('SELECT idx,step_payload FROM steps WHERE step_type = ? AND instr(step_payload, ?) > 0')
     return history.texts.map((text, i) => {
-      const found = rows.all(history.messages[i].role === 'user' ? 14 : 15, Buffer.from(text))
+      const user = history.messages[i].role === 'user', expected = Buffer.from(text)
+      const found = rows.all(user ? 14 : 15, expected).filter(({ step_payload }) => {
+        const body = one(step_payload, user ? 19 : 20)
+        const value = one(body, user ? 2 : 1, 2, Buffer.alloc(0))
+        if (!expected.equals(value)) return false
+        return expected.equals(user ? one(one(body, 3), 1) : one(body, 8))
+      })
       return found.length === 1 ? found[0].idx : -1
     })
   } finally { db.close() }
@@ -176,7 +189,7 @@ async function acceptance(ctx, load, cleanup) {
   process.argv[1] = join(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
   const summary = { summarizationProvider: deep.provider, summarizationModel: deep.model }
   const config = { stateFile: join(scratch, 'bindings.json'), compactor: summary,
-    acp: { geminiDir, executable: process.env.AGY_BIN, turnTimeoutMs: 120_000 },
+    acp: { geminiDir, turnTimeoutMs: 120_000 },
     permission: { defaultPreset: 'workspace-write', allowDangerFullAccess: false,
       sandbox: { enabled: process.env.AGY_TEST_BWRAP === '1' } } }
   stage = 'session services'
@@ -212,11 +225,11 @@ async function acceptance(ctx, load, cleanup) {
   await ctx.plugin(await import('../../src/index.mjs'), config)
   await ctx.plugin(factory)
   const sessionId = `live_${randomUUID()}`
-  const first = ['C', 'D'].includes(mode) ? deep : agy
+  const first = externalOnly || ['C', 'D'].includes(mode) ? deep : agy
   const { agent, dispose } = await ctx.agents.create({ sessionId, meta: { cwd, agentPreset: preset }, agentOptions: first })
   cleanup.defer(dispose)
   const { session } = agent
-  emit({ mode, preset, agent: agent.constructor.name, compact, ...(long && { long, useGpt }) })
+  emit({ mode, preset, agent: agent.constructor.name, compact, externalOnly, ...(long && { long, useGpt }) })
 
   // Observe resolved, streaming requests independently of model/selection events.
   const calls = []
@@ -342,7 +355,14 @@ async function acceptance(ctx, load, cleanup) {
   const edit = (route, phase) => turn(route, `Use only the edit tool on ${file} to replace phase=${phase - 1} with phase=${phase}. ` +
     'Preserve all other bytes. Reply with the badge from the first turn' + (history ? ' and both archive keys A and B.' : '.'),
     'edit', phase, history ? [badge, history.head, history.tail] : [badge])
-  await edit(first === deep ? agy : deep, 1)
+  await edit(first === deep && !externalOnly ? agy : deep, 1)
+  if (externalOnly) {
+    const saved = agent.nativeId
+    await agent._closeAcp()
+    await turn(deep, 'No tools. Reply with the original pin and the badge.', null, 1, [pin, badge])
+    check(saved && agent.nativeId === saved)
+    emit({ resumed: true })
+  }
   if (useGpt) await edit(gpt, 2)
   const phase = useGpt ? 2 : 1
   await turn(first, `Read ${file} again with the read tool. Reply with the original badge, pin and current phase=N.` +
@@ -369,7 +389,7 @@ async function acceptance(ctx, load, cleanup) {
     check(result?.shadowedSeqs.length > 0 && calls.length === 1 && calls[0].purpose === 'compaction' &&
       matches(calls[0], deep) && calls[0].finish === 'stop' && retainedArchive && !retained.includes('Archived filler.'))
     compacted = true
-    await turn(history ? agy : first, history ? 'No tools. Give the archive code and the original badge.'
+    await turn(history && !externalOnly ? agy : first, history ? 'No tools. Give the archive code and the original badge.'
       : 'No tools. Give the archive code from the very first turn and original badge.', null, phase, [archive, badge])
   }
   if (mode === 'D') {
@@ -397,12 +417,13 @@ async function acceptance(ctx, load, cleanup) {
 async function main() {
   check(['providers', 'smoke', 'A', 'B', 'C', 'D'].includes(mode))
   check(!long || ['A', 'B', 'C'].includes(mode))
+  check(!externalOnly || (mode === 'A' && long && !useGpt))
   check(!process.argv.includes('--gpt') || mode === 'A')
   stage = 'runtime'
   const anchor = join(process.env.DSH_INSTALL_DIR, 'package.json')
   const req = createRequire(anchor)
   check(req(anchor).version === '0.3.0-rc.2' && req(anchor).name === '@deepseek-ai/dsh')
-  const load = id => import(req.resolve('@deepseek-ai/' + id))
+  const load = id => import(pathToFileURL(req.resolve('@deepseek-ai/' + id)).href)
   const { Context } = await load('cordis')
   await using cleanup = new AsyncDisposableStack()
   const ctx = new Context()

@@ -395,14 +395,13 @@ export function classifyDshFailure(error, { geminiDir } = {}) {
 export async function ensureBridgeAgentDefinition(geminiDir) {
   const root = geminiDir || defaultGeminiDir()
   const target = path.join(root, 'config', 'agents', `${BRIDGE_AGENT_NAME}.md`)
-  try {
-    const existing = await fs.readFile(target, 'utf8')
-    if (existing === BRIDGE_AGENT_MARKDOWN) return target
-  } catch {
-    /* create */
+  await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
+  try { await fs.writeFile(target, BRIDGE_AGENT_MARKDOWN, { flag: 'wx', mode: 0o600 }) } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    if ((await fs.readFile(target, 'utf8')).replaceAll('\r\n', '\n') !== BRIDGE_AGENT_MARKDOWN) {
+      throw Object.assign(new Error(`Existing AGY agent conflicts with the required tool-free bridge at ${target}`), { code: 'AGY_BRIDGE_CONFLICT' })
+    }
   }
-  await fs.mkdir(path.dirname(target), { recursive: true })
-  await fs.writeFile(target, BRIDGE_AGENT_MARKDOWN, 'utf8')
   return target
 }
 
@@ -434,13 +433,14 @@ export async function startDefaultBridgeTransport({
   turnTimeoutMs = 0,
   nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
   nativeCheckpointCopy,
+  prepareWorker,
   signal,
   onCall,
   onUpdate,
 }) {
   const bin = nativeCheckpointCopy
     ? await verifyNativeCheckpointBinary(nativeCheckpointCopy, { executable, signal })
-    : await resolveAgyBinary({ executable, autoInstall })
+    : prepareWorker ? (await prepareWorker(signal)).path : await resolveAgyBinary({ executable, autoInstall })
   signal?.throwIfAborted()
   const effectiveGeminiDir = geminiDir || defaultGeminiDir()
   await ensureBridgeAgentDefinition(effectiveGeminiDir)
@@ -450,7 +450,7 @@ export async function startDefaultBridgeTransport({
   const initialLazy = progressiveDisclosure === 'native' && Array.isArray(lazyTools) ? lazyTools : []
   const hasAnyTools = initialEager.length > 0 || initialLazy.length > 0
 
-  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin, { disableAutoUpdate: Boolean(nativeCheckpointCopy) }) : null
+  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin, { disableAutoUpdate: true }) : null
   const resolvedChannelMode =
     mcpChannelMode === 'unified'
       ? 'unified'
@@ -630,6 +630,7 @@ export async function startDefaultBridgeTransport({
   const exited = conn.finished.then((r) => r?.code ?? 0)
   return {
     connection,
+    requireImport: Boolean(prepareWorker || nativeCheckpointCopy),
     exited,
     close,
     pid: conn.pid,
@@ -848,6 +849,7 @@ export class AgyBridgeHost {
     turnTimeoutMs = 0,
     nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
     nativeCheckpointCopy,
+    prepareWorker,
     onModelContextWindow,
     stateStore,
     onCheckpointError,
@@ -873,6 +875,7 @@ export class AgyBridgeHost {
       turnTimeoutMs: Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : 0,
       nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
       nativeCheckpointCopy,
+      prepareWorker,
       stateStore,
       onModelContextWindow: typeof onModelContextWindow === 'function' ? onModelContextWindow : undefined,
       onCheckpointError: typeof onCheckpointError === 'function' ? onCheckpointError : undefined,
@@ -1380,6 +1383,7 @@ export class AgyBridgeHost {
       turnTimeoutMs: this.#options.turnTimeoutMs,
       nativeAutoCompactOverride: this.#options.nativeAutoCompactOverride,
       nativeCheckpointCopy: this.#options.nativeCheckpointCopy,
+      prepareWorker: this.#options.prepareWorker,
       signal: step.controller.signal,
       onCall: async (name, args, id) => {
         try {
@@ -1445,6 +1449,10 @@ export class AgyBridgeHost {
       }),
     )
     agy.canImport = supportsImport(hello)
+    if (transport.requireImport && !agy.canImport) {
+      this.#stopProcess()
+      throw new Error('AGY worker did not confirm 1.5.28 SQLite history and session/load support')
+    }
   }
 
   #stopProcess() {

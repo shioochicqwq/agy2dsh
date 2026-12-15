@@ -38,8 +38,8 @@ window.__ModuleLoader__.load({
       fallback: 'Compaction fallback model',
       fallbackAuto: 'Host default model',
       fallbackHelp: 'If AGY rejects the history as too large to replay, this model receives it for summarization. The host default works only if it is outside AGY.',
-      nativeCheckpoint: 'Disable AGY auto-checkpoints',
-      nativeCheckpointHelp: 'Uses a host-verified patched CLI copy with SHA-256 pinning; verification failure blocks launch. Applies to new sessions or after profile reload.',
+      nativeCheckpoint: 'Let DSH manage compaction',
+      nativeCheckpointHelp: 'The plugin prepares a separate AGY worker. Turn this off to allow AGY automatic checkpoints again. Applies to new sessions.',
       inherit: 'Inherit',
       save: 'Save',
       saving: 'Saving…',
@@ -93,8 +93,8 @@ window.__ModuleLoader__.load({
       fallback: '压缩回退模型',
       fallbackAuto: '宿主默认模型',
       fallbackHelp: '仅当历史超过 AGY 重放预算时，将历史交给此模型生成摘要。宿主默认模型为 AGY 时无法回退。',
-      nativeCheckpoint: '关闭 AGY 自动 checkpoint',
-      nativeCheckpointHelp: '开启后使用宿主预先配置并经 SHA-256 校验的补丁副本屏蔽 AGY 自动 checkpoint；校验失败将拒绝启动。新会话或重载配置后生效。',
+      nativeCheckpoint: '由 DSH 接管压缩',
+      nativeCheckpointHelp: '插件会自动准备独立的 AGY 运行副本。关闭后，AGY 也可自动生成检查点。对新会话生效。',
       inherit: '继承',
       save: '保存',
       saving: '保存中…',
@@ -464,7 +464,8 @@ window.__ModuleLoader__.load({
 
       const actions = ['install', 'update', 'login'].filter((k) => data?.actions?.[k])
       const versionText = data
-        ? data.binary.found
+        ? data.runtime?.state === 'ready' ? `${data.runtime.version} (agy2dsh)`
+          : data.runtime?.state === 'error' ? data.runtime.code : data.binary.found
           ? (data.binary.version ?? t('versionUnknown')) + (data.binary.source ? ' (' + data.binary.source + ')' : '')
           : t('missing')
         : null
@@ -634,12 +635,11 @@ window.__ModuleLoader__.load({
         minimal: 'Minimal',
         cordis: 'Creator',
         'agy-native': 'AGY Native',
-        'agy-optimized-preview': 'AGY Optimized',
       }
       const fallback = effective('defaultPreset') ?? ''
       const mode =
-        fallback === 'agy-optimized-e2'
-          ? 'agy-optimized-preview'
+        fallback === 'agy-optimized-e2' || fallback === 'agy-optimized-preview'
+          ? 'agy-native'
           : fallback.replace(/^agy-dsh-(standard|ptc|minimal|cordis)$/, '$1')
       const modeOptions = [inherit, ...Object.entries(modes).map(([id, label]) => ({ id, label }))]
 
@@ -810,7 +810,7 @@ window.__ModuleLoader__.load({
             label: t('nativeCheckpoint'),
             help: t('nativeCheckpointHelp'),
             control: h(Switch, {
-              checked: effective('compactor.interceptNativeAutoCheckpoint') === true,
+              checked: effective('compactor.interceptNativeAutoCheckpoint') !== false,
               disabled,
               label: t('nativeCheckpoint'),
               onChange: (v) => change({ 'compactor.interceptNativeAutoCheckpoint': v }),

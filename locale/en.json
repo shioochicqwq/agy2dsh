@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AGY2DSH (Antigravity ACP for DSH)",
-    "description": "Adds AGY Native and AGY Optimized to DeepSeek Harness 0.3.0-rc.2. Choose Antigravity ACP in native DSH modes and third-party presets."
+    "description": "Adds AGY Native to DeepSeek Harness 0.3.0-rc.2. Choose Antigravity ACP in native DSH modes and third-party presets."
   }
 }

@@ -185,6 +185,7 @@ test('Native compaction rollback, pre-prompt restart and stale receipt rebuild u
       }
       if (method === 'session/prompt') {
         prompts.push(params)
+        withDb(params.sessionId, db => db.exec('INSERT INTO gen_metadata(idx) VALUES (0); INSERT INTO executor_metadata(idx) VALUES (0)'))
         opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } })
         return { stopReason: 'end_turn' }
       }
@@ -230,4 +231,14 @@ test('Native compaction rollback, pre-prompt restart and stale receipt rebuild u
   withDb(agent.nativeId, db => assert.equal(db.prepare('SELECT count(*) n FROM steps').get().n, 2))
   assert.equal(prompts.length, 2)
   assert.equal(prompts[1].prompt.map(p => p.text).join(''), 'edited')
+  const completed = agent.nativeId
+  assert.equal(agent.nativeImport, null)
+  assert.equal(agent.nativeCheckpoint.digest, transcriptDigest(surface.slice(0, 2)))
+  session.deriveMessages = () => surface
+  agent.send('added while idle')
+  await agent.whenIdle()
+  assert.notEqual(agent.nativeId, completed)
+  withDb(agent.nativeId, db => assert.equal(db.prepare('SELECT count(*) n FROM steps').get().n, 4))
+  assert.equal(prompts.length, 3)
+  assert.equal(prompts[2].prompt.map(p => p.text).join(''), 'added while idle')
 })

@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
 import { resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
+import { prepareRuntime } from '../acp/compatible-runtime.mjs'
 import { planCompactionHandoff } from '../acp/reconcile.mjs'
 import {
   buildSessionCatalogView,
@@ -161,6 +162,7 @@ export async function probeAgyModelCatalog({
       executable: bin,
       cwd,
       geminiDir,
+      extraEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: '1' },
       permissionPreset: 'workspace-write',
       onUpdate: (params) => {
         const u = params?.update
@@ -246,8 +248,10 @@ export function createAgyLlmAdapter(
       return cachedModels
     }
     if (enableLiveProbe) {
-      const probed = await probeAgyModelCatalog({
-        executable: config.acp.executable,
+      const prepare = connect === openAgyAcp && getService('agy2dsh')?.prepareRuntime
+      const runtime = prepare ? await prepare().catch(() => null) : null
+      const probed = prepare && !runtime ? null : await probeAgyModelCatalog({
+        executable: runtime?.path ?? config.acp.executable,
         autoInstall: config.acp.autoInstall,
         geminiDir: config.acp.geminiDir,
         connect,
@@ -464,9 +468,10 @@ export function createAgyLlmAdapter(
     }
   }
 
-  function buildHost({ primary = false } = {}) {
+  function buildHost({ primary = false, frozen = false } = {}) {
     const config = readConfig()
     if (typeof createHost === 'function') return createHost()
+    const pin = primary ? nativeCheckpointBinary(config) : undefined
     return new AgyBridgeHost({
       geminiDir: config.acp.geminiDir,
       appDataDir: config.acp.appDataDir,
@@ -475,12 +480,14 @@ export function createAgyLlmAdapter(
       idleStopMs: config.acp.idleStopMs,
       turnTimeoutMs: config.acp.turnTimeoutMs,
       nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
-      nativeCheckpointCopy: primary ? nativeCheckpointBinary(config) : undefined,
+      nativeCheckpointCopy: pin,
       stateStore: primary ? getService('agy2dsh')?.stateStore : undefined,
       onModelContextWindow: recordObservedContextWindow,
       onCheckpointError: reportCheckpointError,
       progressiveDisclosure: config.acp.progressiveDisclosure,
       mcpChannelMode: config.acp.mcpChannelMode,
+      prepareWorker: frozen ? undefined : signal => prepareRuntime({ executable: config.acp.executable,
+        intercept: config.compactor.interceptNativeAutoCheckpoint, signal }),
       ...(startTransport ? { startTransport } : {}),
       ...hostOptions,
     })
@@ -579,7 +586,8 @@ export function createAgyLlmAdapter(
       let host = sessionHosts.get(key)
       if (!host) {
         const preset = resolveSessionPreset(key)
-        host = buildHost({ primary: getPresetDescriptor(typeof preset === 'string' ? preset : preset?.id)?.frozenArm !== 'e2' })
+        const frozen = getPresetDescriptor(typeof preset === 'string' ? preset : preset?.id)?.frozenArm === 'e2'
+        host = buildHost({ primary: !frozen, frozen })
         sessionHosts.set(key, host)
       }
       for await (const chunk of host.stream(effectiveOptions, { cwd, resolveImage })) {

@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -64,7 +64,7 @@ const serverClosed = new Promise(resolve=>server.once('close',resolve))
 const stderr = []
 server.stderr.setEncoding('utf8')
 server.stderr.on('data', c=>stderr.push(c.slice(0,4096)))
-const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'"
+const spawnChild = ChildProcess.prototype.spawn
 try {
   const lines = createInterface({input:server.stdout})
   const endpoint = await Promise.race([
@@ -83,23 +83,25 @@ try {
     if (useHooks) {
       if (!hookWrite) writeFileSync(sample, hookImage ? Buffer.from(png, 'base64') : 'FIXTURE_NATIVE_OUTPUT')
       if (hookMulti) writeFileSync(hookArgs[1].Path, 'FIXTURE_SECOND_OUTPUT')
-      mkdirSync(join(geminiDir,'config'))
-      const hook = fileURLToPath(new URL('../../bin/agy-invocation-hook.mjs', import.meta.url))
-      const h={command:`${quote(process.execPath)} ${quote(hook)}`,timeout:120}
-      writeFileSync(join(geminiDir,'config/hooks.json'),JSON.stringify({check:{PreInvocation:[h],PostToolUse:[{matcher:'*',hooks:[h]}],Stop:[h]}}))
     }
-    const wrapper=join(root,'fixture-agy')
     const blackhole='http://127.0.0.1:9'
     const env={HOME:home,PATH:'/usr/bin:/bin',ANTIGRAVITY_GEMINI_DIR:join(root,'state'),
       ...(!handoff || useHooks ? { GEMINI_API_KEY:'mock-only-not-a-real-account',GOOGLE_GEMINI_BASE_URL:endpoint } : {}),
       HTTP_PROXY:blackhole,HTTPS_PROXY:blackhole,ALL_PROXY:blackhole,NO_PROXY:'127.0.0.1,localhost',
       http_proxy:blackhole,https_proxy:blackhole,all_proxy:blackhole,no_proxy:'127.0.0.1,localhost'}
-    writeFileSync(wrapper,'#!/bin/sh\nexec env -i '+Object.entries(env).map(([k,v])=>k+'='+quote(v)).join(' ')+
-      (useHooks ? ' AGY2DSH_INVOCATION="$AGY2DSH_INVOCATION"' : handoff ? ' GEMINI_API_KEY="$GEMINI_API_KEY" GOOGLE_GEMINI_BASE_URL="$GOOGLE_GEMINI_BASE_URL"' : '')+' '+quote(bin)+' "$@"\n',{mode:0o700})
-    const raw={acp:{executable:wrapper,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'},
+    // The launcher verifies the executable and strips Gemini env overrides.
+    // Supply the synthetic local endpoint only in this test's ACP child.
+    process.env.DSH_HOME = join(scratch, 'dsh')
+    ChildProcess.prototype.spawn = function (opts) {
+      if (opts.args.includes('acp')) {
+        const pairs = opts.envPairs.filter(p => /^(AGY2DSH_INVOCATION|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|AGY_CLI_\w+)=/.test(p))
+        opts.envPairs = [...pairs, ...Object.entries(env).map(([k,v])=>`${k}=${v}`)]
+      }
+      return spawnChild.call(this, opts)
+    }
+    const raw={acp:{executable:bin,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'},
       compactor:{nativeAutoCompactOverride:''}}
-    if (useHooks) raw.acp.nativeInvocationHooks = true
-    else if (handoff) raw.acp.nativeStepEndpoint = endpoint
+    if (!useHooks && handoff) raw.acp.nativeStepEndpoint = endpoint
     const text='Say MOCK_AGY_BYOK_OK only. Do not use tools.'
     let output=''
     try {

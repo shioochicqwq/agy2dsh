@@ -9,13 +9,16 @@ import { installStandardToolOrigins } from './dsh-native/standard-tool-origins.m
  * remote compatibility into one installable DSH bundle.
  */
 import { createRequire } from 'node:module'
+import { importHostModule } from './node-runtime.mjs'
 import { AGY2DSH_VERSION } from './version.mjs'
 import { createHostActionHandler, HOST_ACTION_PATH } from './webui/host-actions.mjs'
 import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
-import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId } from './harness-groups.mjs'
+import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId, isRetiredAgyPresetId } from './harness-groups.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
 import { inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
+import { COMPATIBLE_AGY, prepareRuntime } from './acp/compatible-runtime.mjs'
+import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
 import { inspectAgyAuth, runNativeAgyLogin, formatLoginGuidance } from './acp/agy-auth.mjs'
 import { inspectDshGoCompatibility, UPSTREAM_DSH_GO } from './dsh-plugin/remote-compat.mjs'
 
@@ -33,21 +36,42 @@ function loadHostSchema() {
 const schema = loadHostSchema()
 export const Config = schema && settingsSchema(schema)
 
-// 0.3.0-rc.2 has no visibility flag. Scope the picker view to Cordis's public
-// member accessors. Keep the full host registry and its resume path intact.
+async function rejectRetiredPreset(agentPreset) {
+  const { RemoteError } = await importHostModule('@deepseek-ai/dsh-typert-protocol')
+  const reason = `Preset "${agentPreset}" is available for existing sessions only. Choose AGY Native for a new session.`
+  throw new RemoteError('agent-preset/invalid', reason, { agentPreset, reason })
+}
+
+// rc.2's Remote list adds isDefault to this.list(). Mobile Remote and RCM
+// consume list() directly. Resolution, mount and history use the declarations.
 function installPresetRoster(ctx) {
-  ctx.accessor('agentPresets.remoteExportList', {
+  ctx.accessor('agentPresets.list', {
     get(registry) {
-      const list = Reflect.get(Object.getPrototypeOf(registry), 'remoteExportList', registry)
-      return async () => {
-        const roster = await list.call(registry)
-        return { ...roster, presets: roster.presets.filter(({ id }) => newSessionPresetId(id) === id) }
-      }
+      const list = Reflect.get(Object.getPrototypeOf(registry), 'list', registry)
+      return async () => (await list.call(registry)).filter(({ id }) => newSessionPresetId(id) === id)
     },
   })
   ctx.accessor('agentPresets.defaultId', {
     get(registry) {
       return newSessionPresetId(Reflect.get(Object.getPrototypeOf(registry), 'defaultId', registry))
+    },
+  })
+  // session/create can reuse a persisted blank via resume(), bypassing the
+  // factory's createAgent(). Guard the request before the host makes that choice.
+  ctx.accessor('sessionController.create', {
+    get(controller) {
+      const create = Reflect.get(Object.getPrototypeOf(controller), 'create', controller)
+      return request => isRetiredAgyPresetId(request.agentPreset)
+        ? rejectRetiredPreset(request.agentPreset)
+        : create.call(controller, request)
+    },
+  })
+  ctx.accessor('agentPresets.select', {
+    get(registry) {
+      const select = Reflect.get(Object.getPrototypeOf(registry), 'select', registry)
+      return (agent, id) => isRetiredAgyPresetId(id) && registry.presetForSession(agent.session) !== id
+        ? rejectRetiredPreset(id)
+        : select.call(registry, agent, id)
     },
   })
 }
@@ -60,12 +84,28 @@ export function apply(ctx, rawConfig = {}) {
   const current = () => normalizeConfig(readSettings(rawConfig))
   const stateStore = new AgyStateStore(current().stateFile)
   const observedContextWindows = new Map()
+  let runtime = { state: 'pending', version: COMPATIBLE_AGY, intercept: current().compactor.interceptNativeAutoCheckpoint }
+  async function prepare() {
+    const { acp, compactor } = current()
+    const intercept = compactor.interceptNativeAutoCheckpoint
+    try {
+      const selected = await prepareRuntime({ executable: acp.executable, intercept })
+      await ensureBridgeAgentDefinition(acp.geminiDir)
+      runtime = { state: 'ready', version: selected.version, intercept }
+      return selected
+    } catch (error) {
+      runtime = { state: error.code === 'AGY_MISSING' ? 'missing' : 'error', version: COMPATIBLE_AGY,
+        intercept, code: error.code ?? 'AGY_PREPARATION_FAILED' }
+      throw error
+    }
+  }
 
   const api = {
     version: AGY2DSH_VERSION,
     dshPinnedVersion: DSH_PINNED_VERSION,
     providerId: AGY_PROVIDER_ID,
     get config() { return current() },
+    prepareRuntime: prepare,
     stateStore,
     observeContextWindow(model, size) {
       if (typeof model === 'string' && model && Number.isSafeInteger(size) && size > 0) observedContextWindows.set(model, size)
@@ -82,6 +122,7 @@ export function apply(ctx, rawConfig = {}) {
       const config = current()
       return {
         version: AGY2DSH_VERSION,
+        runtime,
         dshPinnedVersion: DSH_PINNED_VERSION,
         defaultPreset: config.defaultPreset,
         permission: config.permission,
@@ -105,7 +146,20 @@ export function apply(ctx, rawConfig = {}) {
     ctx.inject(['connection'], (wire) => {
       const lifecycle = new AbortController()
       wire.effect(() => () => lifecycle.abort())
-      const handle = createHostActionHandler(current)
+      // Prepare asynchronously on a live host. dump-config and CLI metadata
+      // lookups must not download binaries or change a user's AGY files.
+      const warm = () => void prepare().catch(error => wire.get('logger')?.warn?.(`agy2dsh: ${error.message}`))
+      warm()
+      const handle = createHostActionHandler(current, { runtimeStatus: () => {
+        const intercept = current().compactor.interceptNativeAutoCheckpoint
+        if (runtime.intercept !== intercept || runtime.state === 'missing' || runtime.state === 'error') {
+          const last = runtime
+          runtime = { state: 'pending', version: COMPATIBLE_AGY, intercept }
+          warm()
+          if (last.intercept === intercept) return last
+        }
+        return runtime
+      } })
       wire.connection.fetch.register({
         path: HOST_ACTION_PATH,
         methods: ['POST'],

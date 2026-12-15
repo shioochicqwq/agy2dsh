@@ -992,6 +992,58 @@ test('pinned DSH 0.3.0-rc.2 marks the actual upstream todo registration, not its
   }
 })
 
+test('rc.2 host, RCM and Remote share new-session presets while the registry still resolves history', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
+  const ctx = new mods.Context()
+  const { Service } = await mods.load('@deepseek-ai/cordis')
+  class SessionController extends Service {
+    constructor(scope) { super(scope, 'sessionController') }
+    async create(request) { return request }
+  }
+  const retired = ['agy-optimized-preview', 'agy-optimized-e2']
+  const visible = ['standard', 'chat', 'agy-native', 'acme', 'agy-optimized-custom']
+  const ids = [...visible, ...retired, 'agy-dsh-standard']
+  const originalEntry = process.argv[1]
+  try {
+    for (const service of [mods.Loader, mods.SessionStore, mods.PersistedSessionDataService,
+      mods.SessionProjectionRegistry, mods.AgentRegistry, SessionController]) await ctx.plugin(service)
+    await ctx.plugin(mods.AgentPresetRegistry, { default: retired[0] })
+    const presets = ctx.get('agentPresets')
+    for (const [order, id] of ids.entries()) await presets.register({ id, order, plugins: [] })
+    const bundle = await ctx.plugin(await import('../src/index.mjs'), { stateFile: join(tmpdir(), `agy2dsh-${randomUUID()}.json`) })
+    assert.deepEqual((await presets.list()).map(row => row.id), visible)
+    const roster = (await presets.remoteExportList()).presets
+    assert.deepEqual(roster.map(row => row.id), visible)
+    assert.deepEqual(roster.filter(row => row.isDefault).map(row => row.id), ['agy-native'])
+    assert.equal((await presets.resolve()).id, 'agy-native')
+    assert.equal((await ctx.sessionController.create({ agentPreset: 'acme' })).agentPreset, 'acme')
+
+    // Resolve the same typed RemoteError class as the Host CLI. No live
+    // connection, storage backend, AGY process or profile is needed here.
+    process.argv[1] = join(DSH_ROOT, 'lib', 'bin.js')
+    const factory = createRoutingAgentFactory(ctx)
+    for (const agentPreset of retired) {
+      assert.equal((await presets.resolve(agentPreset)).id, agentPreset)
+      assert.equal((await presets.readDocument(agentPreset)).agentPreset, agentPreset)
+      const data = await ctx.sessionData.create(randomUUID(), { agentPreset: 'standard' })
+      try {
+        const session = ctx.sessions.prepare(data, { mode: 'create' })
+        await assert.rejects(presets.select({ session }, agentPreset), { code: 'agent-preset/invalid' })
+        await assert.rejects(ctx.sessionController.create({ agentPreset, sessionId: session.id }), { code: 'agent-preset/invalid' })
+        assert.equal(presets.presetForSession(session), 'standard')
+        await assert.rejects(factory.createAgent(ctx, { meta: { agentPreset } }), /existing sessions only/)
+      } finally { await data.close() }
+    }
+    await bundle.dispose()
+    assert.deepEqual((await presets.list()).map(row => row.id), ids)
+    assert.equal(presets.defaultId, retired[0])
+  } finally {
+    process.argv[1] = originalEntry
+    await ctx.fiber.dispose()
+  }
+})
+
 test('agent factory routes resume by recorded preset without claiming a write handle first', async (t) => {
   if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
   const mods = await loadDshModules()

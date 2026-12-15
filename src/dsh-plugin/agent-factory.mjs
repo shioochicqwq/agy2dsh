@@ -21,7 +21,7 @@ import { AgyAcpAgent } from './acp-agent.mjs'
 import { AgyStateStore } from '../acp/state-store.mjs'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
 import { AGY_PROVIDER_ID, resolveSharedConfig } from '../config.mjs'
-import { getPresetDescriptor } from '../harness-groups.mjs'
+import { getPresetDescriptor, isRetiredAgyPresetId } from '../harness-groups.mjs'
 
 export const name = 'agy2dsh-agent-factory'
 export const inject = ['agents', 'sessions', 'sessionData', 'sessionProjections', 'agy2dsh']
@@ -201,6 +201,11 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
 
     async createAgent(ownerCtx, options) {
       const presetId = options?.meta?.agentPreset
+      // Mobile Remote creates directly through agents.create(). Keep independent
+      // SDK research contexts, inherited children and resume/createFromData intact.
+      if (isRetiredAgyPresetId(presetId) && !options.meta.parentSession && ctx.get?.('sessionController')) {
+        throw new Error(`agy2dsh: preset "${presetId}" is available for existing sessions only. Choose AGY Native for a new session.`)
+      }
       if (!shouldUseNativeAgyAgent({ presetId })) {
         const delegate = await resolveNative()
         // For legacy compatibility presets only, default provider to `antigravity-acp`

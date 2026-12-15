@@ -52,22 +52,22 @@
                   headChars: 4096
                   tailChars: 1024
 
-    # Keep the frozen E2 declaration for existing sessions only.
+    # Retain both historical compositions for resume by their original IDs.
     - id: preset-agy-optimized-e2
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: agy-optimized-e2
         order: 20
-        name: 'AGY Optimized (Experimental · Frozen E2)'
-        description: 'Experimental: frozen E2 placeholder (native AGY read_file + Pi edits[] + DSH write + DSH bash/job_*). Not E4; no superiority claimed over AGY Native.'
+        name: 'Legacy compatibility · AGY Optimized E2'
+        description: 'Frozen E2 for existing sessions. Use AGY Native for new sessions.'
         plugins: []
     - id: preset-agy-optimized-preview
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: agy-optimized-preview
         order: 21
-        name: 'AGY Optimized'
-        description: 'AGY loop with additional guidance for editing and verification.'
+        name: 'Legacy compatibility · AGY Optimized Preview'
+        description: 'For existing AGY Optimized Preview sessions. Use AGY Native for new sessions.'
         plugins:
           - id: compaction
             name: cordis:group
