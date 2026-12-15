@@ -10,12 +10,12 @@
  * operate exclusively on a fresh `VACUUM INTO` copy with a new UUID.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { DEFAULT_APP_DATA_DIR } from './agy-auth.mjs'
+import { DEFAULT_APP_DATA_DIR } from '../config.mjs'
 import { IMPORT_SCHEMA, projectionDigest, rebindHistory, verifyWorkspace, writeHistory } from './native-history.mjs'
 import { stableStringify } from './reconcile.mjs'
 
@@ -222,12 +222,21 @@ export async function createImport(context, history, { create, close, currentId,
   }
 }
 
-/**
- * SQLite reports an unopenable WAL store either as SQLITE_CANTOPEN (14) or, when
- * it needs to create the `-shm` index in a directory it cannot write, as
- * SQLITE_READONLY (8) — "attempt to write a readonly database". Nothing in this
- * module writes to the live store, so both mean "retry on a snapshot".
- */
+// An ordinary read must pin a single WAL view before inspecting any rows.
+// Never retain this handle or await a worker while holding the reader lock.
+export function readConversationRows({ geminiDir, appDataDir, nativeId }, read) {
+  const file = conversationStorePath(geminiDir, nativeId, appDataDir)
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN')
+    assertImportSchema(db)
+    assertIdentity(db, nativeId)
+    const { trajectory_id: trajectoryId } = db.prepare('SELECT trajectory_id FROM trajectory_meta').get()
+    if (!UUID_RE.test(trajectoryId)) throw new Error('Invalid AGY trajectory identity')
+    return read(db, trajectoryId)
+  } finally { db.close() }
+}
+
 const isStoreOpenFailure = (error) => {
   const primary = Number(error?.errcode) & 0xff
   if (primary === 14 || primary === 8) return true
@@ -235,11 +244,10 @@ const isStoreOpenFailure = (error) => {
 }
 
 /**
- * Read the live AGY store, and fall back to a private snapshot when it cannot be
- * opened. A WAL database creates its `-shm` index beside the file, so a host that
- * may read the store but not write its directory (read-only mount, restricted
- * data dir, sandboxed host) fails even for a read-only connection. The snapshot
- * is copied with its sidecars, read, and removed; the live store is never written.
+ * Existing path-based consumers use BEGIN or VACUUM INTO on the read path.
+ * A transient open failure permits one retry via SQLite's own coherent image.
+ * If SQLite itself cannot read the WAL (including a missing inaccessible shm
+ * index), fail without guessing whether loose sidecars belong to the same DB.
  */
 export function readStoreSnapshot(store, read) {
   try {
@@ -251,25 +259,13 @@ export function readStoreSnapshot(store, read) {
     const dir = mkdtempSync(path.join(tmpdir(), 'agy2dsh-store-'))
     try {
       const snapshot = path.join(dir, path.basename(store))
-      copyFileSync(store, snapshot)
-      for (const suffix of STORE_SIDECARS) {
-        try {
-          copyFileSync(`${store}${suffix}`, `${snapshot}${suffix}`)
-        } catch {
-          /* a WAL or shared-memory file that does not exist yet */
-        }
-      }
+      const source = new DatabaseSync(store, { readOnly: true })
+      try { source.prepare('VACUUM INTO ?').run(snapshot) } finally { source.close() }
+      const db = new DatabaseSync(snapshot, { readOnly: true })
       try {
-        return read(snapshot)
-      } catch (copyError) {
-        copyError.message = `Antigravity CLI conversation store is unreadable (${error.message}); snapshot read failed: ${copyError.message}`
-        throw copyError
-      }
-    } catch (error) {
-      if (error?.code === 'ENOENT' || error?.code === 'EACCES') {
-        error.message = `Antigravity CLI conversation store is unreadable (${error.message})`
-      }
-      throw error
+        if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new Error('Invalid AGY conversation snapshot')
+      } finally { db.close() }
+      return read(snapshot)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -294,6 +290,17 @@ function inspectStore(file, id) {
   } finally {
     db.close()
   }
+}
+
+export function matchesConversationCheckpoint({ geminiDir, appDataDir, nativeId }, receipt, cold) {
+  if (receipt?.conversationId !== nativeId || !receipt.checkpoint) return false
+  const { checkpoint, digest } = receipt
+  const file = conversationStorePath(geminiDir, nativeId, appDataDir)
+  return readConversationRows({ geminiDir, appDataDir, nativeId }, db => {
+    const marks = highWaterMarks(db)
+    if (Object.keys(marks).some(k => marks[k] !== checkpoint[k])) return false
+    return !cold || recordedFingerprint(file, checkpoint, digest) === prefixFingerprint(db, marks)
+  })
 }
 
 function recordedFingerprint(store, checkpoint, digest) {

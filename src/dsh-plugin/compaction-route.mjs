@@ -1,8 +1,26 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { AGY_PROVIDER_ID } from '../config.mjs'
 
 // A provider may reuse one frozen finish chunk across many requests. Give each
 // successful delegation its own identity without extending DSH's wire format.
 const routes = new WeakMap()
+
+// The runtime projects messages between the waterfall and the adapter, and
+// may delegate calls concurrently under the same session and AbortSignal.
+// Scope the original selection to this exact stream, never to a session id.
+const selections = new AsyncLocalStorage()
+export function currentCompactionSelection() {
+  return selections.getStore()
+}
+
+function selectedStream(selection, next) {
+  const iterator = selections.run(selection, () => next()[Symbol.asyncIterator]())
+  return {
+    [Symbol.asyncIterator]() { return this },
+    next: () => selections.run(selection, () => iterator.next()),
+    return: () => selections.run(selection, () => iterator.return?.() ?? { done: true }),
+  }
+}
 
 /**
  * Independent compactors with immutable requests may pass the original finish
@@ -42,15 +60,19 @@ export async function collectFallbackSummary(stream, request) {
 // provider/model from the ORIGINAL auxiliary call after exhausting its stream.
 // Observe that call at the public waterfall. Never edit an in-flight request,
 // the agent's model, or a session event. All Basic engines use this same seam.
-export function trackCompactionRoute(options, next) {
-  const stream = next()
-  if (options.purpose !== 'compaction' || options.provider !== AGY_PROVIDER_ID) return stream
+export function trackCompactionRoute(options, next, selection) {
+  if (options.purpose !== 'compaction' || (!selection && options.provider !== AGY_PROVIDER_ID)) return next()
+  const stream = selection ? selectedStream(selection, next) : next()
   return (async function* () {
+    selection?.assertCurrent()
     let last
     for await (const chunk of stream) {
+      if (chunk.type === 'finish') selection?.assertCurrent()
       last = chunk
       yield chunk
     }
+    selection?.assertCurrent()
+    if (options.provider !== AGY_PROVIDER_ID) return
     const route = getCompactionFallbackRoute(last)
     if (!route) return
     // In-turn compaction can commit immediately after the stream resolves.

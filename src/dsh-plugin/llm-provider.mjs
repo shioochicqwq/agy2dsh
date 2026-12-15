@@ -19,8 +19,9 @@ import { defaultGeminiDir, resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { beforeSessionCreation } from '../acp/conversation-store.mjs'
 import { collectConversations } from '../acp/conversation-lifetime.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
+import { hasNativeGaps } from '../acp/native-sources.mjs'
 import { prepareRuntime } from '../acp/compatible-runtime.mjs'
-import { planCompactionHandoff } from '../acp/reconcile.mjs'
+import { planCompactionHandoff, reconcileCompactionMessages } from '../acp/reconcile.mjs'
 import {
   buildSessionCatalogView,
   isCompatibleAgyAgent,
@@ -32,7 +33,7 @@ import {
   getStandardActivatedTools,
 } from '../dsh-native/progressive-tools.mjs'
 import { AGY_PROVIDER_ID, nativeCheckpointBinary, resolveSharedConfig } from '../config.mjs'
-import { collectFallbackSummary, trackCompactionRoute } from './compaction-route.mjs'
+import { collectFallbackSummary, currentCompactionSelection, trackCompactionRoute } from './compaction-route.mjs'
 export { getCompactionFallbackRoute } from './compaction-route.mjs'
 import { AGY2DSH_VERSION } from '../version.mjs'
 import { createModelCatalog, modelFailure } from './model-catalog.mjs'
@@ -328,12 +329,26 @@ export function createAgyLlmAdapter(
     return ctx[key]
   }
 
-  /**
-   * The AGY replay budget rejects a history the CLI would silently truncate. A
-   * summarization request cannot shrink below the history it must read, so the
-   * summary has to come from a route that is not bound by that budget — otherwise
-   * the session deadlocks: it needs compaction, and compaction needs the budget.
-   */
+  function captureSelection(options) {
+    if (options.purpose !== 'compaction') return
+    const id = options.sessionId
+    const owner = () => id ? getService('sessions')?.get?.(id) : undefined
+    const session = owner()
+    const native = session?.header?.agentPreset === 'agy-native'
+    if (!native && options.provider !== AGY_PROVIDER_ID) return
+    const state = () => id ? getService('agy2dsh')?.stateStore?.get?.(id) : undefined
+    const nativeState = state()
+    // The Native agent repairs its authoritative surface before invoking the
+    // preset. A compressor may legitimately select a partial, non-prefix span.
+    if (native && (nativeState?.historyIncomplete || hasNativeGaps({ messages: options.messages, selection: true, previousReferences: nativeState?.nativeReferences }))) {
+      throw new Error('AGY history is incomplete. Repair the mirror before summarizing.')
+    }
+    return planCompactionHandoff(options, session, nativeState, () => ({ session: owner(), nativeState: state() }))
+  }
+
+  // Two well-defined pre-output failures prove that the *whole* selection
+  // cannot reach AGY. A single unsplittable argument or an arbitrary provider
+  // error must never grant permission to forward history to another route.
   const COMPACTION_REPLAY_OVERFLOW = /^Antigravity CLI conversation replay is \d+ bytes, above the \d+-byte limit\b/i
 
   function resolveCompactionFallback(config) {
@@ -359,14 +374,14 @@ export function createAgyLlmAdapter(
     if (options.purpose !== 'compaction' || options.signal?.aborted) return undefined
     if (chunk?.type !== 'finish' || chunk.reason?.kind !== 'error') return undefined
     const { code, message } = chunk.reason.failure ?? {}
-    if (code !== 'CONTEXT_WINDOW_EXCEEDED' || !COMPACTION_REPLAY_OVERFLOW.test(message)) return undefined
+    if (code !== 'AGY_PREFIX_TRIM' && (code !== 'CONTEXT_WINDOW_EXCEEDED' || !COMPACTION_REPLAY_OVERFLOW.test(message))) return undefined
     const config = readConfig()
     if (config.compactor.fallbackEnabled === false) return undefined
     return resolveCompactionFallback(config)
   }
 
   function reportCompactionFallback(route, failure) {
-    const message = `agy2dsh compaction replay exceeded the AGY budget; summarizing with ${route.provider}/${route.model}: ${failure?.message ?? ''}`
+    const message = `agy2dsh compaction input rejected by AGY (${failure?.code}); summarizing with ${route.provider}/${route.model}`
     try {
       if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
       else if (typeof ctx?.logger?.debug === 'function') ctx.logger.debug(message)
@@ -397,10 +412,21 @@ export function createAgyLlmAdapter(
     if (typeof llm?.stream !== 'function') {
       throw new Error('No LLM service is available for the configured compaction fallback model')
     }
+    // rc.2 removes developer messages on routes without compatible tool
+    // history. Keep each selected update in its original position as labelled
+    // historical data. Do not make its tools executable on the summary route.
+    const messages = options.messages.map(message => {
+      if (message.role !== 'developer') return message
+      const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content
+      return { role: 'user', content: [{ type: 'text', text: '<developer-update>\n' },
+        ...content.map(block => ['tool-addition', 'tool-removal'].includes(block.type)
+          ? { type: 'text', text: JSON.stringify({ type: block.type, toolName: block.toolName }) } : block),
+        { type: 'text', text: '\n</developer-update>' }] }
+    })
     const request = {
       provider: route.provider,
       model: route.model,
-      messages: options.messages,
+      messages,
       ...(typeof options.system === 'string' && options.system ? { system: options.system } : {}),
       ...(Number.isFinite(options.maxTokens) && options.maxTokens > 0 ? { maxTokens: options.maxTokens } : {}),
       purpose: 'compaction',
@@ -539,7 +565,7 @@ export function createAgyLlmAdapter(
       turnTimeoutMs: config.acp.turnTimeoutMs,
       nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
       nativeCheckpointCopy: pin,
-      // Auxiliary forks share ownership/leases but never write bridgeImport.
+      // Independent auxiliary imports share leases but never write bridgeImport.
       stateStore: getService('agy2dsh')?.stateStore,
       onModelContextWindow: catalog.observe,
       onCheckpointError: reportCheckpointError,
@@ -600,8 +626,11 @@ export function createAgyLlmAdapter(
       if (stopped) throw new Error('agy2dsh: adapter disposed')
       const config = readConfig()
       const projected = projectToolsForSession(options)
+      const handoff = options.purpose === 'compaction' ? currentCompactionSelection() ?? captureSelection(options) : undefined
+      handoff?.assertCurrent()
       const effectiveOptions = {
         ...projected,
+        ...(handoff && { messages: reconcileCompactionMessages(handoff, projected) }),
         agyIdentity: config.prompt.identity.enabled,
       }
       const cwd = resolveSessionCwd(effectiveOptions.sessionId)
@@ -615,11 +644,9 @@ export function createAgyLlmAdapter(
         const ephemeral = buildHost()
         auxiliaryHosts.add(ephemeral)
         try {
-          const session = effectiveOptions.sessionId && getService('sessions')?.get?.(effectiveOptions.sessionId)
-          const nativeState = effectiveOptions.sessionId && getService('agy2dsh')?.stateStore?.get?.(effectiveOptions.sessionId)
-          const handoff = planCompactionHandoff(effectiveOptions, session, nativeState)
           let started = false
           for await (const chunk of ephemeral.stream(effectiveOptions, { cwd, resolveImage, ...(handoff ? { handoff } : {}) })) {
+            if (chunk.type === 'finish') handoff?.assertCurrent()
             reportModelChunk(effectiveOptions, chunk)
             // Replay rejection precedes any model output. Never splice a new
             // provider's summary onto a partial response from the first one.
@@ -628,7 +655,7 @@ export function createAgyLlmAdapter(
               reportCompactionFallback(fallback, chunk.reason?.failure)
               let summary
               try {
-                summary = await delegateSummary(fallback, effectiveOptions)
+                summary = await delegateSummary(fallback, { ...effectiveOptions, messages: handoff.selectedToolData(handoff.messages) })
               } catch (error) {
                 effectiveOptions.signal?.throwIfAborted()
                 // A misconfigured fallback must not hide the original failure:
@@ -637,6 +664,7 @@ export function createAgyLlmAdapter(
                 yield chunk
                 return
               }
+              handoff.assertCurrent()
               yield* summary
               return
             }
@@ -695,7 +723,7 @@ export function createAgyLlmAdapter(
     void adapter.disposeSessionHost(session.id)
   }
   const listeners = ctx && 'on' in ctx ? [
-    ctx.on?.('llm/stream', trackCompactionRoute),
+    ctx.on?.('llm/stream', (options, next) => trackCompactionRoute(options, next, captureSelection(options))),
     ctx.on?.('agent/disposed', ({ agent }) => detach(agent.session, agent), { global: true }),
     ctx.on?.('session/disposed', session => detach(session), { global: true }),
   ] : []

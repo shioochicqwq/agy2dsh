@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { AgyAcpAgent } from '../../src/dsh-plugin/acp-agent.mjs'
 import { AgyStateStore } from '../../src/acp/state-store.mjs'
 import { conversationStorePath } from '../../src/acp/conversation-store.mjs'
-import { stepMarker } from '../../src/acp/step-chunks.mjs'
+import { projectedError, verifyNativeImage } from './retention-tools.mjs'
 import { createAgyLlmAdapter } from '../../src/dsh-plugin/llm-provider.mjs'
 import { normalizeConfig } from '../../src/config.mjs'
 import { nativeReplayPrompt } from '../../src/dsh-plugin/native-checkpoint.mjs'
@@ -25,14 +25,21 @@ const hookImage = process.argv.includes('--hook-image')
 const hookMulti = process.argv.includes('--hook-multi')
 const hookSkip = process.argv.includes('--hook-skip')
 const hookWrite = process.argv.includes('--hook-write')
+const scenario = process.argv.find(arg => arg.startsWith('--retention='))?.slice('--retention='.length)
+const pressureTools = scenario === 'tools' || scenario === 'tool-summary'
 const probe = process.argv.find(a => a.startsWith('--native-size='))?.split('=')[1]
+const sidecar = probe === 'mcp' && process.argv.includes('--guarded-sidecar')
 const firstRead = probe === 'error' && process.argv.includes('--first-read')
 const useHooks = !!probe || hookWrite || hookImage || hookMulti || hookSkip || process.argv.includes('--hook-read')
-const nativeMcp = ['mcp', 'blocks', 'error'].includes(probe)
+const hookPressure = useHooks && !probe && !hookImage && !hookSkip
+const previousInput = 'Retained fixture input. '.repeat(2000) + 'FIXTURE_OLD_INPUT_END'
+const activeInput = 'Use the fixture tool once and report the result. FIXTURE_ACTIVE_INPUT_END'
+const nativeMcp = pressureTools || ['mcp', 'blocks', 'error'].includes(probe)
 const hookTool = nativeMcp ? 'mcp_fixture_large' : probe === 'command' ? 'run_command' : hookWrite ? 'write_file' : 'read_file'
 const handoff = useHooks || failCandidate || cancelHandoff || multi || process.argv.includes('--tool-handoff')
 const toolCancel = process.argv.includes('--tool-cancel')
 const toolGate = handoff || toolCancel || overlap || process.argv.includes('--tool-gate')
+assert.ok(scenario === undefined || (!toolGate && /^(markers|agy|incoming|blocked|tools|tool-summary|guard|retry|branch|fallback|no-fallback)$/.test(scenario)))
 if (!bin || !serverScript || !existsSync(bin) || !existsSync(serverScript) || process.platform !== 'linux') process.exit(2)
 const anchor = resolve(process.env.AGY2DSH_DSH_DIR ?? join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'),
   'node_modules/@deepseek-ai/dsh/package.json')
@@ -44,6 +51,7 @@ const [{ Context }, { SessionStore }, { PersistedSessionDataService }, { Session
   'cordis', 'dsh-session-store', 'dsh-session-data-persisted', 'dsh-session-projection',
   'dsh-agent', 'dsh-llm', 'dsh-token-meter', 'dsh-compaction-basic',
 ].map(load))
+const retention = scenario && (await import('./retention-loopback.mjs')).retentionFixture(scenario)
 const scratch = mkdtempSync(join(tmpdir(), 'agy2dsh-product-loopback-'))
 const marker = join(scratch, 'native-tool-finished')
 const started = join(scratch, 'native-tool-started')
@@ -57,13 +65,14 @@ const commands = multi ? [approvedCommand, approvedCommand.replace('FIXTURE_NATI
 const specs = commands.map(CommandLine => ({ CommandLine, toolSummary, WaitMsBeforeAsync: 5 }))
 const workspace = join(scratch, 'agy-native/workspace')
 const sample = join(workspace, hookImage ? 'sample.png' : 'sample.txt')
-const probeData = probe && ['START_TOKEN', ...Array.from({length: 600}, (_, n) => `${n} ` + '长消息'.repeat(15)), 'END_TOKEN'].join('\n')
+const probeData = (probe || pressureTools) && ['START_TOKEN', ...Array.from({length: 600}, (_, n) => `${n} ` + '长消息'.repeat(15)), 'END_TOKEN'].join('\n')
 const hookArgs = nativeMcp ? [{toolSummary:'Get the synthetic sample once'}]
   : probe === 'command' ? [{ ...specs[0], WaitMsBeforeAsync: 5000 }]
   : hookWrite ? [{ Path: sample, Content: 'FIXTURE_NATIVE_OUTPUT' }]
   : hookMulti ? [{ Path: sample }, { Path: sample + '.second' }] : [{ Path: sample }]
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
-const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', '12', ...(toolGate ? [
+const server = spawn('/usr/bin/python3', [serverScript, '--max-requests', retention ? '48' : '12',
+  ...(retention ? ['--retention-dir', retention.dir] : []), ...(toolGate ? [
   ...(firstRead ? ['--first-read', `${sample}.short`] : []),
   ...(probe ? ['--save-contents', scratch] : []), ...(handoff || overlap ? ['--handoff-dir', scratch] : []), ...(handoff ? [] : ['--hold-dir', scratch]),
   ...(failCandidate ? ['--fail-candidate'] : []), '--fixture-tool', useHooks ? hookTool : 'run_command',
@@ -86,14 +95,14 @@ try {
   const version = execFileSync(bin, ['--version'], {env:{PATH:'/usr/bin:/bin',HOME:scratch},timeout:3000,encoding:'utf8'})
   assert.match(version,/\b1\.5\.(?:26|28)\b/)
   console.log('AGY supported fixture version: PASS')
-  for (const mode of toolGate ? ['agy-native'] : ['agy-native','agy-optimized-preview','dsh-llm-adapter']) {
+  for (const mode of toolGate || retention ? ['agy-native'] : ['agy-native','agy-optimized-preview','dsh-llm-adapter']) {
     const root = join(scratch,mode), home=join(root,'home'), cwd=join(root,'workspace')
     const geminiDir=join(home,'.gemini'), cfg=join(geminiDir,'antigravity-cli')
     mkdirSync(cfg,{recursive:true});mkdirSync(cwd)
     writeFileSync(join(cfg,'settings.json'),JSON.stringify({modelProvider:'gemini'}))
     if (nativeMcp) mkdirSync(join(geminiDir, 'config'), { recursive: true })
     if (nativeMcp) writeFileSync(join(geminiDir, 'config', 'mcp_config.json'), JSON.stringify({mcpServers:{fixture:{
-      command: process.execPath, args: [fileURLToPath(new URL('./native-size-mcp.mjs',import.meta.url)), sample, marker, probe],
+      command: process.execPath, args: [fileURLToPath(new URL('./native-size-mcp.mjs',import.meta.url)), sample, marker, pressureTools ? 'error' : probe],
       tools: { large: { eager: true } },
     }}}))
     if (useHooks) {
@@ -112,20 +121,23 @@ try {
     let original = false
     ChildProcess.prototype.spawn = function (opts) {
       if (opts.args.includes('acp')) {
-        if (probe) {
+        if (probe && !sidecar) {
           const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
           assert.equal(hash(opts.file), hash(bin))
           original = true
         }
-        const pairs = opts.envPairs.filter(p => /^(AGY2DSH_INVOCATION|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|AGY_CLI_\w+)=/.test(p))
-        opts.envPairs = [...pairs, ...Object.entries(env).map(([k,v])=>`${k}=${v}`)]
+        const worker = retention?.worker(opts.file)
+        const childEnv = scenario === 'tool-summary' ? { ...env, GOOGLE_GEMINI_BASE_URL: `${endpoint}/worker-${worker}` } : env
+        const allowed = retention ? /^(AGY2DSH_INVOCATION|AGY_CLI_\w+)=/ : /^(AGY2DSH_INVOCATION|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|AGY_CLI_\w+)=/
+        const pairs = opts.envPairs.filter(p => allowed.test(p))
+        opts.envPairs = [...pairs, ...Object.entries(childEnv).map(([k,v])=>`${k}=${v}`)]
       }
       return spawnChild.call(this, opts)
     }
     const raw={acp:{executable:bin,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'},
       compactor:{nativeAutoCompactOverride:''}}
     if (!useHooks && handoff) raw.acp.nativeStepEndpoint = endpoint
-    if (probe) raw.compactor.interceptNativeAutoCheckpoint = false
+    if (probe && !sidecar) raw.compactor.interceptNativeAutoCheckpoint = false
     const text='Say MOCK_AGY_BYOK_OK only. Do not use tools.'
     let output=''
     try {
@@ -133,10 +145,16 @@ try {
       const ctx = new Context()
       cleanup.defer(() => ctx.fiber.dispose())
       await ctx.plugin(SessionStore)
+      if (retention) await ctx.plugin(await load('dsh-session-persistence-jsonl'), { root: join(retention.dir, 'session') })
       await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(LlmRuntime)
+      if (hookImage) await ctx.plugin((await load('dsh-attachment-local')).LocalAttachmentStore, { dshHome: process.env.DSH_HOME })
+      if (retention) {
+        await retention.run({ ctx, anchor, cwd, raw, root, TokenMeter, BasicCompactionEngine, load, sample, marker, probeData })
+        continue
+      }
       const data = await ctx.sessionData.create(handoff ? 'fixture-handoff' : mode,
         { cwd, agentPreset: mode === 'dsh-llm-adapter' ? 'standard' : mode })
       cleanup.defer(() => data.close())
@@ -153,26 +171,42 @@ try {
         } finally { await adapter.disposeAll() }
       } else {
         let sourceCalls = 0
-        if (handoff && (!probe || process.argv.includes('--low-pressure'))) {
+        const digest = 'Use the existing fixture tool results without repeating the calls.'
+        if (hookPressure) {
+          const { createUserMessage } = await load('dsh-llm')
+          session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: previousInput }] }),
+            { surfaceOp: 'append' })
+          await ctx.sessions.flush(session)
+        }
+        if (handoff && (!probe || sidecar || process.argv.includes('--low-pressure'))) {
           const main = createAgyLlmAdapter(raw, { enableLiveProbe: false })
           cleanup.defer(() => main.disposeAll())
-          main.resolveModel = async (provider, id) => ({ provider, id, name:id, context:{contextWindow:probe ? 1_000_000 : 2048} })
+          main.resolveModel = async (provider, id) => ({ provider, id, name:id, inputModalities:['text', 'image'],
+            context:{contextWindow:probe ? 1_000_000 : useHooks ? 1_048_576 : 2048} })
           ctx.llm.registerAdapter(['antigravity-acp'], main)
           ctx.llm.registerAdapter(['fixture-summary'], new class extends LlmAdapter {
             async *stream(options) {
               assert.equal(options.purpose, 'compaction')
               assert.equal(existsSync(join(scratch,'release')), false)
               assert.equal(existsSync(marker), false)
+              if (hookPressure) {
+                assert.equal(session.snapshotEvents().filter(e => e.type === 'tool/result').length, hookArgs.length)
+                assert.match(options.messages.at(-1).content.map(p => p.text).join(''), /CONTEXT CHECKPOINT COMPACTION/)
+                assert.deepEqual(options.messages.slice(0, -1).map(m => m.role), ['user'])
+                assert.ok(options.messages[0].content.map(p => p.text).join('') === previousInput)
+                assert.ok(!JSON.stringify(options.messages).includes('FIXTURE_ACTIVE_INPUT_END'))
+              }
               sourceCalls++
               yield { type:'block-start', index:0, blockType:'text' }
-              const summary = 'Use the existing fixture tool results without repeating the calls.'
+              const summary = digest
               yield { type:'text-delta', index:0, text:summary }
               yield { type:'block-end', index:0, block:{ type:'text', text:summary } }
               yield { type:'finish', reason:{kind:'stop'} }
             }
           }())
           await ctx.plugin(TokenMeter)
-          await ctx.plugin(BasicCompactionEngine, { headroomTokens:128, retainTokens:1, summarizationProvider:'fixture-summary', summarizationModel:'digest' })
+          await ctx.plugin(BasicCompactionEngine, { headroomTokens:128, retainTokens:1, summarizationProvider:'fixture-summary', summarizationModel:'digest',
+            ...(hookPressure ? { thresholdRatio: .02 } : {}) })
         }
         // AgyAcpAgent uses its default openAgyAcp connection.
         // Only the fixed scratch command from this local fixture may receive a
@@ -191,7 +225,7 @@ try {
         cleanup.defer(unregister)
         try {
           await unregister
-          agent.send(probe ? 'Use the fixture tool once and report the result.' : handoff ? 'Retained fixture input. '.repeat(hookSkip ? 1 : 550)+'Use the fixture tool once and report the result.' :
+          agent.send(hookPressure ? activeInput : probe ? 'Use the fixture tool once and report the result.' : handoff ? 'Retained fixture input. '.repeat(hookSkip ? 1 : 550)+'Use the fixture tool once and report the result.' :
             toolGate ? 'Run the fixture command once, then answer MOCK_AGY_BYOK_OK.' : text)
           if (handoff && !useHooks) {
             for (let i=0;i<200&&!existsSync(join(scratch,'candidate-pending'));i++) await delay(25)
@@ -275,33 +309,17 @@ try {
             const truncated = Number(out.match(/<truncated (\d+) bytes>/)?.[1] ?? 0)
             const status = recorded.findLast(e=>e.type==='turn/end')?.data.reason.kind
             const hash = value => createHash('sha256').update(value).digest('hex')
-            const steps = []
+            let steps = []
             let reconstructed = out
             if (probe === 'error' && agent.generation > 1) {
               const path = conversationStorePath(geminiDir, agent.nativeId)
               const receipt = JSON.parse(readFileSync(`${path}.checkpoints`, 'utf8').split('\n')[0])
               const group = receipt.projection.groups.find(g => g.callId === data.message.toolCallId)
-              assert.ok(group.isError && group.partCount > 1)
+              const projection = projectedError(parts, group)
               assert.equal(results[0].id, group.callId)
               assert.equal(parts.filter(p => p.functionCall?.id === group.callId).length, 1)
-              const bodies = []
-              let previous = -1
-              for (const { partIndex, stepSha256, sha256 } of group.parts) {
-                const marker = stepMarker({ ...group, partIndex })
-                const index = parts.findIndex(p => (p.text ?? p.functionResponse?.response?.error ?? '').includes(marker))
-                assert.ok(index > previous && index === parts.findLastIndex(p => (p.text ?? p.functionResponse?.response?.error ?? '').includes(marker)))
-                previous = index
-                const part = parts[index]
-                if (partIndex) assert.ok(part.role === 'model' && part.text && !part.functionCall && !part.functionResponse)
-                else assert.equal(part.functionResponse.id, group.callId)
-                const text = part.text ?? part.functionResponse.response.error
-                const payload = text.slice(text.indexOf(marker))
-                const body = payload.slice(marker.length)
-                assert.ok(Buffer.byteLength(payload) <= 48_000 && hash(payload) === stepSha256 && hash(body) === sha256)
-                steps.push(Buffer.byteLength(payload))
-                bodies.push(body)
-              }
-              reconstructed = bodies.join('')
+              steps = projection.steps
+              reconstructed = projection.reconstructed
             }
             console.log(JSON.stringify({ probe, firstRead, original, canImport: agent.canImport, hooks: !!agent.invocationHooks,
               lowPressure: process.argv.includes('--low-pressure'), status, toolStatus: data?.meta?.agy?.status,
@@ -310,7 +328,33 @@ try {
               equal: dsh === reconstructed, ...(probe === 'error' && { sha256: hash(reconstructed) }),
               generation: agent.generation, calls: count('tool/call'), results: count('tool/result'), summaries: count('compaction/summary'),
               runs: existsSync(marker) ? readFileSync(marker).length : undefined }))
-            assert.equal(original, true)
+            assert.equal(original, !sidecar)
+            if (sidecar) {
+              const { readNativeReference } = await import('../../src/acp/native-sources.mjs')
+              const refs = agent.stateStore.get(session.id).nativeReferences
+              const receipt = refs.find(r => r.type === 'output' && r.callId === data.message.toolCallId)
+              assert.ok(receipt, JSON.stringify(agent.nativeStatus.sourceIssues))
+              assert.equal(receipt.sha256, hash(probeData))
+              assert.equal(receipt.bytes, Buffer.byteLength(probeData))
+              assert.equal(readNativeReference({ ...agent._nativeProfile(), nativeId: receipt.nativeId }, receipt), probeData)
+              const visible = session.deriveMessages().filter(m => m.role === 'tool')
+              assert.equal(visible.length, 1)
+              assert.equal(dsh, probeData)
+              assert.equal(readFileSync(marker,'utf8'),'x')
+              assert.equal(count('tool/call'), 1)
+              assert.equal(count('tool/result'), 2)
+              assert.equal(count('compaction/summary'), 0)
+              assert.equal(status, 'completed')
+              assert.equal(agent.generation, 2)
+              assert.equal(results.length, 1)
+              assert.equal(results[0].id, receipt.callId)
+              assert.equal(parts.filter(p => p.functionCall?.id === receipt.callId).length, 1)
+              const payload = [out, ...parts.flatMap(p => p.text?.startsWith('[agy2dsh:v1 role=tool') ? [p.text] : [])]
+                .map(t => t.replace(/^\[agy2dsh:v1 [^\n]*\]\n/, '')).join('')
+              assert.equal(hash(payload), receipt.sha256)
+              console.log(JSON.stringify({ verifiedOutput: receipt.sha256, parts: 2, toolRuns: 1 }))
+              continue
+            }
             assert.equal(status,'completed')
             assert.equal(agent.canImport,true)
             assert.equal(sourceCalls,0)
@@ -376,22 +420,26 @@ try {
           if (toolCancel) output='MOCK_AGY_BYOK_OK'
           if (!toolCancel) assert.equal(recorded.findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed')
           if (useHooks) {
-            assert.equal(sourceCalls,hookSkip ? 0 : 1)
+            assert.equal(sourceCalls,hookPressure ? 1 : 0)
             assert.equal(recorded.filter(e=>e.type==='turn/start').length,1)
             assert.equal(recorded.filter(e=>e.type==='step/start').length,hookImage || hookSkip ? 1 : 2)
             const results = recorded.filter(e=>e.type==='tool/result')
-            assert.equal(results.length,hookArgs.length)
+            if (hookImage) await verifyNativeImage({ results, session, agent, attachments: ctx.attachments, png })
+            else assert.equal(results.length,hookArgs.length)
             assert.equal(new Set(results.map(e=>e.data.message.toolCallId)).size,hookArgs.length)
             assert.ok(results.every(e=>e.data.meta.agy.name===hookTool && e.data.meta.agy.status==='completed'))
             const notice = recorded.find(e=>e.type==='developer/message' && e.data.message.source?.kind==='agy-native-handoff')
             const projected = agent.canImport && !hookImage && !hookSkip
             if (hookImage || hookSkip) {
-              if (hookImage) assert.deepEqual(results[0].data.message.content,[{type:'text',text:'Showing binary file of type image/png'}])
               assert.equal(notice,undefined)
               assert.equal(agent.generation,1)
               assert.ok(existsSync(join(scratch,'old-inference-forwarded')))
-              console.log(`${hookImage ? 'PNG description only' : 'Below pressure threshold'}, kept the original prompt: PASS`)
+              console.log(`${hookImage ? 'Verified native PNG and normalized DSH image' : 'Below pressure threshold'}, kept the original prompt: PASS`)
             } else {
+              const summary = recorded.filter(e => e.type === 'compaction/summary')
+              assert.equal(summary.length, 1)
+              assert.deepEqual(summary[0].data.shadowedSeqs, [recorded.find(e => e.type === 'user/message').seq])
+              assert.ok(summary[0].seq > results.at(-1).seq)
               for (const result of results) {
                 assert.ok(notice.data.message.content.some(p=>p.text?.includes(JSON.stringify(result.data.message.toolCallId))))
               }
@@ -408,6 +456,9 @@ try {
                 const parts = turns.flatMap(t => t.parts)
                 const calls = parts.flatMap(p => p.functionCall ?? [])
                 const responses = parts.flatMap(p => p.functionResponse ?? [])
+                const request = turns.filter(c => c.role === 'user').flatMap(c => c.parts.map(p => p.text ?? '')).join('')
+                assert.ok(request.includes(digest) && !request.includes('FIXTURE_OLD_INPUT_END'))
+                assert.equal(request.split(activeInput).length, 2)
                 const retained = session.deriveMessages().filter(m => m.role === 'tool').map(m => m.toolCallId)
                 assert.ok(retained.length)
                 assert.deepEqual(calls.map(c => c.id).sort(), [...retained].sort())
@@ -479,6 +530,7 @@ try {
       assert.equal(output.trim(),'MOCK_AGY_BYOK_OK')
       console.log(mode+': PASS')
     } catch (error) {
+      if (retention || (sidecar || hookImage) && error instanceof assert.AssertionError) throw error
       if (handoff && error instanceof assert.AssertionError) console.log(`Fixture assertion at line ${error.stack?.match(/real-agy-loopback-smoke\.mjs:(\d+):/)?.[1] ?? '?'} ${error.message.startsWith('summary=') ? error.message.split('\n')[0] : ''}`)
       if (overlap) console.log(`Overlap fixture failed: ${error.code ?? error.name}; line=${error.stack?.match(/real-agy-loopback-smoke\.mjs:(\d+):/)?.[1] ?? '?'}`)
       if (toolGate) console.log(`Tool fixture: reached=${existsSync(join(scratch,'reached'))}; finished=${existsSync(marker)}`)

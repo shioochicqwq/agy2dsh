@@ -16,7 +16,7 @@ import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
 import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId, isRetiredAgyPresetId } from './harness-groups.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
-import { collectConversations, retainReplayHistory, watchSessionDeletion } from './acp/conversation-lifetime.mjs'
+import { collectConversations, retainNativeSources, retainReplayHistory, watchSessionDeletion } from './acp/conversation-lifetime.mjs'
 import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
 import { COMPATIBLE_AGY, prepareRuntime } from './acp/compatible-runtime.mjs'
 import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
@@ -103,7 +103,9 @@ export function apply(ctx, rawConfig = {}) {
     if (checkpoint?.conversationId) stateStore.retain(session.id, {
       ...profile, appDataDir: checkpoint.appDataDir ?? appDataDir, nativeId: checkpoint.conversationId, kind: 'fork',
     }, { scope: 'branch' })
-    const messages = session.snapshotEvents?.().filter(e => e.type === 'assistant/message').map(e => e.data.message)
+    const events = session.snapshotEvents?.()
+    retainNativeSources(stateStore, session.id, events, profile)
+    const messages = events?.filter(e => e.type === 'assistant/message').map(e => e.data.message)
     retainReplayHistory(stateStore, session.id, messages ?? session.deriveMessages?.(), profile)
   }, { global: true })
   const observedContextWindows = new Map()

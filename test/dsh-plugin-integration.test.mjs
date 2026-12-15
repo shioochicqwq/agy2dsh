@@ -470,8 +470,8 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
           safeStatus.runtime = JSON.parse(next.body).runtime
         }
         assert.equal(safeStatus.runtime.state, 'ready', JSON.stringify(safeStatus.runtime))
-        const runtime = JSON.parse(readFileSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh/runtime.json')))
-        assert.equal(runtime.sha256, 'd738e6b807fc2cf7b7bfce45088b85610855dd2bc7e772f9760b3333523d1553')
+        const runtime = JSON.parse(readFileSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh-guarded/runtime.json')))
+        assert.equal(runtime.sha256, '692c05f6c6affff185b5f786b64a9d22111f67786a6f24523f35cd30f298c3d9')
         assert.ok(existsSync(join(env.HOME, '.gemini/config/agents/agy2dsh-bridge.md')))
         console.log(`Official Web ${previous ? 'upgrade' : 'fresh install'} ready, worker ${runtime.version} ${runtime.sha256}`)
       }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loopback-only Gemini test double for AGY BYOK. Does not forward requests."""
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -27,13 +28,54 @@ def response(part, stop):
     return {"candidates": [item], "usageMetadata": {"promptTokenCount": 16, "candidatesTokenCount": 4, "totalTokenCount": 20},
             "modelVersion": MODEL}
 
+def retention_reply(server, raw, body, action, parts, model_id, worker=None):
+    """Preserve only this isolated synthetic request body, never headers or URLs."""
+    folder, number = server.retention_dir, server.requests
+    control = json.loads((folder / 'turn.json').read_text())
+    script = control.pop('script', None)
+    maximum = body.get('generationConfig', {}).get('maxOutputTokens')
+    # Auxiliary title calls can quote the entire first user message, including
+    # a summary instruction. Only the actual routed generation is a summary.
+    summary = model_id == 'gemini-3.1-pro-preview' and any(
+        'CONTEXT CHECKPOINT COMPACTION' in part.get('text', '') for part in parts)
+    kind = ('count' if action == 'countTokens' else 'summary' if summary else
+            'main' if maximum in (65535, 65536) and action == 'streamGenerateContent' else 'other')
+    digest = hashlib.sha256(raw).hexdigest()
+    answer = f'FIXTURE_DIGEST_{digest[:16]}_END' if summary else 'PONG'
+    tokens = 16 if summary else control['usage']
+    part = {'text': answer}
+    if script and kind == 'main':
+        index = server.retention_step
+        server.retention_step += 1
+        if index < len(script):
+            step = script[index]
+            answer, tokens = step['call']['name'], step['usage']
+            part = {'functionCall': step['call']}
+    receipt = {**control, 'n': number, 'kind': kind, 'action': action, 'model': model_id, 'maximum': maximum,
+               'sha256': digest, 'answer': answer, 'promptTokens': tokens}
+    if worker is not None:
+        receipt['worker'] = worker
+        stops = folder / 'stops.json'
+        receipt['stops'] = len(json.loads(stops.read_text())) if stops.exists() else 0
+    (folder / f'body-{number}.json').write_bytes(raw)
+    with (folder / 'receipts.jsonl').open('a') as out:
+        print(json.dumps(receipt, separators=(',', ':')), file=out)
+    # Match the original eight-turn pressure experiment, including the final
+    # empty STOP frame that carries the simulated usage.
+    item = {'index': 0, 'content': {'role': 'model', 'parts': [part]}}
+    usage = {'promptTokenCount': tokens, 'candidatesTokenCount': 2, 'totalTokenCount': tokens + 2}
+    if action != 'streamGenerateContent':
+        return [{'candidates': [{**item, 'finishReason': 'STOP'}], 'usageMetadata': usage}]
+    end = {'index': 0, 'content': {'role': 'model', 'parts': []}, 'finishReason': 'STOP'}
+    return [{'candidates': [item]}, {'candidates': [end], 'usageMetadata': usage}]
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         # BaseHTTPRequestHandler otherwise prints query strings that can contain keys.
         return
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        path = re.sub(r'^/worker-\d+(?=/)', '', urlsplit(self.path).path)
         if path in ("/v1/models", "/v1beta/models"):
             return self.emit(200, {"models": [model(MODEL)]})
         match = MODEL_ROUTE.fullmatch(path)
@@ -54,14 +96,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         uri = urlsplit(self.path)
-        match = MODEL_ROUTE.fullmatch(uri.path)
+        prefix = re.match(r'^/worker-(\d+)(?=/)', uri.path)
+        match = MODEL_ROUTE.fullmatch(uri.path[prefix.end():] if prefix else uri.path)
         if not match or not match[2]:
             return self.error_response(404, "NOT_FOUND")
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= MAX_BYTES:
                 return self.error_response(413, "RESOURCE_EXHAUSTED")
-            body = json.loads(self.rfile.read(size))
+            raw = self.rfile.read(size)
+            body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError("request")
         except (ValueError, UnicodeError):
@@ -79,6 +123,8 @@ class Handler(BaseHTTPRequestHandler):
             self.server.requests += 1
             if self.server.requests > self.server.max_requests:
                 return self.error_response(400, "FIXTURE_REQUEST_LIMIT")
+            if self.server.retention_dir:
+                chunks = retention_reply(self.server, raw, body, action, parts, match[1], int(prefix[1]) if prefix else None)
             if self.server.save_contents:
                 (self.server.save_contents / f"contents-{self.server.requests}.json").write_text(json.dumps(contents, ensure_ascii=False))
                 (self.server.save_contents / f"agent-{self.server.requests}.json").write_text(json.dumps({"tools": declared, "system": body.get("systemInstruction")}))
@@ -126,6 +172,8 @@ class Handler(BaseHTTPRequestHandler):
                 (handoff_dir / "second-result").touch()
             if not roundtripped and any("{}" in part.get("text", "") and "agy-acp/write_file" in part["text"] for part in parts):
                 (handoff_dir / "candidate-json").touch()
+        if self.server.retention_dir:
+            return self.reply_chunks(action, sse, chunks)
         if self.server.first_read and fn in declared and not handoff:
             # Same ACP prompt, two native tool boundaries. The handoff above
             # contains history, so only an unprojected first read can reach here.
@@ -142,6 +190,9 @@ class Handler(BaseHTTPRequestHandler):
             chunks = [response({"text": "MOCK_AGY_"}, False), response({"text": "BYOK_OK"}, True)]
         else:
             chunks = [response({"text": MARKER}, True)]
+        self.reply_chunks(action, sse, chunks)
+
+    def reply_chunks(self, action, sse, chunks):
         if action != "streamGenerateContent":
             return self.emit(200, chunks[0])
         if not sse:
@@ -161,16 +212,21 @@ def main():
     parser.add_argument("--fixture-args", default="{}", help="JSON args for the test tool; supply only safe scratch paths")
     parser.add_argument("--max-requests", type=int, default=12)
     parser.add_argument("--save-contents", type=Path, help="Save synthetic fixture contents only, never headers or URLs")
+    parser.add_argument("--retention-dir", type=Path, help="Dedicated directory of the local synthetic retention fixture")
     parser.add_argument("--hold-dir", type=Path, help="Private fixture directory for a tool-result generation gate")
     parser.add_argument("--handoff-dir", type=Path, help="Private fixture receipt directory")
     parser.add_argument("--fail-candidate", action="store_true", help="Reject the candidate acknowledgement without retry")
     args = parser.parse_args()
+    if args.retention_dir and (args.fixture_tool or args.save_contents or not args.retention_dir.is_dir()):
+        parser.error("retention requires a separate fixture directory without tool scenarios")
     fixture_args = json.loads(args.fixture_args)
     if not isinstance(fixture_args, dict) and not (isinstance(fixture_args, list) and fixture_args and all(isinstance(arg, dict) for arg in fixture_args)):
         parser.error("--fixture-args must be an object or a non-empty array of objects")
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.max_requests = args.max_requests
         server.save_contents = args.save_contents
+        server.retention_dir = args.retention_dir
+        server.retention_step = 0
         server.requests = 0
         server.request_lock = threading.Lock()
         server.fixture_tool = args.fixture_tool

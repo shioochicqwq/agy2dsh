@@ -197,6 +197,9 @@ export class AgyStateStore {
     if (Array.isArray(record.previousNativeIds)) {
       for (const item of record.previousNativeIds) ids.push(typeof item === 'string' ? item : item?.nativeId)
     }
+    if (Array.isArray(record.nativeReferences)) {
+      for (const ref of record.nativeReferences) ids.push(ref.nativeId, ref.parentNativeId)
+    }
     const insert = this.#db.prepare('INSERT OR IGNORE INTO history VALUES (?, ?)')
     const deleting = this.#db.prepare(REMOVING)
     for (const nativeId of new Set(ids)) {
@@ -208,6 +211,13 @@ export class AgyStateStore {
 
   #row(id) {
     return this.#db.prepare('SELECT revision, body FROM sessions WHERE id=?').get(requireId(id))
+  }
+
+  referencesFor(nativeId, messages) {
+    if (!messages.size) return []
+    const rows = this.#db.prepare('SELECT s.body, s.revision FROM sessions s JOIN history h ON s.id=h.session WHERE h.nativeId=? AND s.body IS NOT NULL')
+    return rows.all(nativeId).flatMap(row => (decode(row).nativeReferences ?? []).filter(ref =>
+      ref.nativeId === nativeId && ref.callId && messages.get(ref.messageId) === ref.callId))
   }
 
   get(id) {

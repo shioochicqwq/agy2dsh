@@ -11,6 +11,9 @@ export function nativeFailure(error) {
   const code = facts?.code ?? chain.find(item => typeof item.code === 'string')?.code
     ?? (status === 402 ? 'QUOTA' : status === 429 ? 'RATE_LIMIT' : 'UNKNOWN');
   const message = facts?.message ?? chain.find(item => item.status === status && status)?.message ?? (typeof error?.message === 'string' ? error.message : String(error ?? 'Unknown error'));
+  if (message === code && ['AGY_PREFIX_TRIM', 'AGY_UNVERIFIED_SERIALIZATION'].includes(code)) {
+    return { code, message: 'AGY stopped before it could verify the complete input. History was retained. Compact the session or reduce the input before retrying.' };
+  }
   const details = code === 'AGY_STEP_TOO_LARGE' && chain.find(item => item.details)?.details;
   return { ...facts, code, message, ...(status ? { status } : {}), ...(details ? { details } : {}) };
 }

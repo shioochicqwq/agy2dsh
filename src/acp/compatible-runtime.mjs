@@ -8,8 +8,8 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { agyPlatformKey, inspectAgyBinary, readBinaryVersion } from './agy-binary.mjs'
 
-// SQLite layout, ACP receipts and both automatic checkpoint predicates were
-// checked on these exact builds. Never derive a patch from a version string.
+// The two predicates and serializer call site are pinned to these binaries.
+// Never derive a patch from a version string. Windows validation is static.
 export const COMPATIBLE_AGY = '1.5.28'
 const release = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.28-5974023193100288/'
 export const BUILDS = Object.freeze({
@@ -17,15 +17,15 @@ export const BUILDS = Object.freeze({
     file: 'agy', url: release + 'linux-x64/cli_linux_x64.tar.gz',
     archive: '011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11',
     original: 'ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16',
-    dsh: 'd738e6b807fc2cf7b7bfce45088b85610855dd2bc7e772f9760b3333523d1553',
-    hooks: 0xaa60800, checkpoint: 0xd0db640,
+    dsh: '692c05f6c6affff185b5f786b64a9d22111f67786a6f24523f35cd30f298c3d9',
+    hooks: 0xaa60800, checkpoint: 0xd0db640, serialized: 0xaa4571b,
   }),
   windows_amd64: Object.freeze({
     file: 'agy.exe', url: release + 'windows-x64/cli_windows_x64.exe',
     archive: 'ee581d1175b4555aa23b43bca2c34cf32f62762dd22579692d6447724ff8880e90a3efb10b16aec30e55db0d01b43401518fcaa3b464dea2af54d0daf799b4a1',
     original: '6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02',
-    dsh: '5229e2ca2b1c33f57d93a329f45c6c473e6ecdb78ce8d6515f5015351f75e1f3',
-    hooks: 0x1d15060, checkpoint: 0x4477dc0,
+    dsh: '3117a5cd3db97815b37bdb0f3dbc011bb974a0260937385c019421955e0c208d',
+    hooks: 0x1d15060, checkpoint: 0x4477dc0, serialized: 0x1cf9f7b,
   }),
 })
 
@@ -67,9 +67,66 @@ async function fetchOriginal(build, target, fetchImpl) {
   } finally { await rm(payload, { force: true }) }
 }
 
+// DefaultSerializer.Serialize, immediately after the call to serialize. No
+// network proxy, usage rewrite, Go calls, new stack frames or extra safepoints.
+// Both pinned x64 images have the same argument copy and return ABI. Preserve
+// the exact slots and call PC, using short base-relative moves for nine copies
+// to leave room for the check inside the original frame. The other arguments
+// (AX/BX/CX/DI/SI) are reloaded by the unchanged instructions before CALL.
+async function guardSerializedPrefix(handle, { serialized: pc }) {
+  const start = pc - 0xbd
+  const original = Buffer.alloc(0xc2)
+  await handle.read(original, 0, original.length, start)
+  const expected = Buffer.alloc(9 * 16)
+  const code = Buffer.from(original)
+  // lea dx,[sp+0x260]; lea bx,[sp+0x100]
+  let pos = code.write('488d942460020000488d9c2400010000', 'hex')
+  for (const [i, source] of [0x280, 0x278, 0x2a0, 0x238, 0x298, 0x248, 0x240, 0x290, 0x288].entries()) {
+    const dest = 0xe0 + 8*i
+    expected.write('488b8c24', 16*i, 'hex')
+    expected.writeUInt32LE(source, 16*i + 4)
+    expected.write('48898c24', 16*i + 8, 'hex')
+    expected.writeUInt32LE(dest, 16*i + 12)
+    code.set([0x48, 0x8b, 0x4a, source - 0x260, 0x48, 0x89, 0x4b, dest - 0x100], pos)
+    pos += 8
+  }
+  const args = '488b842428040000488b9c2430040000488b8c2438040000488bbc2440040000488bb42460040000e8050700000f1f440000'
+  if (!original.subarray(0, expected.length).equals(expected) || original.subarray(expected.length).toString('hex') !== args) {
+    throw new Error('Unexpected AGY DefaultSerializer call site')
+  }
+  const next = code.length
+  code.set([0xeb, expected.length - pos - 2], pos) // skip the guard on entry
+  pos += 2
+  code.set([0xeb, pos - (next-5) - 2, 0x90, 0x90, 0x90], next-5) // five-byte alignment NOP after CALL
+  const emit = hex => { pos += code.write(hex, pos, 'hex') }
+  const resume = condition => { code.set([condition, next - pos - 2], pos); pos += 2 }
+  emit('4d85c0') // existing serialize error in R8/R9
+  resume(0x75)
+  emit('4885ff7411') // missing ChatStartMetadata: fail closed
+  emit('4084f6750c') // serialize advanced beyond the resolved prefix this invocation
+  emit('837f1000') // start_step_index == 0
+  resume(0x74)
+  emit('837f1400') // nonnegative checkpoint ordinal, set by the checkpoint path only
+  resume(0x79)
+  // Reuse serialize's own executor-budget error interface. The native error
+  // exit returns nil AX/BX, error CX/DI. Respect PE section RVA differences.
+  const sentinel = pc + 0x197a
+  const loads = Buffer.alloc(14)
+  await handle.read(loads, 0, loads.length, sentinel)
+  if (loads.toString('hex', 0, 3) !== '4c8b05' || loads.toString('hex', 7, 10) !== '4c8b0d') throw new Error('Unexpected AGY budget error')
+  emit('31c031db')
+  for (const [offset, load] of [[0, '488b0d'], [7, '488b3d']]) {
+    emit(load)
+    code.writeInt32LE(loads.readInt32LE(offset + 3) + sentinel + offset + 7 - (start + pos + 4), pos)
+    pos += 4
+  }
+  emit('c9c3') // leave; ret
+  code.fill(0x90, pos, expected.length)
+  await handle.write(code, 0, code.length, start)
+}
+
 // hooks.checkpointNeeded and checkpoint.shouldCheckpoint return false, nil.
-// The manual compaction path and all other code remain byte-identical.
-async function disableAutomaticCheckpoint(file, build) {
+async function prepareManagedCopy(file, build) {
   const handle = await open(file, 'r+')
   try {
     for (const [offset, hex] of [[build.hooks, '4c8d6424d04d3b'], [build.checkpoint, '493b66100f864a']]) {
@@ -78,6 +135,7 @@ async function disableAutomaticCheckpoint(file, build) {
       if (original.toString('hex') !== hex) throw new Error('Unexpected AGY checkpoint code')
       await handle.write(Buffer.from('31c031db31c9c3', 'hex'), 0, 7, offset)
     }
+    await guardSerializedPrefix(handle, build)
   } finally { await handle.close() }
 }
 
@@ -113,7 +171,7 @@ async function prepare(dir, platform, build, mode, executable, fetchImpl, dshHom
       else await fetchOriginal(build, staged, fetchImpl)
       await chmod(staged, 0o600)
       if (await digest(staged) !== build.original) throw new Error(`AGY ${COMPATIBLE_AGY} original SHA-256 mismatch`)
-      if (mode === 'dsh') await disableAutomaticCheckpoint(staged, build)
+      if (mode === 'dsh') await prepareManagedCopy(staged, build)
       if (!await checked(staged, expected)) throw new Error('Prepared AGY SHA-256 mismatch')
       await chmod(staged, 0o700)
       if (readBinaryVersion(staged, { disableAutoUpdate: true }) !== COMPATIBLE_AGY) {
@@ -154,7 +212,7 @@ export async function prepareRuntime({ executable, intercept = true, signal,
   if (!build) throw Object.assign(new Error(`AGY ${COMPATIBLE_AGY} structured history is not verified for ${platform}`), { code: 'AGY_UNSUPPORTED_PLATFORM' })
   if (!isAbsolute(dshHome)) throw new Error('AGY requires an absolute DSH home directory')
   const mode = intercept ? 'dsh' : 'original'
-  const dir = resolve(dshHome, 'agy2dsh', 'runtime', COMPATIBLE_AGY, platform, mode)
+  const dir = resolve(dshHome, 'agy2dsh', 'runtime', COMPATIBLE_AGY, platform, mode === 'dsh' ? 'dsh-guarded' : mode)
   if (!inFlight.has(dir)) {
     inFlight.set(dir, prepare(dir, platform, build, mode, executable, fetchImpl, dshHome).finally(() => inFlight.delete(dir)))
   }

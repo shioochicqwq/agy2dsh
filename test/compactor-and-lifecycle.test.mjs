@@ -87,8 +87,8 @@ test('explicit checkpoint copy is digest-pinned, does not replace the original, 
     return await agent._ensureConnected().catch((error) => error)
   }
   const optedIn = await launch('agy-native', true)
-  assert.equal(optedIn.options.executable, patched)
-  assert.equal(optedIn.options.extraEnv.AGY_CLI_DISABLE_AUTO_UPDATE, '1')
+  assert.match(optedIn.message, /guarded runtime/)
+  assert.equal(optedIn.options, undefined, 'an arbitrary owner pin cannot bypass final serialization checks')
   const optedOut = await launch('agy-native', false)
   assert.equal(optedOut.options.executable, original)
   assert.equal(optedOut.options.extraEnv.AGY_CLI_DISABLE_AUTO_UPDATE, undefined)
@@ -102,13 +102,14 @@ test('explicit checkpoint copy is digest-pinned, does not replace the original, 
 
 test('bridge checkpoint selection is restricted to primary session workers', async () => {
   const starts = []
+  const sessions = new Map(['standard', 'agy-optimized-e2'].map(agentPreset => [agentPreset, { header: { agentPreset } }]))
   const path = '/host/verified/agy-nocompact'
   const sha256 = 'a'.repeat(64)
   const adapter = createAgyLlmAdapter({ compactor: {
     interceptNativeAutoCheckpoint: true, nativeCheckpointExecutable: path, nativeCheckpointSha256: sha256,
   } }, {
     enableLiveProbe: false,
-    ctx: { get: (key) => key === 'sessions' ? { get: (id) => ({ header: { agentPreset: id } }) } : undefined },
+    ctx: { get: (key) => key === 'sessions' ? sessions : undefined },
     async startTransport(options) {
       starts.push(options.nativeCheckpointCopy)
       throw new Error('fixture stops before spawn')

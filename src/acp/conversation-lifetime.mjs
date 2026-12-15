@@ -26,6 +26,27 @@ export function retainReplayHistory(store, sessionId, messages, profile, retaine
   }
 }
 
+// A seeded branch can survive its parent. Pin only origins appearing in its
+// own immutable events, even when a later summary shadows the tool result.
+export function retainNativeSources(store, sessionId, events, profile) {
+  const retained = new Map()
+  const sources = new Map()
+  for (const event of events ?? []) {
+    if (event.type !== 'tool/result') continue
+    const nativeId = event.data.meta?.agy?.nativeId
+    if (!nativeId) continue
+    try { conversationStorePath(profile.geminiDir, nativeId, profile.appDataDir) } catch { continue }
+    if (!retained.has(nativeId)) retained.set(nativeId, new Map())
+    const { message } = event.data
+    if (message?.id && message.toolCallId) retained.get(nativeId).set(message.id, message.toolCallId)
+  }
+  for (const [nativeId, messages] of retained) {
+    store.retain(sessionId, { ...profile, nativeId, kind: 'source' }, { scope: 'branch' })
+    for (const ref of store.referencesFor?.(nativeId, messages) ?? []) sources.set(JSON.stringify(ref), ref)
+  }
+  if (sources.size && !store.get(sessionId)) store.set(sessionId, { nativeReferences: [...sources.values()] }, { expectedRevision: 0 })
+}
+
 // rc.2 exposes no permanent deletion method or event. A detached session can
 // lose its artifact while the host is idle. Check only AGY-bound ids, without
 // loading logs, polling agents, or treating a partial list as authoritative.

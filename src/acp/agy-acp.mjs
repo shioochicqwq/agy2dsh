@@ -2,6 +2,8 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { agyAcpArgs, buildBwrapArgs, isValidPermissionPreset, resolveBwrap } from './agy-sandbox.mjs';
+import { readConversationRows } from './conversation-store.mjs';
+import { one } from './protobuf.mjs';
 
 export class AgyError extends Error {
 	constructor(status, code) {
@@ -13,6 +15,27 @@ export class AgyError extends Error {
 
 const failure = (status, code) => new AgyError(status, code);
 const MAX_FRAME = 24 * 1024 * 1024;
+
+// 1.5.28 emits an executor warning as an assistant chunk, then reports a
+// successful end_turn. Only a matching native type-17 error can authorize a
+// recovery. A model quoting a diagnostic must never cause a second dispatch.
+function budgetWarning(update) {
+	if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return;
+	const text = update.content.text?.trim();
+	if (!/^⚠ agent executor error: generating and executing: serializing trajectory: (?:agent max token limit error: truncation without checkpoint|no messages fit the executor budget)$/.test(text)) return;
+	const step = /^step-(\d+)$/.exec(update.messageId)?.[1];
+	return { step: Number(step), detail: text.slice(2) };
+}
+
+function verifyBudgetWarning(context, { step, detail }) {
+	try {
+		if (Number.isSafeInteger(step)) return readConversationRows(context, db => {
+			const row = db.prepare('SELECT step_type, step_payload FROM steps WHERE idx=?').get(step);
+			if (row?.step_type === 15) return false;
+			if (row?.step_type === 17 && one(one(one(row.step_payload, 24), 3), 2).toString() === detail) return true;
+		});
+	} catch { /* no evidence to retry */ }
+}
 
 // Do not pass DSH/Git/RCM/API-token environment variables into the agent or its tools.
 // HOME and standard XDG locations let AGY handle its own preconfigured local login.
@@ -35,7 +58,7 @@ export function agyEnv(env = process.env, platform = process.platform) {
 	}));
 }
 
-export function openAgyAcp({ executable, cwd, geminiDir, appDataDir, logFile, agent, ideMcpPort, extraEnv, permissionPreset = 'workspace-write', sandbox = {}, spawnChild = spawn, onUpdate, onRequest, onClose }) {
+export function openAgyAcp({ executable, cwd, geminiDir, appDataDir, logFile, agent, ideMcpPort, extraEnv, guardPrefix = false, permissionPreset = 'workspace-write', sandbox = {}, spawnChild = spawn, onUpdate, onRequest, onClose }) {
 	if (!isValidPermissionPreset(permissionPreset)) throw failure(400, 'agy-permission-preset-unknown');
 	// Preserve the existing native ACP launch for the default preset. External
 	// filesystem confinement is optional for workspace-write, mandatory for read-only.
@@ -135,7 +158,8 @@ export function openAgyAcp({ executable, cwd, geminiDir, appDataDir, logFile, ag
 		if (closed) return reject(closed);
 		const id = nextId++;
 		const normalizedTimeout = hasFiniteTimeout(timeout) ? timeout : null;
-		const job = { timer: null, timeout: normalizedTimeout, resetOnActivity: resetOnActivity && normalizedTimeout !== null, resolve, reject };
+		const job = { timer: null, timeout: normalizedTimeout, resetOnActivity: resetOnActivity && normalizedTimeout !== null, resolve, reject,
+			promptSession: method === 'session/prompt' ? params.sessionId : undefined };
 		armTimer(job);
 		pending.set(id, job);
 		try { write({ id, method, params }); } catch { close(); }
@@ -148,6 +172,11 @@ export function openAgyAcp({ executable, cwd, geminiDir, appDataDir, logFile, ag
 				if (onRequest?.(msg)) return;
 				write({ id: msg.id, error: { code: -32601, message: 'Method not supported by DSH Remote' } });
 			} else if (msg.method === 'session/update') {
+				const warning = guardPrefix && budgetWarning(msg.params?.update);
+				if (warning && msg.params?.sessionId) {
+					const job = [...pending.values()].find(j => j.promptSession === msg.params.sessionId);
+					if (job) { job.warning = { ...warning, params: msg.params }; return; }
+				}
 				onUpdate?.(msg.params);
 			}
 			return;
@@ -156,6 +185,15 @@ export function openAgyAcp({ executable, cwd, geminiDir, appDataDir, logFile, ag
 		if (!job) return;
 		pending.delete(msg.id);
 		clearTimeout(job.timer);
+		if (job.warning) {
+			const confirmed = verifyBudgetWarning({ geminiDir, appDataDir, nativeId: job.promptSession }, job.warning);
+			if (confirmed !== false) {
+				const error = failure(413, confirmed ? 'AGY_PREFIX_TRIM' : 'AGY_UNVERIFIED_SERIALIZATION');
+				error.stopReason = msg.result?.stopReason;
+				return job.reject(error);
+			}
+			onUpdate?.(job.warning.params);
+		}
 		if (!msg.error && Object.hasOwn(msg, 'result')) return job.resolve(msg.result);
 		// Never relay raw upstream errors, logs, auth URLs or upstream request payloads.
 		const code = msg.error?.code;

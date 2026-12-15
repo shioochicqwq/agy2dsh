@@ -368,7 +368,7 @@ export async function inspectAgyBinary({
   return { found: false, source: null, path: null, version: null, managedDir }
 }
 
-/** Verify a host-owner selected, externally validated checkpoint-only copy before running it. */
+/** A custom path cannot bypass the final serializer check. */
 export async function verifyNativeCheckpointBinary(copy, { executable, signal } = {}) {
   if (!path.isAbsolute(copy.path || '') || !/^[a-f0-9]{64}$/.test(copy.sha256 || '')) {
     throw new Error('Native auto-checkpoint interception requires an absolute patched executable path and a verified SHA-256 pin')
@@ -385,11 +385,12 @@ export async function verifyNativeCheckpointBinary(copy, { executable, signal } 
     }
     const hash = createHash('sha256')
     for await (const chunk of createReadStream(resolved, { signal })) hash.update(chunk)
-    if (hash.digest('hex') !== copy.sha256) throw new Error()
+    const { BUILDS } = await import('./compatible-runtime.mjs')
+    if (hash.digest('hex') !== copy.sha256 || BUILDS[await agyPlatformKey()]?.dsh !== copy.sha256) throw new Error()
     return resolved
   } catch {
     signal?.throwIfAborted()
-    throw new Error('Native auto-checkpoint interception requires a distinct executable copy matching the configured SHA-256 pin; turn it off to use the original')
+    throw new Error('Native auto-checkpoint interception requires a distinct executable copy matching the configured SHA-256 pin and the guarded runtime. Remove the custom path and pin to use automatic preparation.')
   }
 }
 

@@ -17,6 +17,8 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fixture, hello } from './fixtures/sqlite-seed.mjs'
+import { one } from '../src/acp/protobuf.mjs'
 
 import {
   AGY_MANIFEST_BASE_URL,
@@ -52,6 +54,7 @@ import {
 } from '../src/acp/reconcile.mjs'
 import {
   AgyBridgeHost,
+  BRIDGE_AGENT_NAME,
   classifyDshFailure,
   formatDeferredMcpPromptSection,
   LAZY_MCP_SERVER_NAME,
@@ -1207,9 +1210,8 @@ test('DSH ACP bridge aborts before inference when the acknowledged model differs
   }
 })
 
-test('compaction handoff forks a complete native checkpoint without replaying oversized selected history', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-handoff-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+test('compaction imports exactly the selected range despite matching old checkpoints and a longer live tail', async (t) => {
+  const { cwd: dir, seed, withDb } = fixture(t)
   const id = randomUUID()
   const original = createFakeAgySqliteDb(dir, id)
   const prefix = { role: 'user', content: [{ type: 'text', text: 'X'.repeat(200000) }] }
@@ -1222,39 +1224,46 @@ test('compaction handoff forks a complete native checkpoint without replaying ov
   const options = { provider: 'antigravity-acp', model: 'gemini-4-neon', purpose: 'compaction', messages: [prefix, instruction] }
   const session = { deriveMessages: () => live }
   const handoff = planCompactionHandoff(options, session)
-  assert.equal(handoff.kind, 'live-handoff')
-  assert.equal(handoff.plan.conversationId, id)
-  assert.equal(handoff.plan.replay.length, 1)
-  assert.ok(handoff.plan.replay[0].content[0].text.includes('Handoff note:'))
-  assert.ok(handoff.plan.replay[0].content[0].text.length < 1000)
-  const unknown = { ...options, messages: [prefix, { role: 'user', content: [{ type: 'text', text: 'Custom summarizer' }] }] }
-  assert.equal(planCompactionHandoff(unknown, session), undefined)
-  assert.equal(planCompactionHandoff({ ...options, messages: [{ ...prefix, content: [{ type: 'text', text: 'different' }] }, instruction] }, session), undefined)
-  assert.equal(planCompactionHandoff({ ...options, messages: [...live, instruction] }, session).kind, 'exact-prefix')
+  assert.equal(handoff.kind, 'selected')
+  assert.deepEqual(handoff.plan, { kind: 'fresh', replay: [prefix, instruction] })
+  const unknown = { ...options, messages: [tail, { role: 'user', content: [{ type: 'text', text: 'Custom summarizer' }] }] }
+  const custom = planCompactionHandoff(unknown, session)
+  assert.equal(custom.plan.kind, 'fresh')
+  assert.deepEqual(custom.plan.replay.map(m => m.content), unknown.messages.map(m => m.content))
+  assert.equal(custom.plan.replay[0].source.replayState, undefined)
+  assert.equal(planCompactionHandoff({ ...options, messages: [...live, instruction] }, session).plan.kind, 'fresh')
   const nativeLive = [prefix, { ...tail, source: undefined }]
   const nativeState = { nativeId: id, nativeCheckpoint: { conversationId: id, digest, checkpoint } }
-  assert.equal(planCompactionHandoff(options, { deriveMessages: () => nativeLive }, nativeState).kind, 'live-handoff')
-  assert.equal(planCompactionHandoff(options, { deriveMessages: () => nativeLive }, { ...nativeState, nativeContextDirty: true }), undefined)
+  assert.deepEqual(planCompactionHandoff(options, { deriveMessages: () => nativeLive }, nativeState).plan, handoff.plan)
+  assert.equal(planCompactionHandoff({ ...options, purpose: 'title' }, session), undefined)
   let loadedId
   let sent
+  let imported
+  let forks = 0
+  const configOptions = [{ id: 'model', type: 'select', currentValue: options.model, options: [{ value: options.model }] }]
   const before = readFileSync(original)
   const host = new AgyBridgeHost({
     geminiDir: dir,
+    forkStore() { forks++; return id },
     startTransport: async (opts) => {
       let exit
       return {
         exited: new Promise(r => { exit = r }),
         close() { exit(0) },
         connection: {
-          async initialize() { return { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' } } },
+          async initialize() { return hello },
           async loadSession(params) {
             loadedId = params.sessionId
             assert.notEqual(loadedId, id)
             assert.ok(existsSync(conversationStorePath(dir, loadedId)))
-            return { configOptions: [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }] }
+            imported = withDb(loadedId, db => {
+              assert.equal(db.prepare('SELECT count(*) n FROM gen_metadata').get().n, 0)
+              return db.prepare('SELECT step_type, step_payload FROM steps ORDER BY idx').all()
+            })
+            return { sessionId: loadedId, configOptions }
           },
-          async newSession() { assert.fail('handoff must not start an empty conversation') },
-          async setSessionConfigOption() { return { configOptions: [] } },
+          async newSession() { return { sessionId: seed(BRIDGE_AGENT_NAME) } },
+          async setSessionConfigOption({ value }) { assert.equal(value, options.model); return { configOptions } },
           async closeSession() {},
           async cancel() {},
           async prompt(params) {
@@ -1268,11 +1277,23 @@ test('compaction handoff forks a complete native checkpoint without replaying ov
   })
   try {
     const chunks = []
-    for await (const chunk of host.stream(options, { handoff })) chunks.push(chunk)
-    assert.equal(chunks.at(-1).reason.kind, 'stop')
-    assert.equal(sent.length, 1)
-    assert.match(sent[0].text, /Handoff note:/)
-    assert.ok(sent[0].text.length < 1000)
+    for await (const chunk of host.stream(options, { handoff, cwd: dir })) chunks.push(chunk)
+    assert.equal(chunks.at(-1).reason.kind, 'stop', chunks.at(-1).reason.failure?.message)
+    assert.equal(forks, 0)
+    assert.deepEqual(imported.map(r => r.step_type), [14, 14])
+    const body = imported.map(r => one(one(r.step_payload, 19), 2).toString().replace(/^\[agy2dsh:[^\n]+\]\n/, '')).join('')
+    assert.equal(body, prefix.content[0].text)
+    assert.deepEqual(sent, instruction.content)
+    // Even an exact replayState match may have an old start_step_index.
+    // The adapter-independent Bridge entry must ignore it as well.
+    const first = loadedId
+    const exact = await Array.fromAsync(host.stream({ ...options, messages: [...live, instruction] }, { cwd: dir }))
+    assert.equal(exact.at(-1).reason.kind, 'stop', exact.at(-1).reason.failure?.message)
+    assert.equal(forks, 0)
+    assert.notEqual(loadedId, first)
+    assert.deepEqual(imported.map(r => r.step_type), [14, 14, 15])
+    assert.equal(one(one(imported[2].step_payload, 20), 1).toString(), 'latest state')
+    assert.deepEqual(sent, instruction.content)
   } finally {
     await host.dispose({ deleteOwned: true })
   }

@@ -173,6 +173,24 @@ test('Native preserves pre-existing user history and pins the whole committed ro
   assert.equal(existsSync(f.file(active)), false)
 })
 
+test('seeded tool material survives parent deletion without adopting other sources or arbitrary paths', async t => {
+  const f = runtime(t)
+  const nativeId = f.seed()
+  const ref = { nativeId, step: 3, type: 'media', callId: 'read', messageId: 'file', attachmentId: 'normalized' }
+  f.store.set('main', { nativeId, nativeReferences: [ref, { ...ref, messageId: 'omitted' }] }, {
+    resources: [{ nativeId, geminiDir: f.cwd, owned: true, kind: 'current' }],
+  })
+  const event = id => ({ type: 'tool/result', data: { message: { id: 'file', toolCallId: 'read' }, meta: { agy: { nativeId: id } } } })
+  f.listeners.get('session/created')({ id: 'child', header: { isSeeded: true },
+    snapshotEvents: () => [event(nativeId), event(nativeId), event('../ignored')] })
+  await retireBindings(f, 'main')
+  assert.deepEqual(f.store.get('child').nativeReferences, [ref])
+  assert.equal(f.store.listResources('child').length, 1)
+  assert.ok(existsSync(f.file(nativeId)))
+  await retireBindings(f, 'child')
+  assert.equal(existsSync(f.file(nativeId)), false)
+})
+
 test('Bridge keeps replay points after disposal and through a regular rc.2 fork without a parent ID', async t => {
   const f = runtime(t)
   const host = bridge(f)
@@ -254,7 +272,46 @@ test('A cancelled creation that resolves after exit releases its own late handle
   assert.equal(existsSync(f.file(sessionId)), false)
 })
 
-test('An interrupted Bridge import survives a restart, while a temporary summary fork leaves no durable binding', async t => {
+for (const code of ['AGY_PREFIX_TRIM', 'AGY_UNVERIFIED_SERIALIZATION']) {
+  test(`Bridge ${code} retires a live prefix and bypasses its checkpoint after restart`, async t => {
+    const f = runtime(t)
+    let reject = false
+    const live = bridge(f, { beforeReply() {
+      if (reject) throw Object.assign(new Error('serialization rejected'), { code })
+    } })
+    const first = await Array.fromAsync(live.stream(request, { cwd: f.cwd }))
+    const replayState = first.at(-1).replayState
+    const assistant = { role: 'assistant', content: [{ type: 'text', text: 'reply' }], source: { replayState } }
+    const original = live.conversationId
+    const messages = [...request.messages, assistant, { role: 'user', content: 'continue' }]
+    const followUp = { ...request, messages }
+    assert.equal(replayState.response.digest, transcriptDigest(messages.slice(0, -1)))
+    reject = true
+    const failed = await Array.fromAsync(live.stream(followUp, { cwd: f.cwd }))
+    assert.equal(failed.at(-1).reason.failure.code, code)
+    assert.equal(failed.some(c => c.type === 'text-delta'), false)
+    await live.dispose()
+    assert.equal(f.store.get('main').bridgeContextDirty, true)
+    assert.equal(f.store.get('main').bridgeImport, null)
+    assert.ok(existsSync(f.file(original)))
+    let forks = 0
+    const retry = bridge(f, { forkStore: () => { forks++; return f.seed(BRIDGE_AGENT_NAME) }, beforeReply(id) {
+      assert.equal(f.store.get('main').bridgeContextDirty, true)
+      assert.notEqual(id, original)
+      const rows = f.withDb(id, db => db.prepare('SELECT step_type FROM steps ORDER BY idx').all())
+      assert.deepEqual(rows.map(r => r.step_type), [14, 15])
+    } })
+    const recovered = await Array.fromAsync(retry.stream(followUp, { cwd: f.cwd }))
+    assert.equal(recovered.at(-1).reason.kind, 'stop', recovered.at(-1).reason.failure?.message)
+    assert.equal(forks, 0)
+    assert.equal(f.store.get('main').bridgeContextDirty, false)
+    assert.equal(f.store.get('main').bridgeImport, null)
+    await retry.dispose()
+    assert.ok(existsSync(f.file(original)))
+  })
+}
+
+test('An interrupted Bridge import survives a restart, while an independent summary leaves no durable binding', async t => {
   const f = runtime(t)
   const before = bridge(f)
   const cancel = new AbortController()
@@ -275,14 +332,19 @@ test('An interrupted Bridge import survives a restart, while a temporary summary
   assert.equal(chunks.at(-1).reason.kind, 'stop')
   assert.equal(resumed.conversationId, receipt.conversationId)
   await resumed.dispose()
-  let fork
-  const summary = bridge(f, { forkStore: () => (fork = f.seed(BRIDGE_AGENT_NAME)) })
+  let forked = false
+  const revision = f.store.get('main').revision
+  const summary = bridge(f, { forkStore: () => { forked = true; return f.seed(BRIDGE_AGENT_NAME) } })
   const plan = { kind: 'restore', conversationId: receipt.conversationId, replay: request.messages }
-  const output = await Array.fromAsync(summary.stream({ ...request, purpose: 'compaction' }, { cwd: f.cwd, handoff: { plan } }))
+  const output = await Array.fromAsync(summary.stream({ ...input, purpose: 'compaction' }, { cwd: f.cwd, handoff: { plan } }))
   assert.equal(output.at(-1).reason.kind, 'stop')
-  assert.equal(summary.conversationId, fork)
+  assert.equal(forked, false)
+  const temporary = summary.conversationId
+  assert.notEqual(temporary, receipt.conversationId)
+  assert.ok(existsSync(f.file(temporary)))
   await summary.dispose({ deleteOwned: true })
-  assert.equal(existsSync(f.file(fork)), false)
+  assert.equal(f.store.get('main').revision, revision)
+  assert.equal(existsSync(f.file(temporary)), false)
   assert.ok(existsSync(f.file(receipt.conversationId)))
 })
 

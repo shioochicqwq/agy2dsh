@@ -55,6 +55,7 @@ import {
   inputBlocks,
   lateToolResultPrompt,
   ledgerEntries,
+  planCompactionHandoff,
   planTurn,
   projectionBoundary,
   isInputMessage,
@@ -364,7 +365,15 @@ export function classifyDshFailure(error, { geminiDir } = {}) {
   const message = error instanceof Error ? error.message : String(error ?? 'Antigravity CLI error')
   const code = error?.dshCode || error?.code
   if (code === 'AGY_STEP_TOO_LARGE') return { code, message, details: error.details }
-  if (code === 'AGY_STATE_CONFLICT' || code === 'AGY_STATE_MIGRATION') return { code, message }
+  if (code === 'AGY_PREFIX_TRIM' && message === code) {
+    return { code, message: 'AGY refused to drop the start of this request. The original history was retained.' }
+  }
+  if (code === 'AGY_UNVERIFIED_SERIALIZATION' && message === code) {
+    return { code, message: 'AGY could not verify the complete request. The original history was retained.' }
+  }
+  if (['AGY_STATE_CONFLICT', 'AGY_STATE_MIGRATION', 'AGY_PREFIX_TRIM', 'AGY_UNVERIFIED_SERIALIZATION'].includes(code)) {
+    return { code, message }
+  }
   if (code === 'RATE_LIMIT' || /rate limit|RESOURCE_EXHAUSTED|\b429\b/i.test(message)) {
     const isQuota = /quota reached|insufficient quota|quota exhausted/i.test(message)
     return {
@@ -445,9 +454,10 @@ export async function startDefaultBridgeTransport({
   onCall,
   onUpdate,
 }) {
+  const runtime = !nativeCheckpointCopy && prepareWorker ? await prepareWorker(signal) : undefined
   const bin = nativeCheckpointCopy
     ? await verifyNativeCheckpointBinary(nativeCheckpointCopy, { executable, signal })
-    : prepareWorker ? (await prepareWorker(signal)).path : await resolveAgyBinary({ executable, autoInstall })
+    : runtime?.path ?? await resolveAgyBinary({ executable, autoInstall })
   signal?.throwIfAborted()
   const effectiveGeminiDir = geminiDir || defaultGeminiDir()
   await ensureBridgeAgentDefinition(effectiveGeminiDir)
@@ -542,6 +552,7 @@ export async function startDefaultBridgeTransport({
   try {
     conn = openAgyAcp({
       executable: bin,
+      guardPrefix: Boolean(nativeCheckpointCopy || runtime?.interceptNativeAutoCheckpoint),
       cwd,
       geminiDir: effectiveGeminiDir,
       ...(appDataDir && appDataDir !== DEFAULT_APP_DATA_DIR ? { appDataDir } : {}),
@@ -828,6 +839,7 @@ export class AgyBridgeHost {
   #ownedConversations = new Set()
   #retained = new Set()
   #stateRevision
+  #contextDirty = false
   #exitFailed = false
   #exits = new Set()
   #process = undefined
@@ -961,16 +973,20 @@ export class AgyBridgeHost {
     }
     this.#cancelIdleStop()
 
-    const { system: composed, messages } = splitSystemAndConversation(options)
+    // Ignore restore plans even from older callers. A stored checkpoint does
+    // not prove that its effective serialized prefix matches this selection.
+    const selection = planCompactionHandoff(options)
+    const { system: composed, messages } = splitSystemAndConversation(selection ?? options)
     const system = withAgyIdentity(composed, {
       provider: options.provider,
       model: options.model,
-      enabled: options.agyIdentity === true,
+      enabled: !selection && options.agyIdentity === true,
     })
     const step = {
       emitter,
       messages,
-      summaryOnly: options.purpose === 'compaction',
+      summaryOnly: !!selection,
+      assertCurrent: selection && handoff?.assertCurrent,
       done: deferred(),
       interrupted: deferred(),
       controller: new AbortController(),
@@ -988,6 +1004,7 @@ export class AgyBridgeHost {
     try {
       if (options.signal?.aborted) onAbort()
       step.controller.signal.throwIfAborted()
+      step.assertCurrent?.()
       if (options.sessionId && !options.purpose && this.#options.stateStore) {
         step.sessionId = options.sessionId
         step.saved = this.#options.stateStore.get(step.sessionId)
@@ -996,6 +1013,7 @@ export class AgyBridgeHost {
         if (this.#stateRevision !== revision) {
           throw Object.assign(new Error('AGY session changed. Reopen the session before retrying.'), { code: 'AGY_STATE_CONFLICT' })
         }
+        this.#contextDirty ||= step.saved?.bridgeContextDirty === true
         retainReplayHistory(this.#options.stateStore, step.sessionId, messages, this.#profile(), this.#retained)
       }
 
@@ -1060,10 +1078,7 @@ export class AgyBridgeHost {
       let effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
       let systemKey = effectiveSystem
 
-      // The handoff is a verified restore plan from the adapter, never a live
-      // main-session resume. On fork/load failure, replay only the original
-      // selected request, subject to the normal transport guard.
-      let plan = handoff?.plan ?? planTurn(messages, this.#ledger)
+      let plan = selection?.plan ?? (this.#contextDirty ? { kind: 'fresh', replay: messages } : planTurn(messages, this.#ledger))
       const parkedTurnMoves =
         this.#pending?.state !== 'detached' &&
         this.#pending !== undefined &&
@@ -1099,6 +1114,9 @@ export class AgyBridgeHost {
             plan = { kind: 'fresh', replay: messages }
           } else resumedInput = prompts
         }
+        if (selection && !this.#process?.canImport) {
+          throw new Error('AGY compaction requires a worker supporting independent SQLite history import')
+        }
         if (!this.#process?.canImport) {
           const items = plan.kind === 'resume' ? [...(plan.toolResult ? [plan.toolResult] : []), ...plan.input] : plan.replay
           for (const msg of items) {
@@ -1117,7 +1135,12 @@ export class AgyBridgeHost {
         if (plan.kind === 'restore' && (plan.replay.length !== 1 || !isInputMessage(plan.replay[0]))) {
           plan = { kind: 'fresh', replay: messages }
         }
-        let split = projectionBoundary(plan.replay)
+        // A custom summarizer may put its instructions in the system and
+        // select through a final assistant or tool message. Keep that message
+        // in history instead of dispatching it as an instruction to act.
+        let split = selection && !isInputMessage(plan.replay.at(-1))
+          ? { history: plan.replay, input: [{ role: 'user', content: 'Summarize the selected history following the supplied instructions. Do not execute tools.' }] }
+          : projectionBoundary(plan.replay)
         const input = split.input[0]
         const projection = projectPrompt(await this.#setup(toAcpContentBlocks(input.content, resolveImage)), input.id, 0, input.role)
         if (projection.promptParts && plan.kind === 'restore') {
@@ -1214,7 +1237,7 @@ export class AgyBridgeHost {
       if (plan.kind === 'fresh' && history) {
         const context = { geminiDir: this.#geminiDir, appDataDir: this.#appDataDir, cwd,
           binding: { provider: options.provider, model: options.model, effort: options.reasoningEffort, systemKey, toolsKey } }
-        const saved = step.saved?.bridgeImport
+        const saved = !this.#contextDirty && step.saved?.bridgeImport
         let receipt
         if (saved?.digest === history.digest) {
           try { receipt = verifyImport(context, saved, history.digest, history.projectionDigest) } catch { /* reproject from DSH */ }
@@ -1341,11 +1364,20 @@ export class AgyBridgeHost {
         if (!replay?.length) {
           throw new Error('Antigravity CLI has nothing new to send for this request')
         }
+        step.assertCurrent?.()
         this.#prompt(replay)
       }
 
       await step.done.promise
     } catch (err) {
+      if (!options.purpose && ['AGY_PREFIX_TRIM', 'AGY_UNVERIFIED_SERIALIZATION'].includes(err?.dshCode ?? err?.code)) {
+        // A previous replay point can carry the same hidden prefix. After a
+        // rejected dispatch, invalidate both the live ledger and the durable
+        // import receipt. Leave the original history and its pins intact.
+        this.#contextDirty = true
+        this.#ledger = undefined
+        try { this.#saveState(step, null) } catch (conflict) { err = conflict }
+      }
       // Failed replay preflight does not retire an otherwise parked prompt.
       // Its normal hold-limit and explicit abort/disposal still apply.
       if (!beforeRetirement || !this.#pending) this.#fail(err)
@@ -1385,7 +1417,9 @@ export class AgyBridgeHost {
   #saveState(step, receipt, checkpointId) {
     if (!step.sessionId) return
     const resources = receipt ? [{ ...this.#profile(), nativeId: receipt.conversationId, kind: 'candidate' }] : []
-    const record = this.#options.stateStore.set(step.sessionId, { bridgeImport: receipt }, {
+    const record = this.#options.stateStore.set(step.sessionId, {
+      bridgeImport: receipt, bridgeContextDirty: checkpointId ? false : this.#contextDirty,
+    }, {
       expectedRevision: this.#stateRevision, scope: 'bridge', resources,
       retainHistory: checkpointId ? [{ ...this.#profile(), nativeId: checkpointId, kind: 'checkpoint' }] : [],
     })
@@ -1395,9 +1429,13 @@ export class AgyBridgeHost {
   // Clearing the pending receipt and publishing its replay point must be one
   // CAS, including when a parked tool call ends the step.
   #retainReply(step, nativeId) {
-    if (!step.sessionId) return true
+    if (!step.sessionId) {
+      if (!step.summaryOnly) this.#contextDirty = false
+      return true
+    }
     try {
       this.#saveState(step, null, nativeId)
+      this.#contextDirty = false
       this.#retained.add(nativeId)
       return true
     } catch (error) {
@@ -1920,6 +1958,11 @@ export class AgyBridgeHost {
       }
       case 'compaction_update':
       case 'compaction_summary_chunk': {
+        if (this.#step?.summaryOnly) {
+          this.#fail(Object.assign(new Error('AGY started native compaction during a summary. The selected input can no longer be verified.'),
+            { code: 'AGY_UNVERIFIED_SERIALIZATION' }))
+          return
+        }
         // Observe but never adopt AGY's summary into DSH's authoritative
         // surface. Finish the current safe tool/prompt boundary before replay.
         this.#conversation.nativeCompacted = true
@@ -1997,6 +2040,11 @@ export class AgyBridgeHost {
     }
     if (response?.stopReason === 'cancelled') {
       this.#fail(new Error('Antigravity CLI cancelled the request'))
+      return
+    }
+    step.assertCurrent?.()
+    if (step.summaryOnly && !['end_turn', 'max_tokens'].includes(response?.stopReason)) {
+      this.#fail(new Error('AGY failed to confirm completion of the summary request'))
       return
     }
     const emitter = step.emitter

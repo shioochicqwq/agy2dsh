@@ -16,6 +16,8 @@
  *   - Lightweight JSON-schema argument validation + diagnostic formatting
  */
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { AGY_PROVIDER_ID } from '../config.mjs'
 
 /** agy 1.5.25 truncates replay around 152,227 chars; guard under that bound. */
 export const REPLAY_TEXT_LIMIT = 150_000
@@ -226,57 +228,164 @@ export function planTurn(messages, ledger) {
   return { kind: 'fresh', replay: [...messages] }
 }
 
+function selectionChanged() {
+  throw Object.assign(new Error('AGY compaction input changed. Retry with the current session.'), { code: 'AGY_STATE_CONFLICT' })
+}
+
+// Only portable content belongs in a fresh import or a cross-provider retry.
+// In particular, never give the new worker an old replay/continuation token.
+function summaryMessages(messages) {
+  return structuredClone(messages.flatMap(message => {
+    if (message.role !== 'assistant') return [message]
+    const { source, content } = message
+    const visible = Array.isArray(content) ? content.filter(block => block.type !== 'reasoning').map(block => {
+      if (block.type === 'text') return { type: 'text', text: block.text }
+      if (block.type === 'tool-call') return { type: 'tool-call', id: block.id, name: block.name, arguments: block.arguments }
+      return block
+    }) : content
+    if (Array.isArray(visible) && !visible.length && content.length) return []
+    return [{ ...message, content: visible, ...(source && {
+      source: { kind: source.kind, provider: source.provider, model: source.model },
+    }) }]
+  }))
+}
+
+function checkSummaryMedia(messages) {
+  let head = true
+  for (const message of messages) {
+    if (message.role !== 'system') head = false
+    if (!Array.isArray(message.content)) continue
+    if (head && message.content.some(block => block.type !== 'text')) {
+      throw new Error('AGY summary requires a text-only system prompt. The input was retained.')
+    }
+    if (message.content.some(block => block.type === 'image' && block.offloaded === true)) {
+      throw new Error('AGY cannot summarize offloaded media as a text placeholder. Restore the attachment before retrying.')
+    }
+  }
+}
+
+const resultId = message => message.toolCallId ?? message.source?.callId
+
+// A third party may intentionally select only one half of a settled pair.
+// Never import the other half to satisfy SQLite's pair invariant. Verify the
+// original against the active branch, then represent the selected half as
+// tagged model text, with no function call or new user instruction.
+function selectedToolData(messages, session) {
+  const calls = message => message.role === 'assistant' && Array.isArray(message.content)
+    ? message.content.filter(p => p.type === 'tool-call') : []
+  const pairs = new Map()
+  const invalid = () => { throw new Error('AGY cannot verify a unique, settled tool pair for this compaction selection') }
+  for (const message of messages) {
+    for (const call of calls(message)) {
+      if (!call.id || pairs.has(call.id)) invalid()
+      pairs.set(call.id, { call, message })
+    }
+    if (message.role === 'tool') {
+      const id = resultId(message)
+      const pair = pairs.get(id) ?? {}
+      if (!id || pair.result || (message.source?.callId && id !== message.source.callId)) invalid()
+      pair.result = message
+      pairs.set(id, pair)
+    }
+  }
+  const single = new Set([...pairs].filter(([, pair]) => !pair.call || !pair.result).map(([id]) => id))
+  if (!single.size) return messages
+  const surface = session?.deriveMessages?.()
+  if (!surface) invalid()
+  let pending = 0
+  for (const message of surface) {
+    if (pending && (message.role === 'user' || message.role === 'system' ||
+        (message.role === 'assistant' && !calls(message).length))) invalid()
+    for (const call of calls(message)) {
+      if (!single.has(call.id)) continue
+      const pair = pairs.get(call.id)
+      if (pair.original || (pair.call && (pair.message.id !== message.id || call.name !== pair.call.name ||
+          call.arguments !== pair.call.arguments))) invalid()
+      pair.original = call
+      pair.source = message.source
+      pending++
+    }
+    if (message.role !== 'tool' || !single.has(resultId(message))) continue
+    const pair = pairs.get(resultId(message))
+    if (!pair.original || pair.closed || (message.toolName && message.toolName !== pair.original.name) ||
+        (message.source?.callId && message.source.callId !== pair.original.id)) invalid()
+    if (pair.result && (message.id !== pair.result.id || message.toolName !== pair.result.toolName ||
+        Boolean(message.isError) !== Boolean(pair.result.isError) ||
+        !isDeepStrictEqual(message.content, pair.result.content))) invalid()
+    pair.closed = true
+    pending--
+  }
+  for (const id of single) if (!pairs.get(id).closed) invalid()
+  const data = item => ({ type: 'text', text: `[agy2dsh:history]\n${JSON.stringify(item)}\n` })
+  return messages.map(message => {
+    if (message.role === 'tool' && single.has(resultId(message))) {
+      if (Array.isArray(message.content) && message.content.some(part => part.type !== 'text')) {
+        throw new Error('AGY cannot preserve unpaired tool attachments in a text-only history step. Select the complete pair.')
+      }
+      const source = pairs.get(resultId(message)).source
+      return {
+        role: 'assistant', id: message.id, source: { kind: 'model', provider: source?.provider, model: source?.model },
+        content: [data({ role: 'tool', toolCallId: resultId(message),
+          toolName: message.toolName, isError: Boolean(message.isError), content: message.content })],
+      }
+    }
+    if (!calls(message).some(call => single.has(call.id))) return message
+    return { ...message, content: message.content.map(part => part.type === 'tool-call' && single.has(part.id)
+      ? data({ role: 'assistant', ...part }) : part) }
+  })
+}
+
 /**
- * OMP-style handoff: an independent side request forks a recorded turn-end
- * checkpoint, then sends the summary instruction as new input.
- *
- * Basic DSH compaction normally sends only a selected prefix. Prefer its exact
- * prefix checkpoint. If the cut is inside a turn, use the verified live tail
- * checkpoint instead, but only for the recognizable stock summary instruction
- * and a genuine prefix of the current surface. Unknown third-party prompts
- * keep their original input semantics.
- *
- * The host must fall back to the original request, never replay the expanded
- * history, if the fork cannot be verified or loaded.
+ * A checkpoint digest identifies stored bytes, not the effective input after
+ * native checkpoint substitution or start_step_index. Rebuild exactly the
+ * caller's selection, including non-prefix ranges and custom instructions.
+ * The live surface supplies a version only. It never expands this selection.
  */
-export function planCompactionHandoff(options, session, nativeState) {
-  if (options.purpose !== 'compaction' || !session?.deriveMessages) return undefined
-  const { messages: requested } = splitSystemAndConversation(options)
-  const instruction = requested.at(-1)
-  if (instruction?.role !== 'user' || requested.length < 2) return undefined
-  const exact = planTurn(requested, undefined)
-  if (exact.kind === 'restore' && exact.replay.length === 1) {
-    return { plan: exact, kind: 'exact-prefix' }
-  }
-  const { messages: live } = splitSystemAndConversation({ messages: session.deriveMessages() })
-  const region = requested.slice(0, -1)
-  if (region.length > live.length || transcriptDigest(region) !== transcriptDigest(live.slice(0, region.length))) return undefined
-  const fullDigest = transcriptDigest(live)
-  let checkpoint
-  // Native ACP agents record the same WAL-safe checkpoint at a settled turn.
-  const native = nativeState?.nativeCheckpoint
-  if (native && !nativeState.nativeContextDirty && !nativeState.nativeReplayPending && !nativeState.historyIncomplete &&
-      native.conversationId === nativeState.nativeId && native.digest === fullDigest) {
-    checkpoint = native
-  } else {
-    const full = planTurn([...live, instruction], undefined)
-    if (full.kind === 'restore' && full.replay.length === 1 && full.digest === fullDigest) checkpoint = full
-  }
-  if (!checkpoint) return undefined
-  const fullRegion = region.length === live.length
-  if (!fullRegion && !extractMessageText(instruction).startsWith('You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE')) {
-    return undefined
-  }
-  const prompt = fullRegion ? instruction : {
-    ...instruction,
-    content: [{ type: 'text', text: extractMessageText(instruction) +
-      '\n\nHandoff note: this isolated fork also holds recent context that will remain verbatim after the checkpoint. Prioritize durable facts, decisions, constraints, file changes and unresolved work from the earlier conversation; use the recent context to keep the handoff current. Do not repeat recent tool output or perform any action.' }],
-  }
+export function planCompactionHandoff(options, session, nativeState, current = () => ({ session, nativeState })) {
+  if (options.purpose !== 'compaction') return undefined
+  const messages = summaryMessages(options.messages)
+  const { sessionId, provider, model, system } = options
+  if (provider === AGY_PROVIDER_ID) checkSummaryMedia(messages)
+  const version = () => [session?.seq, session?.surface?.replaceGeneration, session?.surface?.contentGeneration,
+    session?.surface?.nodes?.length, session?.seq === undefined && session?.deriveMessages ? transcriptDigest(session.deriveMessages()) : null]
+  const captured = version()
+  const revision = nativeState?.revision
   return {
-    kind: fullRegion ? 'exact-prefix' : 'live-handoff',
-    plan: { kind: 'restore', conversationId: checkpoint.conversationId, digest: checkpoint.digest,
-      checkpoint: checkpoint.checkpoint, replay: [prompt] },
+    kind: 'selected', sessionId, provider, model, system, messages,
+    plan: { kind: 'fresh', replay: splitSystemAndConversation({ messages }).messages },
+    selectedToolData: projected => selectedToolData(projected, session),
+    assertCurrent() {
+      options.signal?.throwIfAborted()
+      const owner = current()
+      if (owner.session !== session || owner.nativeState?.revision !== revision || !isDeepStrictEqual(version(), captured)) selectionChanged()
+    },
   }
+}
+
+// rc.2 projects files into handles and strips developer updates before it
+// dispatches AGY. Restore only those updates which were explicitly selected,
+// retaining the order and validating each remaining projected message.
+export function reconcileCompactionMessages(selection, options) {
+  if (selection.sessionId !== options.sessionId || selection.provider !== options.provider ||
+      selection.model !== options.model || selection.system !== options.system) selectionChanged()
+  const projected = summaryMessages(options.messages)
+  let index = 0
+  const result = selection.messages.map(selected => {
+    const actual = projected[index]
+    if (selected.role === 'developer' && (actual?.role !== 'developer' || selected.id !== actual.id)) return selected
+    index++
+    if (!actual || selected.role !== actual.role || selected.id !== actual.id ||
+        selected.toolCallId !== actual.toolCallId || selected.isError !== actual.isError) selectionChanged()
+    if (!isDeepStrictEqual(selected.content, actual.content)) {
+      // File handles are the public rc.2 representation on every adapter.
+      if (!Array.isArray(selected.content) || actual.content?.length !== selected.content.length ||
+          selected.content.some((part, i) => part.type === 'file' ? actual.content[i]?.type !== 'text' :
+            !isDeepStrictEqual(part, actual.content[i]))) selectionChanged()
+    }
+    return actual
+  })
+  if (index !== projected.length) selectionChanged()
+  return selection.selectedToolData(result)
 }
 
 /** Resolve tool name for a DSH ToolResultMessage by inspecting prior assistant tool-call blocks. */
