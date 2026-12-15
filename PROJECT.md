@@ -170,3 +170,9 @@
 
 - 版本提交 `d1a402df325339ee0da602d41ec81188e5e271b3`。Windows PowerShell 5.1.26100.3624 复验两份已部署插件，自动发现均指向原版，Google Authenticode 为 Valid，运行副本 SHA-256 均为 `5229e2ca2b1c33f57d93a329f45c6c473e6ecdb78ce8d6515f5015351f75e1f3`。补充记录 `delivery/0.3.0/windows-postcheck.json` 的 SHA-256 为 `3b70d6affe197c56e2f322ea1b7b9314adfb9e0648d48a7656ff14ea80527924`。
 - dev-sg 于 02:52:31 UTC 通过一次性独立用户单元 `agy2dsh-030-devsg-20261215.service` 进入空闲等待，最长三小时。候选已完成 72 项匹配，原 Web 进程 1372625 仍运行 0.2.2。独立回执位于 `/home/dev/.cache/agy-release-work-20261215/ops/status.json`。截至 02:55 UTC，宿主仍有其他任务和本会话在途，保持 `WAITING FOR IDLE`。私有副本交换和逆序回退均已演练。脱敏归档的 48 个文件已从全新目录解压复验。严格部署检查 `node evidence/verify.mjs agy2dsh.tgz --require-deployed` 在等待状态下正确拒绝通过。最终回执及 `SHA256SUMS` 由独立进程更新。
+
+### 2026-12-15 · dev-sg 首次回退复查和清单校验修正
+
+- 03:01:29 UTC 首个独立单元退出 3。新旧版均触发 `changed-plugins`，原回执保留 `ROLLBACK INCOMPLETE`。原检查遇到第一项清单差异便退出，后续数据检查没有执行。复核 PID 1540260 的插件管理器自报 0.2.2，原包装载及六个安装目标已逐一匹配备份，0.3.0 已回到私有交换目录。Remote 认证、SSE 2、匿名 401、RCM 桥 12 模型、历史和邻接服务检查通过。
+- 将备份重算哈希并逐份对照现态。第一次恢复核对时 176 份文件相同，4 份解压后保留整个旧前缀，新增 106 个事件。原 180 会话、103 摘要、47851 个工具结果及 128 个附件全部保留，未覆盖后续更新。证据在 `delivery/0.3.0/evidence/deploy/dev-sg-{attempt1,recovery,old-live}.json`。
+- 宿主目录选择器用 `ctx.loader.create({ name })` 挂载 `@deepseek-ai/dsh-host-directory-picker-browse`，Cordis 的 `EntryTree.ensureId` 为无显式 ID 的内存条目生成随机值。旧算法把它当作持久身份参与有序摘要。以真实 245 行和已安装生成器复现单独更换 ID 即失败。第一次没有逐行快照，保留这一证据边界。重试要求后端唯一、无补丁、不可寻址且 active，校验加载来源和模块哈希，其他条目保持严格身份和状态检查。双入口 212 项 active、33 项停用，低层差异样本、两条路径各四组故障与正常用例均通过。新报告独立采集服务、插件、目录、数据和相邻服务结果。沿用 `d1a402d` 产品包，未触碰 Windows 安装或账号。
