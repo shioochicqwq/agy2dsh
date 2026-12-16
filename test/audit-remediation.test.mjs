@@ -1,21 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { copyFileSync, existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
 import { AgyBridgeHost, BRIDGE_AGENT_NAME } from '../src/acp/agy-bridge-host.mjs'
-import { AGY_PROVIDER_ID, normalizeConfig } from '../src/config.mjs'
+import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, normalizeConfig } from '../src/config.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { sweepOwnedOrphanConversations } from '../src/acp/conversation-lifetime.mjs'
 import { importConversation } from '../src/acp/conversation-store.mjs'
 import { DSH_APP_DATA } from '../src/acp/dsh-generation.mjs'
 import { prepareHistory } from '../src/acp/native-history.mjs'
 import { fields, one } from '../src/acp/protobuf.mjs'
-import { transcriptDigest } from '../src/acp/reconcile.mjs'
+import { MCP_INLINE_TEXT_BYTES, transcriptDigest } from '../src/acp/reconcile.mjs'
 import { agyPlatformKey } from '../src/acp/agy-binary.mjs'
 import { BUILDS, prepareRuntime } from '../src/acp/compatible-runtime.mjs'
 import {
@@ -23,7 +25,8 @@ import {
   stripHarnessDevContextFromBlocks,
   stripHarnessDevContextFromText,
 } from '../src/dsh-native/prompt-compat.mjs'
-import { createAgyLlmAdapter, partitionCompactionUnits } from '../src/dsh-plugin/llm-provider.mjs'
+import { createAgyLlmAdapter, partitionCompactionUnits, planCompactionPreSplit } from '../src/dsh-plugin/llm-provider.mjs'
+import { buildEditToolDefinition } from '../src/dsh-native/pi-edit-tool.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import * as bundleEntry from '../src/index.mjs'
 
@@ -257,9 +260,93 @@ test('pure AGY-only compaction recursively summarizes along tool-pair boundaries
   assert.equal(partitioned.units.length, 1)
 })
 
-// ── Item 3: >8 KiB tool result -> SQLite + preserve parallel siblings + tool name prefix mapping ──
+// ── Item 3 / Follow-up #1: >10 KiB text spills hot (0 rebuild); multimodal image rebuilds via SQLite ──
 
-test('AgyBridgeHost delivers parallel tool calls in one batch and routes mixed <=8 KiB / >8 KiB results via unified SQLite rebuild with mcp_dsh-tools_ prefix', async (t) => {
+test('AgyBridgeHost spills >10 KiB text-only tool results to private tmpdir and hot-reuses live ACP turn (0 rebuild)', async (t) => {
+  const f = fixture(t)
+  const importedConversationIds = []
+  let cancelCount = 0
+  const mcpReplies = []
+
+  const host = new AgyBridgeHost({
+    geminiDir: f.cwd,
+    startTransport: async ({ onCall, onUpdate }) => {
+      const exit = Promise.withResolvers()
+      return {
+        exited: exit.promise,
+        close: () => exit.resolve(0),
+        mcpChannelMode: 'unified',
+        connection: {
+          initialize: async () => hello,
+          newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+          closeSession: async () => ({}),
+          loadSession: async ({ sessionId }) => {
+            importedConversationIds.push(sessionId)
+            return { sessionId, configOptions }
+          },
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async () => { cancelCount++ },
+          prompt: ({ sessionId }) => new Promise((resolve) => {
+            queueMicrotask(async () => {
+              onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'big.txt' } } })
+              onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_glob', rawInput: { pattern: '*.js' } } })
+              onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'small.txt' } } })
+              const [r1, r2, r3] = await Promise.all([
+                onCall('read', { path: 'big.txt' }, sessionId),
+                onCall('glob', { pattern: '*.js' }, sessionId),
+                onCall('read', { path: 'small.txt' }, sessionId),
+              ])
+              mcpReplies.push(r1, r2, r3)
+              onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HOT_SPILLED_OK' } } })
+              resolve({ stopReason: 'end_turn' })
+            })
+          }),
+        },
+      }
+    },
+  })
+
+  const tools = [
+    { name: 'read', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'glob', description: 'Glob files', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
+  ]
+  const u1 = user('read big.txt, glob, and read small.txt in parallel')
+  const s1 = await Array.fromAsync(host.stream({ ...primary, messages: [u1], tools }, { cwd: f.cwd }))
+  assert.equal(s1.at(-1).reason.kind, 'tool-calls')
+  const callBlocks = s1.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
+  assert.equal(callBlocks.length, 3)
+  const [tc1, tc2, tc3] = callBlocks
+  const a1 = { role: 'assistant', content: callBlocks, source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
+
+  const bigOutput = Array.from({ length: 400 }, (_, i) => `LINE_${i}: ${'BIG_DATA_'.repeat(4)}`).join('\n')
+  assert.ok(Buffer.byteLength(bigOutput, 'utf8') > MCP_INLINE_TEXT_BYTES)
+  const tr1 = { role: 'tool', toolCallId: tc1.id, toolName: 'read', content: [{ type: 'text', text: bigOutput }] }
+  const tr2 = { role: 'tool', toolCallId: tc2.id, toolName: 'glob', content: [{ type: 'text', text: 'index.js' }] }
+  const tr3 = { role: 'tool', toolCallId: tc3.id, toolName: 'read', content: [{ type: 'text', text: 'small-content' }] }
+
+  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr2, tr1, tr3], tools }, { cwd: f.cwd }))
+  assert.equal(s2.at(-1).reason.kind, 'stop')
+  assert.equal(s2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'HOT_SPILLED_OK')
+  assert.equal(importedConversationIds.length, 0, 'text-only >10 KiB must NOT trigger SQLite rebuild')
+  assert.equal(cancelCount, 0, 'hot reuse must NOT cancel the live turn')
+  assert.equal(mcpReplies.length, 3)
+
+  const r1Text = mcpReplies[0].content[0].text
+  assert.ok(Buffer.byteLength(r1Text, 'utf8') <= MCP_INLINE_TEXT_BYTES, 'spilled preview must stay <= 10240 UTF-8 bytes')
+  assert.match(r1Text, /Full output saved to: (\S+?)\.(?:\s|$)/)
+  const spillPath = r1Text.match(/Full output saved to: (\S+?)\.(?:\s|$)/)[1].trim()
+  assert.ok(!spillPath.startsWith(f.cwd), 'spill file must live in private tmpdir, never polluting workspace cwd')
+  assert.equal(readFileSync(spillPath, 'utf8'), bigOutput)
+  assert.equal(mcpReplies[1].content[0].text, 'index.js')
+  assert.equal(mcpReplies[2].content[0].text, 'small-content')
+
+  const spillDir = host.spillDir
+  assert.ok(spillDir && existsSync(spillDir))
+  await host.dispose({ deleteOwned: true })
+  assert.equal(existsSync(spillDir), false, 'dispose() must clean up private spill directory')
+})
+
+test('AgyBridgeHost delivers parallel tool calls in one batch and routes multimodal image results via unified SQLite rebuild with mcp_dsh-tools_ prefix', async (t) => {
   const f = fixture(t)
   const promptsSent = []
   const importedConversationIds = []
@@ -332,9 +419,17 @@ test('AgyBridgeHost delivers parallel tool calls in one batch and routes mixed <
   const [tc1, tc2, tc3] = callBlocks
   const a1 = { role: 'assistant', content: callBlocks, source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
 
-  // Mixed-size parallel results: tc1 > 8 KiB, tc2 & tc3 <= 8 KiB -> unified SQLite rebuild preserving all 3 pairs!
-  const bigOutput = 'BIG_DATA_'.repeat(1200)
-  const tr1 = { role: 'tool', toolCallId: tc1.id, toolName: 'read', content: [{ type: 'text', text: bigOutput }] }
+  // Multimodal image result in parallel batch -> unified SQLite rebuild preserving all 3 pairs!
+  const bigOutput = 'BIG_IMAGE_CAPTION_'.repeat(600)
+  const tr1 = {
+    role: 'tool',
+    toolCallId: tc1.id,
+    toolName: 'read',
+    content: [
+      { type: 'text', text: bigOutput },
+      { type: 'image', data: 'iVBORw0KGgo=', mediaType: 'image/png' },
+    ],
+  }
   const tr2 = { role: 'tool', toolCallId: tc2.id, toolName: 'glob', content: [{ type: 'text', text: 'index.js' }] }
   const tr3 = { role: 'tool', toolCallId: tc3.id, toolName: 'read', content: [{ type: 'text', text: 'small-content' }] }
 
@@ -343,7 +438,7 @@ test('AgyBridgeHost delivers parallel tool calls in one batch and routes mixed <
   assert.equal(s2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'ALL_THREE_RECEIVED')
   assert.equal(importedConversationIds.length, 1, 'should rebuild via SQLite import')
   assert.equal(cancelCount, 1, 'cancels old parked turn once for unified rebuild')
-  assert.ok(!promptsSent.some(p => p.text.includes('<tool_result')), 'must NEVER inject >8 KiB tool result into <USER_REQUEST>')
+  assert.ok(!promptsSent.some(p => p.text.includes('<tool_result')), 'must NEVER inject multimodal tool result into <USER_REQUEST>')
 
   const importedId = importedConversationIds[0]
   const rows = f.withDb(importedId, db => db.prepare('SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx').all())
@@ -888,7 +983,7 @@ test('Custom Mode overlays Pi edit strictly on AGY standard/ptc/cordis agents an
 
 // ── Item 5: Summary model scope + bare-machine auto-download of AGY 1.5.28 ──
 
-test('compactor.summarizationScope routes Standard compaction to configured summary model only when set to all', async (t) => {
+test('compactor.summarizationScope routes only AGY Standard compaction when set to all, strips reasoningEffort cross-provider, and never hijacks non-AGY providers', async (t) => {
   const config = normalizeConfig({
     compactor: {
       summarizationProvider: 'deepseek-official',
@@ -908,19 +1003,23 @@ test('compactor.summarizationScope routes Standard compaction to configured summ
   const seen = []
   const run = async (req) => {
     await Array.fromAsync(hook(req, async function* () {
-      seen.push({ provider: req.provider, model: req.model })
+      seen.push({ provider: req.provider, model: req.model, reasoningEffort: req.reasoningEffort })
       yield { type: 'finish', reason: { kind: 'stop' } }
     }))
   }
 
-  // Scope 'agy-native' (default): Standard compaction keeps its original provider/model
-  await run({ provider: 'magpie', model: 'gpt-x', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
-  assert.deepEqual(seen.at(-1), { provider: 'magpie', model: 'gpt-x' })
+  // Scope 'agy-native' (default): Standard compaction on AGY keeps its original provider/model
+  await run({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon', reasoningEffort: 'xhigh', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
+  assert.deepEqual(seen.at(-1), { provider: AGY_PROVIDER_ID, model: 'gemini-4-neon', reasoningEffort: 'xhigh' })
 
-  // Scope 'all': Standard compaction redirects to configured summarization model
+  // Scope 'all': AGY Standard compaction redirects to configured summary model and strips provider-specific reasoningEffort
   config.compactor.summarizationScope = 'all'
-  await run({ provider: 'magpie', model: 'gpt-x', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
-  assert.deepEqual(seen.at(-1), { provider: 'deepseek-official', model: 'deepseek-flash' })
+  await run({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon', reasoningEffort: 'xhigh', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
+  assert.deepEqual(seen.at(-1), { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: undefined })
+
+  // Scope 'all': Non-AGY providers (magpie / deepseek / openai) are NEVER hijacked
+  await run({ provider: 'magpie', model: 'gpt-x', reasoningEffort: 'medium', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
+  assert.deepEqual(seen.at(-1), { provider: 'magpie', model: 'gpt-x', reasoningEffort: 'medium' })
 })
 
 test('prepareRuntime downloads AGY 1.5.28 on a bare machine with no pre-installed agy, while failing closed on an explicit missing executable', async (t) => {
@@ -960,4 +1059,478 @@ test('prepareRuntime downloads AGY 1.5.28 on a bare machine with no pre-installe
     if (origAgyBin !== undefined) process.env.AGY_BIN = origAgyBin
     if (origHome !== undefined) process.env.HOME = origHome
   }
+})
+
+// ── Follow-up #2: #lateBatch concurrent sibling never silently dropped on rebuild ──
+
+test('AgyBridgeHost preserves #lateBatch sibling tool calls when first batch triggers SQLite rebuild', async (t) => {
+  const f = fixture(t)
+  const importedConversationIds = []
+  let lateCallPromise
+  let resolveTurn1
+
+  const host = new AgyBridgeHost({
+    geminiDir: f.cwd,
+    startTransport: async ({ onCall, onUpdate }) => {
+      const exit = Promise.withResolvers()
+      let promptCount = 0
+      return {
+        exited: exit.promise,
+        close: () => exit.resolve(0),
+        mcpChannelMode: 'unified',
+        connection: {
+          initialize: async () => hello,
+          newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+          closeSession: async () => ({}),
+          loadSession: async ({ sessionId }) => {
+            importedConversationIds.push(sessionId)
+            return { sessionId, configOptions }
+          },
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async () => {
+            resolveTurn1?.({ stopReason: 'cancelled' })
+            resolveTurn1 = null
+          },
+          prompt: ({ sessionId }) => new Promise((resolve) => {
+            promptCount++
+            if (promptCount === 1) {
+              resolveTurn1 = resolve
+              queueMicrotask(async () => {
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'img.png' } } })
+                const p1 = onCall('read', { path: 'img.png' }, sessionId)
+                // Delay a late sibling tool call so it arrives AFTER the first batch is already parked!
+                setTimeout(() => {
+                  onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_glob', rawInput: { pattern: '*.md' } } })
+                  lateCallPromise = onCall('glob', { pattern: '*.md' }, sessionId)
+                }, 25)
+                await p1
+              })
+            } else {
+              queueMicrotask(() => {
+                onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE_SIBLING_REBUILT_OK' } } })
+                resolve({ stopReason: 'end_turn' })
+              })
+            }
+          }),
+        },
+      }
+    },
+  })
+  t.after(() => host.dispose({ deleteOwned: true }))
+
+  const tools = [
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'glob', description: 'Glob', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
+  ]
+  const u1 = user('inspect image and glob markdown files')
+  const s1 = await Array.fromAsync(host.stream({ ...primary, messages: [u1], tools }, { cwd: f.cwd }))
+  assert.equal(s1.at(-1).reason.kind, 'tool-calls')
+  const tc1 = s1.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+  assert.equal(tc1.name, 'read')
+  const a1 = { role: 'assistant', content: [tc1], source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
+
+  // Wait for the late sibling to arrive while DSH is executing tc1
+  await delay(50)
+  assert.ok(lateCallPromise, 'late sibling call should be buffered in #lateBatch')
+
+  // Returning a multimodal image result normally wants SQLite rebuild —
+  // because #lateBatch is non-empty, host must deliver tc2 to DSH first!
+  const tr1 = {
+    role: 'tool',
+    toolCallId: tc1.id,
+    toolName: 'read',
+    content: [{ type: 'image', data: 'iVBORw0KGgo=', mediaType: 'image/png' }],
+  }
+  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1], tools }, { cwd: f.cwd }))
+  assert.equal(s2.at(-1).reason.kind, 'tool-calls', 'late sibling must be delivered to DSH instead of dropped')
+  const tc2 = s2.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+  assert.equal(tc2.name, 'glob')
+  assert.equal(importedConversationIds.length, 0, 'SQLite rebuild must be deferred until late sibling settles')
+
+  const a2 = { role: 'assistant', content: [tc2], source: { kind: 'model', ...primary, replayState: s2.at(-1).replayState } }
+  const tr2 = { role: 'tool', toolCallId: tc2.id, toolName: 'glob', content: [{ type: 'text', text: 'README.md' }] }
+  const s3 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1, a2, tr2], tools }, { cwd: f.cwd }))
+  assert.equal(s3.at(-1).reason.kind, 'stop')
+  assert.equal(s3.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'LATE_SIBLING_REBUILT_OK')
+  assert.equal(importedConversationIds.length, 1, 'deferred SQLite rebuild executes once late sibling settles')
+})
+
+// ── Follow-up #4: dynamic localMaxContextTokens -> resolveModel + one-pass pre-split without fallbackEnabled ──
+
+test('dynamic SQLite localMaxContextTokens tightens resolveModel contextWindow and pure AGY pre-splits in one pass even with fallbackEnabled=false', async (t) => {
+  const f = fixture(t)
+  const updatedEvents = []
+  const config = normalizeConfig({
+    compactor: { fallbackEnabled: false, fallbackProvider: '', fallbackModel: '' },
+  })
+  const ctx = {
+    get: (k) => k === 'agy2dsh' ? { config } : undefined,
+    emit: (ev, arg) => { if (ev === 'llm/models-updated') updatedEvents.push(arg) },
+  }
+
+  let summaryCalls = 0
+  const seenSegments = []
+  const adapter = createAgyLlmAdapter({}, {
+    ctx,
+    enableLiveProbe: false,
+    hostOptions: {
+      geminiDir: f.cwd,
+      readBoundary: () => ({ generation: 0, maxContextTokens: 16_000, usage: { input: 500, output: 50, cacheRead: 0, total: 550 } }),
+      startTransport: async ({ onUpdate }) => {
+        const exit = Promise.withResolvers()
+        return {
+          exited: exit.promise,
+          close: () => exit.resolve(0),
+          mcpChannelMode: 'unified',
+          connection: {
+            initialize: async () => hello,
+            newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+            closeSession: async () => ({}),
+            loadSession: async ({ sessionId }) => ({ sessionId, configOptions }),
+            setSessionConfigOption: async () => ({ configOptions }),
+            prompt: async ({ sessionId }) => {
+              onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } })
+              return { stopReason: 'end_turn' }
+            },
+          },
+        }
+      },
+    },
+  })
+  t.after(() => adapter.disposeAll())
+
+  // Before observing local max, fallback model reports 1_048_576
+  const before = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-neon')
+  assert.equal(before.context.contextWindow, 1_048_576)
+
+  // Primary turn observes SQLite maxContextTokens = 16_000
+  await Array.fromAsync(adapter.stream({ ...primary, sessionId: 'sess-local-max', messages: [user('hello')] }))
+  const after = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-neon')
+  assert.equal(after.context.contextWindow, 16_000, 'resolveModel must clamp to observed AGY local maxContextTokens')
+  assert.ok(updatedEvents.includes(AGY_PROVIDER_ID), 'observing tighter localMaxContextTokens must emit llm/models-updated')
+
+  // Pure AGY-only compaction with fallbackEnabled=false pre-splits directly into K segments without first failing full history
+  const preSplitPlan = planCompactionPreSplit({
+    ...primary,
+    purpose: 'compaction',
+    messages: [
+      user('seg1 '.repeat(6000)),
+      { role: 'assistant', content: [{ type: 'text', text: 'ans1' }] },
+      user('seg2 '.repeat(6000)),
+      { role: 'assistant', content: [{ type: 'text', text: 'ans2' }] },
+      user('seg3 '.repeat(6000)),
+      user('Summarize conversation'),
+    ],
+  }, 16_000)
+  assert.ok(preSplitPlan && preSplitPlan.segments.length >= 3, 'planCompactionPreSplit should pack into >=3 segments in one pass')
+
+  const chunkAdapter = createAgyLlmAdapter({}, {
+    ctx,
+    enableLiveProbe: false,
+    createHost: () => ({
+      localMaxContextTokens: 16_000,
+      async *stream(opts) {
+        if (opts.purpose === 'compaction') {
+          summaryCalls++
+          const totalChars = JSON.stringify(opts.messages).length
+          seenSegments.push(totalChars)
+          // Would reject if full unsplit (>80 KB) request were ever sent!
+          if (totalChars > 55_000) {
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AGY_PREFIX_TRIM', message: 'should never hit full wall' } } }
+            return
+          }
+        }
+        yield { type: 'text-delta', index: 0, text: `summary-${summaryCalls}` }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+      async dispose() {},
+    }),
+  })
+  t.after(() => chunkAdapter.disposeAll())
+
+  // Seed primary session host so adapter reads host.localMaxContextTokens = 16_000
+  await Array.fromAsync(chunkAdapter.stream({ ...primary, sessionId: 'pure-agy-presplit', messages: [user('seed')] }))
+
+  const chunks = await Array.fromAsync(chunkAdapter.stream({
+    ...primary,
+    sessionId: 'pure-agy-presplit',
+    purpose: 'compaction',
+    messages: [
+      user('A'.repeat(40_000)),
+      { role: 'assistant', content: [{ type: 'text', text: 'ok1' }] },
+      user('B'.repeat(40_000)),
+      { role: 'assistant', content: [{ type: 'text', text: 'ok2' }] },
+      user('C'.repeat(40_000)),
+      user('Summarize all'),
+    ],
+  }))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.ok(seenSegments.every((len) => len <= 55_000), 'one-pass pre-split must avoid ever sending an oversized full compaction call')
+  assert.ok(summaryCalls >= 4, 'should summarize each pre-split segment plus one final merge')
+})
+
+// ── Follow-up #5: post-rebuild usage non-zero flicker guard & real DSH pi-edit scope execution ──
+
+test('AgyBridgeHost preserves non-zero estimated inputTokens immediately after SQLite rebuild when boundary usage is not yet readable', async (t) => {
+  const f = fixture(t)
+  let promptCount = 0
+  const host = new AgyBridgeHost({
+    geminiDir: f.cwd,
+    readBoundary: () => ({ generation: null, maxContextTokens: 128_000 }),
+    startTransport: async ({ onCall, onUpdate }) => {
+      const exit = Promise.withResolvers()
+      let resolveT1
+      return {
+        exited: exit.promise,
+        close: () => exit.resolve(0),
+        mcpChannelMode: 'unified',
+        connection: {
+          initialize: async () => hello,
+          newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+          closeSession: async () => ({}),
+          loadSession: async ({ sessionId }) => ({ sessionId, configOptions }),
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async () => { resolveT1?.({ stopReason: 'cancelled' }); resolveT1 = null },
+          prompt: ({ sessionId }) => new Promise((resolve) => {
+            promptCount++
+            if (promptCount === 1) {
+              resolveT1 = resolve
+              queueMicrotask(() => {
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: {} } })
+                void onCall('read', {}, sessionId)
+              })
+            } else {
+              queueMicrotask(() => {
+                onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REBUILT' } } })
+                resolve({ stopReason: 'end_turn' })
+              })
+            }
+          }),
+        },
+      }
+    },
+  })
+  t.after(() => host.dispose({ deleteOwned: true }))
+
+  const tools = [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }]
+  const u1 = user('read image ' + 'context '.repeat(400))
+  const s1 = await Array.fromAsync(host.stream({ ...primary, messages: [u1], tools }, { cwd: f.cwd }))
+  const tc1 = s1.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+  const a1 = { role: 'assistant', content: [tc1], source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
+  const tr1 = { role: 'tool', toolCallId: tc1.id, toolName: 'read', content: [{ type: 'image', data: 'iVBORw0KGgo=', mediaType: 'image/png' }] }
+
+  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1], tools }, { cwd: f.cwd }))
+  assert.equal(s2.at(-1).reason.kind, 'stop')
+  const usageChunks = s2.filter(c => c.type === 'usage')
+  assert.ok(usageChunks.length >= 1, 'should emit usage after rebuild')
+  assert.ok(usageChunks.at(-1).usage.inputTokens > 0, 'post-rebuild inputTokens must not flicker to 0')
+})
+
+test('pi-edit tool executes cleanly on real DSH 0.3.0-rc.2 agent scope and bundle logs warning on overlay failure', async (t) => {
+  const cli = process.env.AGY2DSH_DSH_DIR
+    ? resolve(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh')
+    : [join(homedir(), `.local/lib/dsh-runtimes/${DSH_PINNED_VERSION}/app`), join(homedir(), `.cache/agy2dsh-dsh-${DSH_PINNED_VERSION}`)]
+        .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh')).find(dir => existsSync(join(dir, 'package.json')))
+  if (!cli) return t.skip('Pinned DSH runtime unavailable')
+
+  const workdir = await mkdtemp(join(tmpdir(), 'agy-pi-edit-'))
+  t.after(() => rmSync(workdir, { recursive: true, force: true }))
+  const targetFile = join(workdir, 'hello.txt')
+  writeFileSync(targetFile, 'alpha\nbeta\ngamma\n', 'utf8')
+
+  const hostReq = createRequire(join(cli, 'package.json'))
+  const load = (name) => import(pathToFileURL(hostReq.resolve(`@deepseek-ai/${name}`)).href)
+  const { Context } = await load('cordis')
+  const { createScope } = await load('dsh-scope')
+  const { SessionStore } = await load('dsh-session-store')
+  const { PersistedSessionDataService } = await load('dsh-session-data-persisted')
+  const { ToolsService } = await load('dsh-tools')
+  const { SystemPrompt } = await load('dsh-system-prompt')
+  const { SessionProjectionRegistry } = await load('dsh-session-projection')
+  const { WorkingDirectoryService } = await load('dsh-working-directory')
+  const { LocalFileSystem } = await load('dsh-fs-local')
+  const nativeRegistry = await load('dsh-tool-registry-native')
+  const toolFs = await load('dsh-tool-fs')
+
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(LocalFileSystem)
+  await ctx.plugin(WorkingDirectoryService, { initial: workdir })
+  await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
+  await ctx.plugin(ToolsService)
+  await ctx.plugin(nativeRegistry)
+  await ctx.plugin(toolFs)
+
+  const agentKeyA = {}
+  const agentKeyB = {}
+  const scopeA = createScope(ctx, agentKeyA)
+  const scopeB = createScope(ctx, agentKeyB)
+  t.after(() => { scopeA.dispose(); scopeB.dispose() })
+
+  const stockEditBefore = scopeA.ctx.get('tools').getAll(agentKeyA).find(tool => tool.name === 'edit')
+  assert.ok(stockEditBefore?.parameters?.properties?.file_path, 'stock edit tool should exist before overlay')
+
+  const disposeOverlay = scopeA.ctx.get('tools').register(buildEditToolDefinition(scopeA.ctx))
+  const piEdit = scopeA.ctx.get('tools').getAll(agentKeyA).find(tool => tool.name === 'edit')
+  assert.ok(piEdit?.parameters?.properties?.edits, 'pi-edit overlay must shadow stock edit on private scope')
+  assert.ok(scopeB.ctx.get('tools').getAll(agentKeyB).find(tool => tool.name === 'edit')?.parameters?.properties?.file_path, 'sibling scope stock edit remains untouched')
+
+  const res = await piEdit.execute(
+    { path: 'hello.txt', edits: [{ oldText: 'beta', newText: 'BETA_EDITED' }] },
+    { agent: { session: { header: { cwd: workdir } } } },
+  )
+  assert.notEqual(res.isError, true)
+  assert.equal(readFileSync(targetFile, 'utf8'), 'alpha\nBETA_EDITED\ngamma\n')
+
+  disposeOverlay()
+  assert.ok(scopeA.ctx.get('tools').getAll(agentKeyA).find(tool => tool.name === 'edit')?.parameters?.properties?.file_path, 'disposing overlay restores stock edit')
+
+  // Also verify DSH stock `read` tool can read a private tmpdir spill file
+  const spillDir = await mkdtemp(join(tmpdir(), 'dsh-spill-agy2dsh-'))
+  t.after(() => rmSync(spillDir, { recursive: true, force: true }))
+  const spillFile = join(spillDir, 'sample-bash.txt')
+  writeFileSync(spillFile, 'line-1\nline-2\nline-3\n', 'utf8')
+  const readTool = scopeA.ctx.get('tools').getAll(agentKeyA).find(tool => tool.name === 'read')
+  const readRes = await readTool.execute(
+    { file_path: spillFile, offset: 2, limit: 1 },
+    {},
+  )
+  assert.notEqual(readRes?.isError, true)
+  assert.ok(Array.isArray(readRes?.lines) && readRes.lines.some((l) => l.number === 2 && l.text === 'line-2'))
+
+  // Verify bundleEntry logs warning instead of swallowing when overlay registration fails
+  const overlayWarnings = []
+  const listeners = new Map()
+  const effects = []
+  const mockCtx = {
+    logger: { warn: (msg) => overlayWarnings.push(String(msg)) },
+    get: () => undefined,
+    provide: () => {},
+    effect: (fn) => { effects.push(fn()) },
+    plugin: () => {},
+    on: (ev, fn) => { listeners.set(ev, fn); return () => {} },
+  }
+  bundleEntry.apply(mockCtx, {
+    stateFile: join(workdir, 'warn-state.json'),
+    enhancements: { useStockDshMode: false, fileEditBackend: 'pi' },
+  })
+  t.after(async () => { for (const stop of effects) await stop?.() })
+  const onCreated = listeners.get('agent/created')
+  assert.equal(typeof onCreated, 'function')
+  onCreated({
+    agent: {
+      id: 'warn-agent',
+      session: { id: 'warn-sess', header: { agentPreset: 'standard' } },
+      model: { current: () => ({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon' }) },
+      ctx: {
+        get: (k) => k === 'tools' ? { register: () => { throw new Error('boom-register') } } : undefined,
+      },
+    },
+  })
+  assert.ok(overlayWarnings.some((m) => m.includes('boom-register')), 'overlay failure must emit warn log')
+})
+
+// ── Follow-up #6: stripHarnessDevContext residual warning + 165s partial delivery + slow-only detach ──
+
+test('stripHarnessDevContext warns when residual harness-dev-context markers survive stripping', () => {
+  const warnings = []
+  const onWarn = (msg) => warnings.push(msg)
+  // Variant runtime context line inside <system-reminder> that does not match the exact known format
+  const variantReminder = '<system-reminder>\nCurrent DeepSeek Harness Web Dashboard: "http://127.0.0.1:3080".\n</system-reminder>'
+  stripHarnessDevContextFromText(variantReminder, { role: 'user', onWarn })
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /harness-dev-context runtime line remained/)
+
+  warnings.length = 0
+  stripHarnessDevContext('Updated wording mentioning DeepSeek Harness Web GUI and window.__DSH_BOOT__.', { onWarn })
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /harness-dev-context fingerprint remained/)
+})
+
+test('AgyBridgeHost delivers already-finished fast tools (including >10 KiB spill) at holdLimitMs and detaches only slow siblings', async (t) => {
+  const f = fixture(t)
+  const fastReplies = []
+  const slowReplies = []
+  const resumePrompts = []
+  let resolveTurn1
+
+  const host = new AgyBridgeHost({
+    geminiDir: f.cwd,
+    holdLimitMs: 80,
+    startTransport: async ({ onCall, onUpdate }) => {
+      const exit = Promise.withResolvers()
+      let promptCount = 0
+      return {
+        exited: exit.promise,
+        close: () => exit.resolve(0),
+        mcpChannelMode: 'unified',
+        connection: {
+          initialize: async () => hello,
+          newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+          closeSession: async () => ({}),
+          loadSession: async ({ sessionId }) => ({ sessionId, configOptions }),
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async () => {
+            resolveTurn1?.({ stopReason: 'cancelled' })
+            resolveTurn1 = null
+          },
+          prompt: ({ sessionId, prompt }) => new Promise((resolve) => {
+            promptCount++
+            if (promptCount === 1) {
+              resolveTurn1 = resolve
+              queueMicrotask(() => {
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'fast.log' } } })
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_bash', rawInput: { command: 'sleep 200' } } })
+                onCall('read', { path: 'fast.log' }, sessionId).then((res) => fastReplies.push(res))
+                onCall('bash', { command: 'sleep 200' }, sessionId).then((res) => slowReplies.push(res))
+              })
+            } else {
+              resumePrompts.push(prompt.map(b => b.text || '').join('\n'))
+              queueMicrotask(() => {
+                onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PARTIAL_DETACH_OK' } } })
+                resolve({ stopReason: 'end_turn' })
+              })
+            }
+          }),
+        },
+      }
+    },
+  })
+  t.after(() => host.dispose({ deleteOwned: true }))
+
+  const tools = [
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'bash', description: 'Bash', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
+  ]
+  const u1 = user('run fast read and slow bash in parallel')
+  const s1 = await Array.fromAsync(host.stream({ ...primary, messages: [u1], tools }, { cwd: f.cwd }))
+  assert.equal(s1.at(-1).reason.kind, 'tool-calls')
+  const [tcFast, tcSlow] = s1.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
+  const a1 = { role: 'assistant', content: [tcFast, tcSlow], source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
+
+  // Fast tool finishes with >10 KiB output BEFORE holdLimitMs (80ms) fires
+  const bigFastOutput = 'FAST_BIG_LINE\n'.repeat(900)
+  assert.ok(Buffer.byteLength(bigFastOutput, 'utf8') > MCP_INLINE_TEXT_BYTES)
+  const trFast = { role: 'tool', source: { kind: 'tool', callId: tcFast.id }, content: [{ type: 'text', text: bigFastOutput }], isError: false }
+  assert.equal(host.observeToolResult(trFast), true)
+
+  // Wait past holdLimitMs so fast tool is delivered early (spilled) and slow tool detaches
+  await delay(140)
+  assert.equal(fastReplies.length, 1, 'finished fast tool must be delivered to AGY at holdLimitMs')
+  assert.ok(Buffer.byteLength(fastReplies[0].content[0].text, 'utf8') <= MCP_INLINE_TEXT_BYTES)
+  assert.match(fastReplies[0].content[0].text, /Full output saved to:/)
+  assert.equal(slowReplies.length, 1, 'unfinished slow tool receives detached cancellation error on old MCP transport')
+  assert.equal(slowReplies[0].isError, true)
+
+  // Slow tool finally finishes; DSH resumes with BOTH tool results in messages
+  const trSlow = { role: 'tool', source: { kind: 'tool', callId: tcSlow.id }, content: [{ type: 'text', text: 'SLOW_BASH_DONE' }], isError: false }
+  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, trFast, trSlow], tools }, { cwd: f.cwd }))
+  assert.equal(s2.at(-1).reason.kind, 'stop')
+  assert.equal(s2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'PARTIAL_DETACH_OK')
+  assert.equal(resumePrompts.length, 1)
+  assert.match(resumePrompts[0], /SLOW_BASH_DONE/, 'detached slow tool result must be delivered on resume')
+  assert.doesNotMatch(resumePrompts[0], /FAST_BIG_LINE/, 'already-delivered fast tool must NOT be duplicated in lateToolResultPrompt')
 })

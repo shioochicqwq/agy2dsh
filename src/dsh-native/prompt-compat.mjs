@@ -51,11 +51,24 @@ const RUNTIME_CONTEXT_LINE_RE =
 
 const SYSTEM_REMINDER_RE = /<system-reminder>([\s\S]*?)<\/system-reminder>/g
 
+const HARNESS_DEV_CONTEXT_FINGERPRINT_RE =
+  /DeepSeek Harness (?:implementation checkout|Web GUI)|Current DeepSeek Harness (?:implementation checkout|Web GUI URL)|window\.__DSH_BOOT__|apps\/web Vite entry/i
+
+function emitStripWarning(onWarn, message) {
+  try {
+    if (typeof onWarn === 'function') onWarn(message)
+    else console.warn(message)
+  } catch {
+    /* diagnostics must never break outbound prompt filtering */
+  }
+}
+
 /**
  * Strip ONLY exact `@deepseek-ai/dsh-harness-dev-context` system prompt sections
  * (current, legacy, retirement, and standalone runtime-context lines).
+ * Emits a warning if Web/harness dev-context fingerprints still remain after stripping.
  */
-export function stripHarnessDevContext(text) {
+export function stripHarnessDevContext(text, { onWarn } = {}) {
   if (typeof text !== 'string' || text.length === 0) return ''
   let out = text
   for (const literal of [HARNESS_SOURCE_PROMPT, WEB_SURFACE_PROMPT, ...HARNESS_RETIREMENTS]) {
@@ -63,8 +76,14 @@ export function stripHarnessDevContext(text) {
   }
   out = out.replace(LEGACY_SOURCE_RE, '').replace(LEGACY_WEB_SURFACE_RE, '')
   out = out.replace(RUNTIME_CONTEXT_LINE_RE, '')
-  if (out === text) return text
-  return out.replace(/\n{3,}/g, '\n\n').trim()
+  const result = out === text ? text : out.replace(/\n{3,}/g, '\n\n').trim()
+  if (HARNESS_DEV_CONTEXT_FINGERPRINT_RE.test(result)) {
+    emitStripWarning(
+      onWarn,
+      '[agy2dsh] harness-dev-context fingerprint remained in outbound AGY system prompt after stripping; upstream DSH wording may have changed.',
+    )
+  }
+  return result
 }
 
 /**
@@ -72,16 +91,24 @@ export function stripHarnessDevContext(text) {
  * `<system-reminder>` blocks (or system-role messages) before sending to AGY,
  * leaving all user prose outside `<system-reminder>` verbatim.
  */
-export function stripHarnessDevContextFromText(text, { role } = {}) {
+export function stripHarnessDevContextFromText(text, { role, onWarn } = {}) {
   if (typeof text !== 'string' || text.length === 0) return text
-  if (role === 'system') return stripHarnessDevContext(text)
+  if (role === 'system') return stripHarnessDevContext(text, { onWarn })
   if (!text.includes('<system-reminder>') || !text.includes('Current DeepSeek Harness ')) return text
+  let unmatched = false
   const next = text.replace(SYSTEM_REMINDER_RE, (whole, body) => {
     const cleaned = body.replace(RUNTIME_CONTEXT_LINE_RE, '')
+    if (/Current DeepSeek Harness /i.test(cleaned)) unmatched = true
     if (cleaned === body) return whole
     if (!cleaned.trim()) return ''
     return `<system-reminder>${cleaned.replace(/\n{3,}/g, '\n\n')}</system-reminder>`
   })
+  if (unmatched) {
+    emitStripWarning(
+      onWarn,
+      '[agy2dsh] harness-dev-context runtime line remained inside <system-reminder> after stripping; upstream DSH format may have changed.',
+    )
+  }
   return next === text ? text : next.replace(/\n{3,}/g, '\n\n')
 }
 
@@ -90,13 +117,13 @@ export function stripHarnessDevContextFromText(text, { role } = {}) {
  * the `antigravity-acp` upstream route. Drops a text block only if stripping
  * reduces it to whitespace.
  */
-export function stripHarnessDevContextFromBlocks(blocks, { role } = {}) {
+export function stripHarnessDevContextFromBlocks(blocks, { role, onWarn } = {}) {
   if (!Array.isArray(blocks) || blocks.length === 0) return blocks
   let changed = false
   const out = []
   for (const block of blocks) {
     if (block?.type === 'text' && typeof block.text === 'string') {
-      const cleaned = stripHarnessDevContextFromText(block.text, { role })
+      const cleaned = stripHarnessDevContextFromText(block.text, { role, onWarn })
       if (cleaned !== block.text) {
         changed = true
         if (cleaned.trim().length > 0) out.push({ ...block, text: cleaned })

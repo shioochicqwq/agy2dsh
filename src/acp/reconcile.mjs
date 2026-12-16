@@ -16,13 +16,139 @@
  *   - Lightweight JSON-schema argument validation + diagnostic formatting
  */
 import { createHash } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
+import { mkdir, open } from 'node:fs/promises'
+import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { AGY_PROVIDER_ID } from '../config.mjs'
 
 /** agy 1.5.25 truncates replay around 152,227 chars; guard under that bound. */
 export const REPLAY_TEXT_LIMIT = 150_000
-/** agy offloads MCP tool text over 10 KiB to files that the bridge agent cannot read. */
-export const MCP_INLINE_TEXT_BYTES = 8 * 1024
+/**
+ * Exact verified AGY 1.5.28 MCP inline text ceiling (`McpToolConfig.MaxOutputBytes = 0x2800`).
+ * AGY joins MCP text content blocks with `\n` and checks `len(joinedUtf8) > 10240` (raw UTF-8
+ * bytes, excluding JSON-RPC wrapping). Keeping inline MCP text <= 10240 bytes prevents AGY from
+ * truncating the output and pointing to its unreadable `.system_generated/steps/<step>/output.txt`.
+ */
+export const MCP_INLINE_TEXT_BYTES = 10 * 1024
+
+/** Exact UTF-8 byte length AGY measures across joined MCP text blocks. */
+export function joinedMcpTextBytes(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return 0
+  let bytes = 0
+  let textCount = 0
+  for (const part of blocks) {
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      bytes += Buffer.byteLength(part.text, 'utf8')
+      textCount++
+    }
+  }
+  return textCount > 1 ? bytes + (textCount - 1) : bytes
+}
+
+/** Count lines in a UTF-8 string (matches `wc -l` + trailing partial line semantics). */
+export function countTextLines(text) {
+  if (typeof text !== 'string' || text.length === 0) return 0
+  let lines = 1
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines++
+  }
+  if (text.endsWith('\n')) lines--
+  return Math.max(1, lines)
+}
+
+/**
+ * Slice a prefix of `text` whose UTF-8 byte length is `<= maxBytes` without
+ * splitting a UTF-8 codepoint or UTF-16 surrogate pair. When `preferLineBreak`
+ * is true and a newline exists in the second half of the prefix, trims to that
+ * complete line boundary.
+ */
+export function utf8HeadSlice(text, maxBytes, { preferLineBreak = true } = {}) {
+  if (typeof text !== 'string' || text.length === 0 || maxBytes <= 0) return ''
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    let mid = (lo + hi + 1) >> 1
+    if (mid > 0 && mid < text.length) {
+      const prev = text.charCodeAt(mid - 1)
+      if (prev >= 0xd800 && prev <= 0xdbff) mid--
+    }
+    if (mid <= lo) break
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) lo = mid
+    else hi = mid - 1
+  }
+  if (lo > 0) {
+    const prev = text.charCodeAt(lo - 1)
+    if (prev >= 0xd800 && prev <= 0xdbff) lo--
+  }
+  let slice = text.slice(0, lo)
+  if (preferLineBreak) {
+    const nl = slice.lastIndexOf('\n')
+    if (nl > 0 && nl >= Math.floor(slice.length / 2)) {
+      slice = slice.slice(0, nl + 1)
+    }
+  }
+  return slice
+}
+
+function safeSpillFileName(toolName) {
+  const base = String(toolName || 'tool').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'tool'
+  return `${base.slice(0, 48)}.txt`
+}
+
+/**
+ * Persist oversized text-only tool output to a DSH-readable private spill file
+ * (0700 dir, 0600 file, matching `@deepseek-ai/dsh-spill-local` conventions).
+ */
+export async function spillToolTextToFile({ dir, toolName, text }) {
+  const content = typeof text === 'string' ? text : ''
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const filename = `${randomBytes(6).toString('hex')}-${safeSpillFileName(toolName)}`
+  const filePath = join(dir, filename)
+  const handle = await open(filePath, 'wx', 0o600)
+  try {
+    await handle.writeFile(content, 'utf8')
+  } finally {
+    await handle.close()
+  }
+  return {
+    path: filePath,
+    totalBytes: Buffer.byteLength(content, 'utf8'),
+    totalLines: countTextLines(content),
+  }
+}
+
+/**
+ * Format a head preview + DSH-style spill notice strictly within `maxBytes`
+ * UTF-8 bytes so AGY delivers it verbatim without triggering its private
+ * `.system_generated/steps/<step>/output.txt` truncation.
+ */
+export function formatSpilledToolPreview({ text, path, totalBytes, totalLines, maxBytes = MCP_INLINE_TEXT_BYTES }) {
+  const fullText = typeof text === 'string' ? text : ''
+  const bytes = Number.isFinite(totalBytes) ? totalBytes : Buffer.byteLength(fullText, 'utf8')
+  const lines = Number.isFinite(totalLines) ? totalLines : countTextLines(fullText)
+  const buildFooter = (shownLines, shownBytes) =>
+    `\n\n[Output truncated for inline MCP delivery: showed first ${shownLines} of ${lines} lines (${shownBytes} of ${bytes} bytes). Full output saved to: ${path}. Use the \`read\` tool with \`offset\` and \`limit\` (or \`grep\`) on this file path to inspect the remaining content.]`
+
+  const worstFooterBytes = Buffer.byteLength(buildFooter(lines, bytes), 'utf8')
+  let budget = Math.max(0, maxBytes - worstFooterBytes)
+  let preview = budget > 0 ? utf8HeadSlice(fullText, budget, { preferLineBreak: true }) : ''
+  let shownLines = countTextLines(preview)
+  let shownBytes = Buffer.byteLength(preview, 'utf8')
+  let footer = buildFooter(shownLines, shownBytes)
+  let out = preview ? `${preview}${footer}` : footer.trimStart()
+  while (Buffer.byteLength(out, 'utf8') > maxBytes && preview.length > 0) {
+    const excess = Buffer.byteLength(out, 'utf8') - maxBytes
+    budget = Math.max(0, Buffer.byteLength(preview, 'utf8') - excess - 4)
+    preview = budget > 0 ? utf8HeadSlice(fullText, budget, { preferLineBreak: false }) : ''
+    shownLines = countTextLines(preview)
+    shownBytes = Buffer.byteLength(preview, 'utf8')
+    footer = buildFooter(shownLines, shownBytes)
+    out = preview ? `${preview}${footer}` : footer.trimStart()
+  }
+  return out
+}
 
 export function stableStringify(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -574,7 +700,8 @@ export async function toolResultDelivery(toolMessage, { allMessages = [], resolv
       textBytes += Buffer.byteLength(part.text, 'utf8')
     }
   }
-  const whole = textBytes > MCP_INLINE_TEXT_BYTES
+  const joinedBytes = texts.length > 1 ? textBytes + (texts.length - 1) : textBytes
+  const whole = joinedBytes > MCP_INLINE_TEXT_BYTES
   if (!whole && images.length === 0) {
     return {
       mcp: { content: texts.length ? texts : [{ type: 'text', text: '' }], isError },

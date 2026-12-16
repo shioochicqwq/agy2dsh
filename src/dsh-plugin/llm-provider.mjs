@@ -21,7 +21,7 @@ import { collectConversations } from '../acp/conversation-lifetime.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
 import { hasNativeGaps } from '../acp/native-sources.mjs'
 import { prepareRuntime } from '../acp/compatible-runtime.mjs'
-import { planCompactionHandoff, reconcileCompactionMessages } from '../acp/reconcile.mjs'
+import { REPLAY_TEXT_LIMIT, planCompactionHandoff, reconcileCompactionMessages } from '../acp/reconcile.mjs'
 import {
   buildSessionCatalogView,
   isCompatibleAgyAgent,
@@ -42,6 +42,8 @@ export const name = 'agy2dsh-llm-provider'
 export const inject = ['llm', 'agy2dsh']
 
 const MAX_COMPACTION_CHUNK_DEPTH = 4
+const COMPACTION_SAFE_BYTES_RATIO = 0.72
+const COMPACTION_SAFE_TOKENS_RATIO = 0.75
 const CHUNK_PART_INSTRUCTION =
   'Summarize this partial conversation segment concisely, preserving all key facts, decisions, file paths, code changes, tool outcomes, and open tasks for a later merge. Output only the summary text and do not call tools.'
 
@@ -113,6 +115,56 @@ function splitUnitsInHalf(units) {
     }
   }
   return [units.slice(0, splitIndex).flat(), units.slice(splitIndex).flat()]
+}
+
+function estimateTokensFromBytes(bytes) {
+  // Conservative 3 bytes/token ratio covers mixed English, code, and UTF-8 CJK.
+  return Math.ceil(bytes / 3)
+}
+
+function packCompactionSegments(units, { maxBytes, maxTokens }) {
+  const segments = []
+  let current = []
+  let currentBytes = 0
+  let currentTokens = 0
+  for (const unit of units) {
+    const uBytes = estimateUnitBytes(unit)
+    const uTokens = estimateTokensFromBytes(uBytes)
+    const wouldOverflow = current.length > 0 && (
+      (Number.isFinite(maxBytes) && currentBytes + uBytes > maxBytes) ||
+      (Number.isFinite(maxTokens) && currentTokens + uTokens > maxTokens)
+    )
+    if (wouldOverflow) {
+      segments.push(current.flat())
+      current = [unit]
+      currentBytes = uBytes
+      currentTokens = uTokens
+    } else {
+      current.push(unit)
+      currentBytes += uBytes
+      currentTokens += uTokens
+    }
+  }
+  if (current.length > 0) segments.push(current.flat())
+  return segments
+}
+
+export function planCompactionPreSplit(options, localMaxTokens) {
+  const { leadingSystem, units, directive } = partitionCompactionUnits(options?.messages)
+  if (units.length < 2) return null
+  const systemBytes = typeof options?.system === 'string' ? Buffer.byteLength(options.system, 'utf8') : 0
+  const overheadBytes = systemBytes +
+    estimateUnitBytes(leadingSystem) +
+    (directive ? estimateUnitBytes([directive]) : 0) +
+    Buffer.byteLength(CHUNK_PART_INSTRUCTION, 'utf8') +
+    1024
+  const maxBytes = Math.max(16_000, Math.floor(REPLAY_TEXT_LIMIT * COMPACTION_SAFE_BYTES_RATIO) - overheadBytes)
+  const hasLocalMax = Number.isSafeInteger(localMaxTokens) && localMaxTokens > 0
+  const maxTokens = hasLocalMax
+    ? Math.max(2048, Math.floor(localMaxTokens * COMPACTION_SAFE_TOKENS_RATIO) - estimateTokensFromBytes(overheadBytes))
+    : Infinity
+  const segments = packCompactionSegments(units, { maxBytes, maxTokens })
+  return segments.length >= 2 ? { leadingSystem, directive, segments } : null
 }
 
 function normalizePrimaryChunk(chunk) {
@@ -431,6 +483,16 @@ export function createAgyLlmAdapter(
     }
   }
 
+  function reportWarning(message) {
+    if (!message) return
+    try {
+      const logger = ctx?.logger ?? ctx?.get?.('logger')
+      if (typeof logger?.warn === 'function') logger.warn(message)
+    } catch {
+      /* diagnostics must never break a request */
+    }
+  }
+
   async function loadCatalog(config, signal) {
     let releaseSlot
     try {
@@ -462,7 +524,7 @@ export function createAgyLlmAdapter(
 
   function resolveMetadata(provider, id, found) {
     const model = found ? { ...cloneModel(found), provider } : { provider, id, name: id }
-    const observed = catalog.windowFor(id)
+    const observed = catalog.windowFor(id, model.context?.contextWindow)
     if (observed) model.context = { contextWindow: observed }
     return model
   }
@@ -571,14 +633,24 @@ export function createAgyLlmAdapter(
   }
 
   /**
-   * Pure AGY-only chunked/recursive compaction fallback when the full history
-   * exceeds AGY's local serialization budget and no non-AGY fallback succeeded.
-   * Splits strictly along legal tool-pair boundaries and fails closed on
-   * single-unit overflow, state conflicts, cancellation, or non-budget errors.
+   * Pure AGY-only chunked compaction when the full history exceeds AGY's local
+   * context/replay budget and no non-AGY fallback route is configured.
+   * Pre-splits in one pass along legal tool-pair boundaries using the observed
+   * local `maxContextTokens` and replay byte budget, falling back to recursive
+   * bisection only if a single pre-packed segment still overflows on AGY.
    */
-  async function summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff }) {
-    const { leadingSystem, units, directive } = partitionCompactionUnits(effectiveOptions.messages)
-    if (units.length < 2) return null
+  async function summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff, localMaxTokens, preSplit } = {}) {
+    const resolvedPlan = preSplit ?? planCompactionPreSplit(effectiveOptions, localMaxTokens)
+    let leadingSystem, directive, initialSegments
+    if (resolvedPlan) {
+      ;({ leadingSystem, directive, segments: initialSegments } = resolvedPlan)
+    } else {
+      const parsed = partitionCompactionUnits(effectiveOptions.messages)
+      if (parsed.units.length < 2) return null
+      leadingSystem = parsed.leadingSystem
+      directive = parsed.directive
+      initialSegments = splitUnitsInHalf(parsed.units)
+    }
 
     const summarizeSegment = async (segmentMessages, depth) => {
       handoff?.assertCurrent()
@@ -604,25 +676,24 @@ export function createAgyLlmAdapter(
       return `<part index="1">\n${leftText}\n</part>\n<part index="2">\n${rightText}\n</part>`
     }
 
-    const [leftMsgs, rightMsgs] = splitUnitsInHalf(units)
-    const leftSummary = await summarizeSegment(leftMsgs, 1)
-    if (!leftSummary) return null
-    const rightSummary = await summarizeSegment(rightMsgs, 1)
-    if (!rightSummary) return null
+    const segmentSummaries = []
+    for (const seg of initialSegments) {
+      const text = await summarizeSegment(seg, 1)
+      if (!text) return null
+      segmentSummaries.push(text)
+    }
 
     handoff?.assertCurrent()
     effectiveOptions.signal?.throwIfAborted()
     const mergedPrompt = [
-      'The conversation history was summarized in two consecutive chronological segments:',
+      `The conversation history was summarized in ${segmentSummaries.length} consecutive chronological segments:`,
       '',
-      '<segment index="1">',
-      leftSummary,
-      '</segment>',
-      '',
-      '<segment index="2">',
-      rightSummary,
-      '</segment>',
-      '',
+      ...segmentSummaries.flatMap((text, idx) => [
+        `<segment index="${idx + 1}">`,
+        text,
+        '</segment>',
+        '',
+      ]),
       'Merge these chronological segment summaries into one coherent, complete compaction checkpoint summary.',
     ].join('\n')
     const mergeMessages = [
@@ -825,7 +896,9 @@ export function createAgyLlmAdapter(
       // Independent auxiliary imports share leases but never write bridgeImport.
       stateStore: getService('agy2dsh')?.stateStore,
       onModelContextWindow: catalog.observe,
+      onLocalMaxContextTokens: catalog.observeLocalMax,
       onCheckpointError: reportCheckpointError,
+      onWarn: reportWarning,
       progressiveDisclosure: config.acp.progressiveDisclosure,
       mcpChannelMode: config.acp.mcpChannelMode,
       prepareWorker: frozen ? undefined : signal => prepareRuntime({ executable: config.acp.executable,
@@ -900,6 +973,34 @@ export function createAgyLlmAdapter(
       if (isAuxiliary) {
         const releaseSlot = await acquireAuxiliarySlot(effectiveOptions.signal)
         try {
+        const fallbackRoute = resolveCompactionFallback(config)
+        const localMaxTokens = (effectiveOptions.sessionId
+          ? sessionHosts.get(String(effectiveOptions.sessionId))?.host?.localMaxContextTokens
+          : undefined) ?? catalog.localMaxFor(effectiveOptions.model)
+
+        // Pure AGY-only mode (no non-AGY fallback route): pre-split in one pass
+        // before hitting AGY's local context or replay ceiling, regardless of
+        // `fallbackEnabled` (nothing leaves AGY).
+        if (effectiveOptions.purpose === 'compaction' && !fallbackRoute) {
+          const preSplit = planCompactionPreSplit(effectiveOptions, localMaxTokens)
+          if (preSplit) {
+            let chunked
+            try {
+              chunked = await summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff, localMaxTokens, preSplit })
+            } catch (error) {
+              if (error?.code === 'AGY_STATE_CONFLICT' || effectiveOptions.signal?.aborted) throw error
+              chunked = null
+            }
+            if (chunked) {
+              for (const c of chunked) {
+                reportModelChunk(effectiveOptions, c)
+                yield c
+              }
+              return
+            }
+          }
+        }
+
         const ephemeral = buildHost()
         auxiliaryHosts.add(ephemeral)
         try {
@@ -927,14 +1028,17 @@ export function createAgyLlmAdapter(
               yield* summary
               return
             }
-            // Pure AGY-only fallback: when compaction fallback is enabled, no non-AGY
-            // route is available, and AGY rejects the full history due to local budget,
-            // recursively summarize in tool-pair-safe chunks on AGY and merge.
-            if (!started && config.compactor.fallbackEnabled !== false && isCompactionBudgetOverflow(chunk, effectiveOptions)) {
+            // Pure AGY-only overflow recovery: when no non-AGY fallback route exists
+            // (even if `fallbackEnabled` is false) and AGY rejects the full history due
+            // to local budget, split in tool-pair-safe segments on AGY and merge.
+            if (!started && !fallbackRoute && isCompactionBudgetOverflow(chunk, effectiveOptions)) {
+              const latestLocalMax = ephemeral.localMaxContextTokens ?? localMaxTokens ?? catalog.localMaxFor(effectiveOptions.model)
               if (auxiliaryHosts.delete(ephemeral)) await disposeHost(ephemeral, true)
               let chunked
               try {
-                chunked = await summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff })
+                chunked = await summarizeChunkedWithAgy(effectiveOptions, {
+                  cwd, resolveImage, handoff, localMaxTokens: latestLocalMax,
+                })
               } catch (error) {
                 if (error?.code === 'AGY_STATE_CONFLICT' || effectiveOptions.signal?.aborted) throw error
                 chunked = null
@@ -1012,6 +1116,9 @@ export function createAgyLlmAdapter(
   }
   function resolveScopedCompactionTarget(options) {
     if (options?.purpose !== 'compaction' || !options.sessionId || scopedCompactionRequests.has(options)) return undefined
+    // `summarizationScope: 'all'` applies strictly to AGY sessions (including stock/third-party
+    // presets running on `antigravity-acp`), never hijacking non-AGY providers.
+    if (options.provider !== AGY_PROVIDER_ID) return undefined
     const config = readConfig()
     if (config.compactor.summarizationScope !== 'all') return undefined
     const { summarizationProvider, summarizationModel } = config.compactor
@@ -1026,15 +1133,25 @@ export function createAgyLlmAdapter(
     ctx.on?.('llm/stream', (options, next) => {
       const scoped = resolveScopedCompactionTarget(options)
       if (scoped) {
+        const crossProvider = scoped.provider !== options.provider
         if (Object.getOwnPropertyDescriptor(options, 'provider')?.writable &&
             Object.getOwnPropertyDescriptor(options, 'model')?.writable) {
           scopedCompactionRequests.add(options)
           options.provider = scoped.provider
           options.model = scoped.model
+          if (crossProvider) {
+            if (Object.getOwnPropertyDescriptor(options, 'reasoningEffort')?.configurable) delete options.reasoningEffort
+            else if (Object.getOwnPropertyDescriptor(options, 'reasoningEffort')?.writable) options.reasoningEffort = undefined
+            if (Object.getOwnPropertyDescriptor(options, 'agyIdentity')?.configurable) delete options.agyIdentity
+          }
         } else {
           const llm = ctx && 'llm' in ctx ? ctx.llm : getService('llm')
           if (typeof llm?.stream === 'function') {
             const redirected = { ...options, provider: scoped.provider, model: scoped.model }
+            if (crossProvider) {
+              delete redirected.reasoningEffort
+              delete redirected.agyIdentity
+            }
             scopedCompactionRequests.add(redirected)
             return llm.stream(redirected)
           }
@@ -1042,6 +1159,11 @@ export function createAgyLlmAdapter(
       }
       return trackCompactionRoute(options, next, captureSelection(options))
     }),
+    ctx.on?.('session/event', (session, event) => {
+      if (event?.type !== 'tool/result' || !session?.id) return
+      const message = event.data?.message
+      if (message) sessionHosts.get(String(session.id))?.host?.observeToolResult?.(message)
+    }, { global: true }),
     ctx.on?.('agent/disposed', ({ agent }) => detach(agent.session, agent), { global: true }),
     ctx.on?.('session/disposed', session => detach(session), { global: true }),
   ] : []

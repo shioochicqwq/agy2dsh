@@ -121,11 +121,24 @@ function installAgyCustomEditOverlay(ctx, current) {
     if (!presetSupportsEdit(agent)) return false
     return activeProviderFor(agent) === AGY_PROVIDER_ID
   }
+  const warnOverlay = (message) => {
+    try {
+      const logger = ctx.get?.('logger') ?? ctx.logger
+      if (typeof logger?.warn === 'function') logger.warn(message)
+      else console.warn(message)
+    } catch {
+      console.warn(message)
+    }
+  }
   const detach = (agent) => {
     const dispose = overlays.get(agent)
     if (!dispose) return
     overlays.delete(agent)
-    try { dispose() } catch { /* isolate disposal error */ }
+    try {
+      dispose()
+    } catch (error) {
+      warnOverlay(`agy2dsh: failed to detach pi-edit overlay for agent "${agent?.id ?? 'unknown'}": ${error?.message ?? error}`)
+    }
   }
   const sync = (agent) => {
     const tools = typeof agent?.ctx?.get === 'function' ? agent.ctx.get('tools') : undefined
@@ -136,7 +149,9 @@ function installAgyCustomEditOverlay(ctx, current) {
       try {
         const dispose = tools.register(buildEditToolDefinition(agent.ctx))
         if (typeof dispose === 'function') overlays.set(agent, dispose)
-      } catch { /* isolate scope conflict */ }
+      } catch (error) {
+        warnOverlay(`agy2dsh: failed to overlay pi-edit for agent "${agent?.id ?? 'unknown'}": ${error?.message ?? error}`)
+      }
     } else if (!want && has) {
       detach(agent)
     }

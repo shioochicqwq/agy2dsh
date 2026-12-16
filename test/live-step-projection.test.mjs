@@ -270,14 +270,20 @@ test('an unsupported worker reports a single overlong step separately from full 
   assert.equal((await run([user('ok')])).reason.kind, 'stop')
 })
 
-test('a parked result exceeding 48 KB imports one pair and resumes without a second tool call', { timeout: 8000 }, async t => {
+test('a parked multimodal result exceeding 48 KB imports one pair and resumes without a second tool call', { timeout: 8000 }, async t => {
   const { db, stream, run, calls, prompts, loads } = bridge(t, { parked: true })
   const request = user('use the calculator')
   const first = await stream([request])
   const call = first.find(c => c.type === 'block-end' && c.block.type === 'tool-call')?.block
   assert.equal(first.at(-1).reason.kind, 'tool-calls')
   const reply = { role: 'assistant', content: [call], source: { kind: 'model', ...selection, replayState: first.at(-1).replayState } }
-  const outcome = await run([request, reply, { role: 'tool', toolCallId: call.id, content: text, isError: false }])
+  // Multimodal (image + >48 KB text) forces SQLite history import; text-only >10 KiB spills hot.
+  const outcome = await run([request, reply, {
+    role: 'tool',
+    toolCallId: call.id,
+    content: [{ type: 'text', text }, { type: 'image', data: 'iVBORw0KGgo=', mediaType: 'image/png' }],
+    isError: false,
+  }])
   assert.deepEqual(outcome.reason, { kind: 'stop' })
   assert.equal(calls.length, 1)
   assert.equal(prompts.length, 2)

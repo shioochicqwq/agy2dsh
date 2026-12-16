@@ -285,7 +285,9 @@ export function buildEditToolDefinition(ctx, cfg = DEFAULT_CONFIG) {
       render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
     },
     async execute(args, execCtx) {
-      const cwd = execCtx?.cwd ?? ctx?.workingDirectory?.current?.() ?? process.cwd()
+      const wd = typeof ctx?.get === 'function' ? ctx.get('workingDirectory') : ctx?.workingDirectory
+      const dshFs = typeof ctx?.get === 'function' ? ctx.get('fs') : ctx?.fs
+      const cwd = execCtx?.cwd ?? execCtx?.agent?.session?.header?.cwd ?? wd?.current?.() ?? process.cwd()
       const res = await executeEditFile({
         filePath: args.path ?? args.file_path,
         oldText: args.oldText,
@@ -296,7 +298,7 @@ export function buildEditToolDefinition(ctx, cfg = DEFAULT_CONFIG) {
         edits: args.edits,
         maxBatchSize,
         cwd,
-        dshFs: ctx?.fs,
+        dshFs,
         execCtx,
       })
       return `Successfully replaced ${res.operations_applied} block(s) in ${args.path ?? args.file_path}.`

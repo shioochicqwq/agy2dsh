@@ -827,13 +827,23 @@ test('reconcile handles digest, planTurn, replay budget, >8KiB/image toolResultD
     /above the 150000-byte limit/,
   )
 
-  // >8 KiB text & multimodal image splitting for MCP toolResultDelivery
+  // >10 KiB text & multimodal image splitting for MCP toolResultDelivery
+  const exactInline = await toolResultDelivery({
+    role: 'tool',
+    toolCallId: 'call_exact',
+    isError: false,
+    content: [{ type: 'text', text: 'B'.repeat(10 * 1024) }],
+  })
+  assert.equal(exactInline.mcp.content.length, 1)
+  assert.equal(exactInline.mcp.content[0].text.length, 10 * 1024)
+  assert.equal(exactInline.prompt.length, 0)
+
   const bigToolRes = {
     role: 'tool',
     toolCallId: 'call_1',
     isError: false,
     content: [
-      { type: 'text', text: 'A'.repeat(9000) },
+      { type: 'text', text: 'A'.repeat(11000) },
       { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
     ],
   }

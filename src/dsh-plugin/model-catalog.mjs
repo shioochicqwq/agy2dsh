@@ -50,11 +50,28 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
   let generation = 0
   let lastCall = 'unknown'
   const observed = new Map()
+  const observedLocalMax = new Map()
+  let lastLocalMax = undefined
   const disabled = { models: fallback, issue: 'disabled' }
 
-  function windowFor(id) {
+  function localMaxFor(id) {
+    const exact = id ? observedLocalMax.get(id) : undefined
+    if (Number.isSafeInteger(exact) && exact > 0) return exact
+    return Number.isSafeInteger(lastLocalMax) && lastLocalMax > 0 ? lastLocalMax : undefined
+  }
+
+  function windowFor(id, fallbackSize) {
     const sharedSize = shared()?.contextWindowForModel?.(id)
-    return Number.isSafeInteger(sharedSize) && sharedSize > 0 ? sharedSize : observed.get(id)
+    const modelSize = Number.isSafeInteger(sharedSize) && sharedSize > 0 ? sharedSize : observed.get(id)
+    const base = Number.isSafeInteger(modelSize) && modelSize > 0
+      ? modelSize
+      : (Number.isSafeInteger(fallbackSize) && fallbackSize > 0 ? fallbackSize : undefined)
+    const localMax = id ? observedLocalMax.get(id) : undefined
+    if (Number.isSafeInteger(base) && base > 0 && Number.isSafeInteger(localMax) && localMax > 0) {
+      return Math.min(base, localMax)
+    }
+    if (Number.isSafeInteger(localMax) && localMax > 0) return localMax
+    return modelSize
   }
 
   function observe(model, size) {
@@ -63,10 +80,22 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     shared()?.observeContextWindow?.(model, size)
   }
 
+  function observeLocalMax(model, maxTokens) {
+    if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) return
+    const prev = model ? observedLocalMax.get(model) : lastLocalMax
+    lastLocalMax = maxTokens
+    if (model) observedLocalMax.set(model, maxTokens)
+    if (prev !== maxTokens) {
+      try { changed?.() } catch { /* ignore observer errors */ }
+    }
+  }
+
   function invalidate() {
     generation++
     key = current = undefined
     observed.clear()
+    observedLocalMax.clear()
+    lastLocalMax = undefined
     lastCall = 'unknown'
     pending?.controller.abort()
     pending = undefined
@@ -132,5 +161,5 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     else if (['stop', 'tool-calls', 'completed', 'max-tokens'].includes(reason?.kind)) lastCall = 'success'
   }
 
-  return { resolve, invalidate, status, windowFor, observe, reportModelOutcome }
+  return { resolve, invalidate, status, windowFor, localMaxFor, observe, observeLocalMax, reportModelOutcome }
 }
