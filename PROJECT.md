@@ -226,3 +226,9 @@
 - 官方 Desktop `0.3.0.0`（文件版本 `0.3.0-rc.2`，内置 Node 24.22.3，Chrome 152）使用隔离 profile 复验。修复前发现首次请求因空白会话先按默认 Standard 创建、界面改选 AGY Native 仅重组插件而实际走 Standard 桥接；该路径携带 Web 开发上下文收到 429。修复后 AGY Native 通过新任务默认预设创建，真实 `Gemini 4 Hydrogen` Low 返回 `DESKTOP-AGY-OK`，正常退出重启后同一会话恢复并续接 `DESKTOP-AGY-2`，界面 `2 轮 2 步`、无历史 `NaN`；Standard 加 AGY 模型也返回 `DESKTOP-AGY-OK`。AGY 库确认 AGY Native 不再含 DSH persona/runtime/工具，Standard 以 Antigravity 身份替换且无 Web surface；旧嵌套 usage 会话可正常投影。
 - 修复实测预检包 `delivery/0.3.1/tested-desktop-fix/agy2dsh.tgz`（`15a01a63…`，源码 `1e6e3a03…`，84 文件）在隔离链接候选目录更新后验证；最终交付 `delivery/0.3.1/agy2dsh.tgz`（`66a14741…`，源码 `8e007e46…`，281,684 字节，解包 957,738 字节，84 文件）与该实测包仅 5 个文档不同，运行代码、配置、入口、预设和脚本逐字节一致。上一版 `307d3673…` 保留在 `delivery/0.3.1/previous-307d/`。旧 `d07f0044…` Linux/Windows Web 完整运行和 `942926e2…` 修复前 Desktop 429 记录归属保留，本轮未重跑 Linux/Windows Web 全量套件。
 - 本地定向 52 通过；完整离线回归 269 通过、0 失败、1 跳过；干净临时环境无凭据 CI 等价检查同样 269 通过、0 失败、1 跳过，日志在 `delivery/0.3.1/ci-local-offline.log`。GitHub Actions 远端未运行。隔离计划任务 `agy2dsh-desktop-032` 与目录已清理，正式 Desktop 五个进程 `80496, 89608, 92624, 92980, 94804` 及正式 AGY PID `93312` 未改。未推送、发布或部署。
+
+#### Standard 提示词受控 A/B 补充
+
+- 为核对“Standard 是否为项目已知设计、是否只有提示词头触发 429”，用与最终包相同的运行代码重建全新隔离 Desktop profile，仅切换候选 `cordis.patch.yml` 中 `harness-dev-context` 的禁用行；两次都是新建 Standard 会话、`antigravity-acp / gemini-4-hydrogen / low`、同一短提示。
+- A 组启用开发上下文：DSH system message 含 `DeepSeek Harness implementation` / `DeepSeek Harness Web GUI` 两段，AGY 日志有 `session/prompt` 和 `streamGenerateContent` 但超过 100 秒无助手输出，界面停止，无助手消息（更早修复前同条件 Desktop 收到 HTTP 429）。B 组恢复组合包禁用：同一请求 6 秒完成，返回 `DESKTOP-AGY-OK`，扁平 usage `inputTokens=8824/outputTokens=39/totalTokens=8863`。证据在 `delivery/0.3.1/controlled/`。
+- 历史失败与成功样本的 provider 提示词头均为 `<identity>Antigravity…</identity>`；`withAgyIdentity` 不是失败变量。项目文档本就记录 `harness-dev-context` 应在该 AGY 路由保持禁用，产品 bundle 之前漏了该禁用行，现已补上；未改包、未重打包，最终交付 SHA 仍为 `66a14741…`。隔离任务和目录再次清理，正式进程未改，未推送、发布或部署。

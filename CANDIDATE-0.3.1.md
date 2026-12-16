@@ -67,11 +67,11 @@
 | 自动准备与设置 | 自动准备的 `dsh-guarded/agy.exe` 哈希为 `3117a5cd3db97815b37bdb0f3dbc011bb974a0260937385c019421955e0c208d`；设置页显示 AGY 登录「已登录（本机缓存）」、ACP 已列出 8 个模型、「由 DSH 接管压缩」默认开启、「启用压缩回退」默认开启、压缩模型「继承」、回退模型「宿主默认模型」，未配置非 AGY 模型 |
 | 修复前阻塞 | 首次尝试中先由 DSH 默认 Standard 创建空白会话，再在界面改选 AGY Native，实际仍运行 Standard 桥接；请求携带 Web 开发上下文，High/Low 两次有界请求均收到 AGY 上游 `429 RESOURCE_EXHAUSTED`。旧记录保留在[修复前 Desktop 证据](delivery/0.3.1/desktop-run/INDEX.md) |
 | 修复后真实结果 · AGY Native | 在 DSH「设置 → Agent 预设」将 AGY Native 设为新任务默认后新建会话，header `agentPreset=agy-native`；正常模型选择器选择 `Gemini 4 Hydrogen` Low，返回 `DESKTOP-AGY-OK`；正常退出重启后同一会话恢复并续接返回 `DESKTOP-AGY-2`。界面显示 `2 轮 2 步`、`20.8K tok`，无历史加载失败或 `NaN`。AGY 会话库不含 DSH coding-agent persona、DSH runtime、`dsh-tools` 或文件引用文本 |
-| 修复后真实结果 · Standard + AGY | 组合包禁用不兼容的 Web 开发上下文后，Standard + `Gemini 4 Hydrogen` Low 返回 `DESKTOP-AGY-OK`；AGY 会话库以 `<identity>Antigravity…</identity>` 替换默认身份，保留 DSH 工具与文件引用提示，不含 DSH coding-agent persona 或 Web surface 文本 |
+| 修复后真实结果 · Standard + AGY | 组合包禁用不兼容的 Web 开发上下文后，Standard + `Gemini 4 Hydrogen` Low 返回 `DESKTOP-AGY-OK`；AGY 会话库以 `<identity>Antigravity…</identity>` 替换默认身份，保留 DSH 工具与文件引用提示，不含 DSH coding-agent persona 或 Web surface 文本。另做全新 Standard 会话受控 A/B：仅移除 `cordis.patch.yml` 的 `harness-dev-context` 禁用行时请求超过 100 秒无助手输出并停止（此前同条件 Desktop 收到 429），恢复禁用后同一请求 6 秒返回成功，详见[受控复验](delivery/0.3.1/controlled/INDEX.md) |
 | 正常退出与恢复 | 正常关闭隔离 Desktop 后重新启动，同一会话标题、两轮历史、两步状态及 `Gemini 4 Hydrogen / Low` 选择均恢复并完成续接；重开后无投影错误 |
 | 正式环境影响 | 正式 Desktop 的五个原进程（`80496, 89608, 92624, 92980, 94804`）和正式 AGY（PID `93312`）及 profile 未改变；隔离任务、目录与调试端口已清理 |
 
-这组使用[修复后 Desktop 证据索引](delivery/0.3.1/desktop-run-final/INDEX.md)中的会话、AGY 库、界面和设置记录。**包归属**：官方插件页安装/启用来自候选 `307d3673…`；修复后的真实推理使用预检包 `15a01a63…`（源码 `1e6e3a03…`，84 文件），在同一隔离 profile 更新链接候选目录后正常重启验证。最终交付 `66a14741…` 与该实测包只有 5 个文档文件不同，运行代码、配置、入口、预设和脚本逐字节一致；没有把最终包冒称重新安装过。**剩余范围**：本轮新增运行代码未重跑 Linux/Windows Web 全量安装、升级和 Hydrogen 套件，相关旧证据仍归属 `d07f0044…`；需要在后续发布流程中补跑或明确接受此回归缺口。未推送、发布或部署。
+这组使用[修复后 Desktop 证据索引](delivery/0.3.1/desktop-run-final/INDEX.md)中的会话、AGY 库、界面和设置记录；Standard 提示词受控 A/B 在[独立复验记录](delivery/0.3.1/controlled/INDEX.md)。**包归属**：官方插件页安装/启用来自候选 `307d3673…`；修复后的真实推理使用预检包 `15a01a63…`（源码 `1e6e3a03…`，84 文件），在同一隔离 profile 更新链接候选目录后正常重启验证；受控 A/B 使用最终包同一运行代码的临时隔离目录，验证后再次清理。最终交付 `66a14741…` 与该实测包只有 5 个文档文件不同，运行代码、配置、入口、预设和脚本逐字节一致；没有把最终包冒称重新安装过。**剩余范围**：本轮新增运行代码未重跑 Linux/Windows Web 全量安装、升级和 Hydrogen 套件，相关旧证据仍归属 `d07f0044…`；需要在后续发布流程中补跑或明确接受此回归缺口。未推送、发布或部署。
 
 ## 最小无凭据 CI
 
