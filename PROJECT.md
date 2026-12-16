@@ -212,3 +212,10 @@
 ### 0.3.1 交付补记 · Windows 登录说明
 
 - `3b1cc49` 补充 PowerShell 找不到 `agy` 时的官方默认路径调用。原实测包移至 `delivery/0.3.1/tested/agy2dsh.tgz`，运行记录仍归属 `d07f0044…`。同版本重打的 `delivery/0.3.1/agy2dsh.tgz` SHA-256 为 `942926e2c88d5ccf11d3b6690498691fdd9d32a4b4ce2175cf5f4631a2086049`。只读核对 83 项，仅 `docs/install.md` 内容变化，未重跑登录、安装、升级或推理。
+
+### 2026-12-16 · 正式发布前收尾
+
+- `0083ae8` 澄清 README、安装和设置文档中的 AGY-only 首用路径：完成 AGY 登录、安装启用插件后直接在模型选择器选 AGY，无需另配非 AGY 模型或 API Key；额外模型只用于跨提供商切换或可选的压缩回退，宿主默认模型为空或仍为 AGY 时不产生非 AGY 默认回退。同期补充官方 Desktop 从解压目录安装的说明。
+- `de2a7af` 增加无凭据离线 CI 工作流 `.github/workflows/ci.yml` 和 `scripts/check-package.mjs`；在干净临时目录安装固定 DSH rc.2，执行包结构/导出/打包检查、预设检查和跳过真实 AGY/真实安装/ACP 探测的离线测试，本地等价检查 265 通过、0 失败、1 跳过。尚未推送，GitHub Actions 远端未运行。
+- dj-pc 官方 Desktop `0.3.0.0`（文件版本 `0.3.0-rc.2`，内置 Node 24.22.3）使用隔离用户数据目录和 DSH_HOME、同一 LENOVO 用户，通过官方插件页安装并启用 `942926e2…` 候选。83 个文件哈希匹配，自动准备的守卫哈希 `3117a5cd…` 一致，设置页显示 AGY 登录已就绪、ACP 8 个模型、接管压缩和压缩回退默认开启；正常选择器选到 `gemini-4-hydrogen`。High 和 Low 有界真实请求均收到 AGY 上游 HTTP 429 `RESOURCE_EXHAUSTED`，已停止，无助手回复或工具调用；正常退出重开后同一会话、两轮记录和模型选择恢复。正式 Desktop 五个原进程和配置未改，临时隔离目录/任务/端口已清理。详见 `delivery/0.3.1/desktop-run/INDEX.md`。
+- 最终交付 `delivery/0.3.1/agy2dsh.tgz` 源码 `de2a7af80e1e3814bdf457c26dc2580e426389e5`，SHA-256 `307d36733cedf2d6ce0136b4710b8d6ae10c9e9bc2ca3ae540a31e581f6f859c`，84 个包文件。相较 Desktop 实测包仅新增 CI 检查脚本并更新 5 个文档，运行代码、配置、入口、预设与语言资源逐字节一致；旧 `d07f0044…` 和 `942926e2…` 实测包及日志归属保留。`delivery/0.3.1/verify.mjs` 只读复核通过。未推送、发布或部署。
