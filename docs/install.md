@@ -27,8 +27,9 @@ dsh plugin --profile web add "/absolute/path/agy2dsh.tgz"
 ## 第一次使用
 
 - 只使用 AGY 时无需另外配置非 AGY 模型或 API Key。插件会注册 `Antigravity (ACP)` 提供商、发现模型并自动准备运行副本；默认压缩摘要可沿用同一个 AGY 模型。
-- 新建会话并选择预设：习惯 AGY 工具时用 **AGY Native**；需要 DSH 工具时用 **Standard、PTC、Minimal、Creator** 或相应的第三方预设。
+- 新建会话并选择预设：习惯 AGY 工具时用 **AGY Native**；需要 DSH 工具时用 **Standard、PTC、Minimal、Creator** 或相应的第三方预设。使用 AGY Native 前，请在 DSH 的 **设置 → Agent 预设** 中将它设为 **新任务默认**，然后新建会话。DSH rc.2 只会为新建会话选择 Agent 实现，已创建的空白会话不能就地切换到 AGY Native；直接改选时插件会提示先设默认并新建。
 - 在模型选择器中选择 **Antigravity (ACP)** 下的模型即可开始。DSH 会保留既有的全局默认模型，首次使用时手动选择一次 AGY 模型是正常的。选择额外模型只用于跨提供商切换或可选的压缩回退；没有非 AGY 模型时不会产生非 AGY 默认回退，按既有错误处理，不影响正常 AGY-only 首用。Web 关闭编码工具时，PTC 和 Minimal 会按宿主规则隐藏。
+- **AGY Native** 保留 AGY 的原生身份，不会附加 DSH 默认的 coding-agent persona；DSH 原生预设通过 AGY 模型运行时替换精确匹配的 DSH 默认身份。组合包会禁用与 AGY 上游路由不兼容的 Web 开发上下文。
 - 「由 DSH 接管压缩」默认开启。插件修改独立副本，保留已安装的原版。Windows 副本的原始数字签名会失效。若宿主只允许运行原签名有效的程序，可关闭该开关并新建会话，使用未修改的 AGY 1.5.28。
 
 ## 遇到问题

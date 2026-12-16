@@ -4,6 +4,8 @@
 
 **开始使用**　插件支持 Linux x64（glibc）和 Windows x64 宿主。只使用 AGY 时，用运行 DSH 的同一用户完成 AGY 官方登录，按常规方式[安装并启用组合包](docs/install.md)，然后在模型选择器选择 **Antigravity (ACP)** 下的模型即可，无需另外配置非 AGY 模型或 API Key。插件会自行注册提供商、发现模型并自动准备 AGY 副本；默认压缩摘要也可以沿用同一个 AGY 模型。无需手动切换 AGY 版本、准备副本、配置网关或注册钩子。
 
+使用 **AGY Native** 时，请在 DSH 的「设置 → Agent 预设」中将 AGY Native 设为「新任务默认」，然后新建会话。DSH rc.2 不会把已经创建的空白会话切换为另一种 Agent 循环；在空白会话中直接改选 AGY Native 会收到需要新建会话的提示。Standard、PTC、Minimal、Creator 等 DSH 原生预设可直接配合 AGY 模型使用。
+
 ## 选择预设和模型
 
 | 想怎么用 | 新建会话时选择 | 谁执行工具 |
@@ -12,7 +14,7 @@
 | 使用 DSH 原生编码工具 | **Standard**、**PTC**、**Minimal** 或 **Creator** | DSH 按所选预设执行工具，沿用其权限、审批和压缩器 |
 | 使用第三方工具、预设或压缩器 | 选择安装了相应扩展的 DSH 预设 | DSH 按该预设注册的工具和服务执行 |
 
-在模型选择器中选择 **Antigravity (ACP)**（`antigravity-acp`）下的模型即可使用 AGY 推理。只使用 AGY 时不需要接入其他模型。DSH 会保留用户原有的全局默认模型，首次使用或新建会话时手动选择一次 AGY 模型属于正常操作，不是安装缺陷。
+在模型选择器中选择 **Antigravity (ACP)**（`antigravity-acp`）下的模型即可使用 AGY 推理。只使用 AGY 时不需要接入其他模型。DSH 会保留用户原有的全局默认模型，首次使用或新建会话时手动选择一次 AGY 模型属于正常操作，不是安装缺陷。AGY Native 使用 AGY 的原生身份和工具，不附加 DSH 默认的 coding-agent persona；DSH 原生预设通过 AGY 模型运行时只替换精确匹配的 DSH 默认身份。组合包禁用了与 AGY 上游路由不兼容的 Web 开发上下文。
 
 如需跨提供商切换，或在 AGY 摘要失败时回退到另一个模型，可在 DSH 中接入其他模型并管理相应凭据。额外模型只用于这些场景，不是 AGY-only 首用的前提。AGY Native 使用外部模型时仍由 AGY 执行工具，模型请求由 DSH 转交给所选提供商；第三方 DSH 工具应在对应的 DSH 预设中使用。
 

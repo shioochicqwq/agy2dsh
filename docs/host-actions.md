@@ -2,6 +2,8 @@
 
 在 DSH `0.3.0-rc.2` 的 **插件 → 已安装 → AGY2DSH** 打开设置。完成 AGY 登录并[安装组合包](install.md)后即可使用。只使用 AGY 时，在模型选择器选择 **Antigravity (ACP)** 下的模型即可，不需要额外配置非 AGY 模型或 API Key；插件会自行注册提供商、发现模型并准备运行副本，默认摘要也可以沿用 AGY。若还要跨提供商切换或使用非 AGY 的压缩回退，再在 DSH 中配置相应模型和凭据。DSH 会保留既有全局默认模型，首次手动选择 AGY 模型是正常操作。以下设置均为可选项。修改后点「保存」。只读部署无法在此修改。若提示设置已变更或保存失败，重新打开页面核对后再试。
 
+**AGY Native 的选择时机**　在 DSH 的 **设置 → Agent 预设** 中把 AGY Native 设为「新任务默认」，然后新建会话。DSH rc.2 在创建会话时决定 Agent 循环；已创建的标准空白会话改选 AGY Native 会被拒绝并提示先设默认、再新建会话。AGY Native 保留 AGY 原生身份，不附加 DSH 默认 coding-agent persona；组合包禁用了与 AGY 上游路由不兼容的 Web 开发上下文。
+
 ## 压缩器
 
 | 设置 | 默认行为 | 何时调整 |
@@ -31,7 +33,7 @@
 | MCP 通道 | 默认 `auto`，兼容的 1.5.28 使用单通道。改动在新的 ACP 进程生效 |
 | 文件编辑后端 | Standard、PTC、Creator 及其旧别名默认使用 Pi 批量编辑。可选 DSH 原生 `edit`，或选「第三方 edit」让同作用域的插件独立注册。重载配置后生效。三种选择都保留 `apply_patch`，Minimal 与独立第三方预设不变 |
 | Standard 渐进披露 | 默认按需加载能确认来源的次要内置工具。第三方同名工具不自动继承此策略。工具显式声明的 `deferLoading` 优先 |
-| Antigravity 默认身份 | DSH 通过 `antigravity-acp` 推理时，替换精确匹配的上游默认身份。保留 Creator 附加说明、自定义身份及其他提供商的提示词。AGY Native 保留原生身份 |
+| Antigravity 默认身份 | DSH 通过 `antigravity-acp` 推理时，替换精确匹配的上游默认身份。保留 Creator 附加说明、自定义身份及其他提供商的提示词。AGY Native 保留原生身份，不附加 DSH 默认 coding-agent persona；Web 开发上下文由组合包禁用 |
 
 ## 宿主 CLI 与管理权限
 

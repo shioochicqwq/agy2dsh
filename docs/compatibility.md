@@ -44,7 +44,9 @@
 
 ### Windows Desktop
 
-2026-12-16，dj-pc 的官方 Desktop `0.3.0.0`（文件版本 `0.3.0-rc.2`，内置 Node `24.22.3`、Chrome 152）通过隔离 `DSH_HOME` 和独立 Electron 用户数据目录完成插件入口验收，未替换或重启正式 Desktop。通过官方插件页从本地目录安装并点击「立即启用」候选 `0.3.1`；`agy2dsh` 的 83 个包文件与交付包逐一哈希一致，自动准备的 `dsh-guarded` 副本就绪且 SHA-256 与既有 Windows 验收一致。设置页显示 AGY 登录已就绪、ACP 模型目录列出 8 个模型、「由 DSH 接管压缩」默认开启；正常选择器选择 `Gemini 4 Hydrogen` 并发送真实请求。该请求及随后 Low 档尝试均收到 AGY 上游 `429 RESOURCE_EXHAUSTED`，已在有限尝试后停止；正常退出并重启隔离 Desktop 后，同一会话、两轮记录和模型选择仍可恢复。实际 Desktop 推理成功结果尚待账号配额恢复后补验。正式用户配置、会话和现有插件未改动。
+2026-12-16，dj-pc 的官方 Desktop `0.3.0.0`（文件版本 `0.3.0-rc.2`，内置 Node `24.22.3`、Chrome 152）通过隔离 `DSH_HOME` 和独立 Electron 用户数据目录完成插件入口验收，未替换或重启正式 Desktop。通过官方插件页从本地目录安装并点击「立即启用」候选 `0.3.1`；`agy2dsh` 的包文件与交付包逐一哈希一致，自动准备的 `dsh-guarded` 副本就绪且 SHA-256 与既有 Windows 验收一致。设置页显示 AGY 登录已就绪、ACP 模型目录列出 8 个模型、「由 DSH 接管压缩」默认开启。
+
+首次请求曾因为新建会话先按 DSH 默认 Standard 创建，再在界面改选 AGY Native，实际仍走 Standard 的 AGY 桥接；该路径携带的 Web 开发上下文与 AGY 上游路由不兼容，收到 `429 RESOURCE_EXHAUSTED`。修复后组合包禁用该开发上下文，Standard 等 DSH 原生预设使用 AGY 模型可正常返回。AGY Native 需要在 **设置 → Agent 预设** 中设为新任务默认后新建会话；已创建会话不能就地换成 AGY Native，插件会明确拒绝并提示新建。真正 AGY Native 路径保留 AGY 原生身份，不再附加 DSH 默认 coding-agent persona；ACP 用量按 DSH 扁平 `TokenUsage` 写入，并兼容旧嵌套用量记录的只读投影。修复后官方 Desktop 使用 `Gemini 4 Hydrogen` Low 完成 AGY Native 返回 `DESKTOP-AGY-OK`，正常退出重启后同一会话恢复并完成续接 `DESKTOP-AGY-2`；Standard 加 AGY 模型也返回 `DESKTOP-AGY-OK`。正式用户配置、会话和现有插件未改动。
 
 2026-12-14，dj-pc 通过应用内更新从 `0.2.2-rc.3` 升至 `0.3.0-rc.1`。内置 Node 24.22.3、Electron 44.11.5、pnpm 11.28.5，应用签名有效，原 profiles 和会话保留。通过插件页安装 `agy2dsh 0.2.1`，当时的菜单还包含 Optimized。Standard 使用 DeepSeek 完成请求并调用 `pwsh` 执行 `Get-Location`，`/compact` 压缩 6 条历史，重启 Host 后会话与摘要恢复。退出应用后通过内置 CLI 完成卸载和重装，未执行 Desktop 版本回退。
 
