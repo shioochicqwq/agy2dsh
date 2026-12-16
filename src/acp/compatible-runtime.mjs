@@ -160,7 +160,13 @@ async function prepare(dir, platform, build, mode, executable, fetchImpl, dshHom
         const cached = join(dir, '..', 'original', build.file)
         if (await checked(cached, build.original)) source = cached
       }
-      if (!info.found && !source) throw Object.assign(new Error('Antigravity CLI not found. Install AGY and sign in using agy acp --login.'), { code: 'AGY_MISSING' })
+      // When an explicit executable path was configured but does not exist, fail closed.
+      // When no executable was configured (bare machine without pre-installed `agy`),
+      // proceed to download the digest-pinned 1.5.28 release from Google.
+      const explicitExecutable = typeof executable === 'string' && executable.trim().length > 0
+      if (explicitExecutable && info.source !== 'config') {
+        throw Object.assign(new Error(`Antigravity CLI not found at "${executable}". Check executable path or clear it to download AGY ${COMPATIBLE_AGY}.`), { code: 'AGY_MISSING' })
+      }
       // A mismatched system CLI needs one verified download. Keep the original
       // available offline for the off switch and any subsequent cache repair.
       if (!source && mode === 'dsh') {
@@ -200,6 +206,15 @@ async function prepare(dir, platform, build, mode, executable, fetchImpl, dshHom
       await writeFile(temp, json, { flag: 'wx', mode: 0o600 })
       await rename(temp, record)
     } finally { await rm(temp, { force: true }) }
+  }
+  // Automatically retire the legacy `dsh` runtime directory once `dsh-guarded` is verified and published.
+  // Never touch the sibling `original` directory.
+  if (mode === 'dsh') {
+    const legacyDir = resolve(dshHome, 'agy2dsh', 'runtime', COMPATIBLE_AGY, platform, 'dsh')
+    try {
+      const st = await lstat(legacyDir)
+      if (st.isDirectory()) await rm(legacyDir, { recursive: true, force: true })
+    } catch { /* ignore if absent or concurrently removed */ }
   }
   return runtime
 }

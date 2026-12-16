@@ -41,6 +41,97 @@ import { createModelCatalog, modelFailure } from './model-catalog.mjs'
 export const name = 'agy2dsh-llm-provider'
 export const inject = ['llm', 'agy2dsh']
 
+const MAX_COMPACTION_CHUNK_DEPTH = 4
+const CHUNK_PART_INSTRUCTION =
+  'Summarize this partial conversation segment concisely, preserving all key facts, decisions, file paths, code changes, tool outcomes, and open tasks for a later merge. Output only the summary text and do not call tools.'
+
+/**
+ * Partition compaction messages into atomic tool-pair-safe units plus an optional
+ * trailing user summarization directive.
+ */
+export function partitionCompactionUnits(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  let start = 0
+  while (start < list.length && list[start]?.role === 'system') start++
+  const leadingSystem = list.slice(0, start)
+  const rest = list.slice(start)
+  const hasTrailingDirective = rest.length >= 2 && rest.at(-1)?.role === 'user'
+  const body = hasTrailingDirective ? rest.slice(0, -1) : rest
+  const directive = hasTrailingDirective ? rest.at(-1) : undefined
+  const units = []
+  let current = []
+  const openCalls = new Set()
+  for (const msg of body) {
+    current.push(msg)
+    if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part?.type === 'tool-call' && part.id) openCalls.add(String(part.id))
+      }
+    } else if (msg?.role === 'tool') {
+      const id = msg.toolCallId ?? msg.source?.callId
+      if (id !== undefined) openCalls.delete(String(id))
+    }
+    if (openCalls.size === 0) {
+      units.push(current)
+      current = []
+    }
+  }
+  if (current.length > 0) units.push(current)
+  return { leadingSystem, units, directive }
+}
+
+function estimateUnitBytes(unit) {
+  let bytes = 0
+  for (const msg of unit) {
+    if (typeof msg?.content === 'string') {
+      bytes += Buffer.byteLength(msg.content, 'utf8')
+    } else if (Array.isArray(msg?.content)) {
+      for (const part of msg.content) {
+        if (part?.type === 'text' && typeof part.text === 'string') bytes += Buffer.byteLength(part.text, 'utf8')
+        else if (part?.type === 'tool-call') bytes += Buffer.byteLength(String(part.arguments ?? ''), 'utf8') + 64
+        else if (part?.type === 'image') bytes += Number(part.attachment?.bytes) || Buffer.byteLength(String(part.data ?? ''), 'utf8')
+      }
+    }
+    bytes += 32
+  }
+  return bytes
+}
+
+function splitUnitsInHalf(units) {
+  const sizes = units.map(estimateUnitBytes)
+  const total = sizes.reduce((a, b) => a + b, 0)
+  const target = total / 2
+  let acc = 0
+  let splitIndex = 1
+  let bestDiff = Infinity
+  for (let i = 1; i < units.length; i++) {
+    acc += sizes[i - 1]
+    const diff = Math.abs(acc - target)
+    if (diff < bestDiff) {
+      bestDiff = diff
+      splitIndex = i
+    }
+  }
+  return [units.slice(0, splitIndex).flat(), units.slice(splitIndex).flat()]
+}
+
+function normalizePrimaryChunk(chunk) {
+  if (chunk?.type === 'finish' && chunk.reason?.kind === 'error' && chunk.reason.failure?.code === 'AGY_PREFIX_TRIM') {
+    return {
+      ...chunk,
+      reason: {
+        ...chunk.reason,
+        failure: {
+          ...chunk.reason.failure,
+          code: 'CONTEXT_WINDOW_EXCEEDED',
+          details: { ...(chunk.reason.failure.details ?? {}), agyCode: 'AGY_PREFIX_TRIM' },
+        },
+      },
+    }
+  }
+  return chunk
+}
+
 const INIT_PARAMS = {
   protocolVersion: 1,
   clientCapabilities: { elicitation: { form: {} } },
@@ -257,7 +348,50 @@ export function createAgyLlmAdapter(
   const sessionHosts = new Map()
   const auxiliaryHosts = new Set()
   const closing = new Set()
+  const auxiliaryWaiters = []
+  let activeAuxiliary = 0
   let stopped = false
+  const scopedCompactionRequests = new WeakSet()
+
+  async function acquireAuxiliarySlot(signal) {
+    signal?.throwIfAborted()
+    const limit = readConfig().acp.maxConcurrentAuxiliary
+    if (activeAuxiliary < limit) {
+      activeAuxiliary++
+    } else {
+      await new Promise((resolve, reject) => {
+        const entry = {
+          resolve: () => {
+            signal?.removeEventListener('abort', onAbort)
+            resolve()
+          },
+          reject: (err) => {
+            signal?.removeEventListener('abort', onAbort)
+            reject(err)
+          },
+        }
+        const onAbort = () => {
+          const idx = auxiliaryWaiters.indexOf(entry)
+          if (idx >= 0) auxiliaryWaiters.splice(idx, 1)
+          reject(signal.reason ?? Object.assign(new Error('Request was aborted'), { name: 'AbortError' }))
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        auxiliaryWaiters.push(entry)
+      })
+    }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      activeAuxiliary = Math.max(0, activeAuxiliary - 1)
+      const currentLimit = readConfig().acp.maxConcurrentAuxiliary
+      while (activeAuxiliary < currentLimit && auxiliaryWaiters.length > 0) {
+        const next = auxiliaryWaiters.shift()
+        activeAuxiliary++
+        next.resolve()
+      }
+    }
+  }
 
   function disposeHost(host, deleteOwned) {
     const done = Promise.resolve().then(() => typeof host.dispose === 'function' ? host.dispose({ deleteOwned }) : host.close()).catch(error => {
@@ -298,6 +432,13 @@ export function createAgyLlmAdapter(
   }
 
   async function loadCatalog(config, signal) {
+    let releaseSlot
+    try {
+      releaseSlot = await acquireAuxiliarySlot(signal)
+    } catch (error) {
+      return { issue: modelFailure(error) }
+    }
+    try {
     const prepare = connect === openAgyAcp && getService('agy2dsh')?.prepareRuntime
     let runtime
     if (prepare) {
@@ -314,6 +455,9 @@ export function createAgyLlmAdapter(
       stateStore: getService('agy2dsh')?.stateStore,
       connect, signal,
     })
+    } finally {
+      releaseSlot?.()
+    }
   }
 
   function resolveMetadata(provider, id, found) {
@@ -378,6 +522,118 @@ export function createAgyLlmAdapter(
     const config = readConfig()
     if (config.compactor.fallbackEnabled === false) return undefined
     return resolveCompactionFallback(config)
+  }
+
+  function isCompactionBudgetOverflow(chunk, options) {
+    if (options.purpose !== 'compaction' || options.signal?.aborted) return false
+    if (chunk?.type !== 'finish' || chunk.reason?.kind !== 'error') return false
+    const { code, message } = chunk.reason.failure ?? {}
+    return code === 'AGY_PREFIX_TRIM' || (code === 'CONTEXT_WINDOW_EXCEEDED' && COMPACTION_REPLAY_OVERFLOW.test(message))
+  }
+
+  async function runEphemeralCompaction(reqOptions, { cwd, resolveImage, handoff }) {
+    const ephemeral = buildHost()
+    auxiliaryHosts.add(ephemeral)
+    const chunks = []
+    let text = ''
+    let started = false
+    let finish
+    try {
+      for await (const chunk of ephemeral.stream(reqOptions, { cwd, resolveImage, ...(handoff ? { handoff } : {}) })) {
+        if (chunk.type === 'finish') {
+          handoff?.assertCurrent()
+          finish = chunk
+          chunks.push(chunk)
+          continue
+        }
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+          text += chunk.text
+          started = true
+        } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && !text && typeof chunk.block.text === 'string') {
+          text = chunk.block.text
+          started = true
+        } else if (chunk.type !== 'usage') {
+          started = true
+        }
+        chunks.push(chunk)
+      }
+    } finally {
+      if (auxiliaryHosts.delete(ephemeral)) await disposeHost(ephemeral, true)
+    }
+    if (finish?.reason?.kind === 'stop' && text.trim().length > 0) {
+      return { ok: true, chunks, text: text.trim() }
+    }
+    return {
+      ok: false,
+      overflow: !started && isCompactionBudgetOverflow(finish, reqOptions),
+      finish,
+    }
+  }
+
+  /**
+   * Pure AGY-only chunked/recursive compaction fallback when the full history
+   * exceeds AGY's local serialization budget and no non-AGY fallback succeeded.
+   * Splits strictly along legal tool-pair boundaries and fails closed on
+   * single-unit overflow, state conflicts, cancellation, or non-budget errors.
+   */
+  async function summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff }) {
+    const { leadingSystem, units, directive } = partitionCompactionUnits(effectiveOptions.messages)
+    if (units.length < 2) return null
+
+    const summarizeSegment = async (segmentMessages, depth) => {
+      handoff?.assertCurrent()
+      effectiveOptions.signal?.throwIfAborted()
+      const segmentRequest = {
+        ...effectiveOptions,
+        messages: [
+          ...leadingSystem,
+          ...segmentMessages,
+          { role: 'user', content: [{ type: 'text', text: CHUNK_PART_INSTRUCTION }] },
+        ],
+      }
+      const res = await runEphemeralCompaction(segmentRequest, { cwd, resolveImage, handoff })
+      if (res.ok) return res.text
+      if (!res.overflow || depth >= MAX_COMPACTION_CHUNK_DEPTH) return null
+      const sub = partitionCompactionUnits([...segmentMessages, { role: 'user', content: [{ type: 'text', text: 'split' }] }])
+      if (sub.units.length < 2) return null
+      const [leftSub, rightSub] = splitUnitsInHalf(sub.units)
+      const leftText = await summarizeSegment(leftSub, depth + 1)
+      if (!leftText) return null
+      const rightText = await summarizeSegment(rightSub, depth + 1)
+      if (!rightText) return null
+      return `<part index="1">\n${leftText}\n</part>\n<part index="2">\n${rightText}\n</part>`
+    }
+
+    const [leftMsgs, rightMsgs] = splitUnitsInHalf(units)
+    const leftSummary = await summarizeSegment(leftMsgs, 1)
+    if (!leftSummary) return null
+    const rightSummary = await summarizeSegment(rightMsgs, 1)
+    if (!rightSummary) return null
+
+    handoff?.assertCurrent()
+    effectiveOptions.signal?.throwIfAborted()
+    const mergedPrompt = [
+      'The conversation history was summarized in two consecutive chronological segments:',
+      '',
+      '<segment index="1">',
+      leftSummary,
+      '</segment>',
+      '',
+      '<segment index="2">',
+      rightSummary,
+      '</segment>',
+      '',
+      'Merge these chronological segment summaries into one coherent, complete compaction checkpoint summary.',
+    ].join('\n')
+    const mergeMessages = [
+      ...leadingSystem,
+      { role: 'user', content: [{ type: 'text', text: mergedPrompt }] },
+      ...(directive ? [directive] : []),
+    ]
+    const finalRes = await runEphemeralCompaction({ ...effectiveOptions, messages: mergeMessages }, { cwd, resolveImage, handoff })
+    if (!finalRes.ok) return null
+    handoff?.assertCurrent()
+    return finalRes.chunks
   }
 
   function reportCompactionFallback(route, failure) {
@@ -493,7 +749,8 @@ export function createAgyLlmAdapter(
     // channel honors every plugin's own deferral choice across ALL presets!
     const listed = resolveSessionPreset(options.sessionId)
     const presetId = typeof listed === 'string' ? listed : listed?.id
-    const standard = getPresetDescriptor(presetId)?.optimizations?.progressiveToolDisclosure === true
+    const customMode = config.enhancements.useStockDshMode === false
+    const standard = customMode && getPresetDescriptor(presetId)?.optimizations?.progressiveToolDisclosure === true
     const registryDeferred = resolveDeferredToolNamesFromRegistry(
       options.sessionId, standard && config.acp.standardAutoDefer,
     )
@@ -641,6 +898,8 @@ export function createAgyLlmAdapter(
       // collide with or pollute the main session's stateful native ACP conversation.
       const isAuxiliary = Boolean(effectiveOptions.purpose) || !effectiveOptions.sessionId
       if (isAuxiliary) {
+        const releaseSlot = await acquireAuxiliarySlot(effectiveOptions.signal)
+        try {
         const ephemeral = buildHost()
         auxiliaryHosts.add(ephemeral)
         try {
@@ -668,11 +927,36 @@ export function createAgyLlmAdapter(
               yield* summary
               return
             }
+            // Pure AGY-only fallback: when compaction fallback is enabled, no non-AGY
+            // route is available, and AGY rejects the full history due to local budget,
+            // recursively summarize in tool-pair-safe chunks on AGY and merge.
+            if (!started && config.compactor.fallbackEnabled !== false && isCompactionBudgetOverflow(chunk, effectiveOptions)) {
+              if (auxiliaryHosts.delete(ephemeral)) await disposeHost(ephemeral, true)
+              let chunked
+              try {
+                chunked = await summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff })
+              } catch (error) {
+                if (error?.code === 'AGY_STATE_CONFLICT' || effectiveOptions.signal?.aborted) throw error
+                chunked = null
+              }
+              if (chunked) {
+                for (const c of chunked) {
+                  reportModelChunk(effectiveOptions, c)
+                  yield c
+                }
+                return
+              }
+              yield chunk
+              return
+            }
             if (chunk.type !== 'usage') started = true
             yield chunk
           }
         } finally {
           if (auxiliaryHosts.delete(ephemeral)) await disposeHost(ephemeral, true)
+        }
+        } finally {
+          releaseSlot()
         }
         return
       }
@@ -686,8 +970,9 @@ export function createAgyLlmAdapter(
         sessionHosts.set(key, { host, session: getService('sessions')?.get?.(key), agent: getService('agents')?.get?.(key) })
       }
       for await (const chunk of host.stream(effectiveOptions, { cwd, resolveImage })) {
-        reportModelChunk(effectiveOptions, chunk)
-        yield chunk
+        const normalized = normalizePrimaryChunk(chunk)
+        reportModelChunk(effectiveOptions, normalized)
+        yield normalized
       }
     },
     getSessionHost(sessionId) {
@@ -703,6 +988,9 @@ export function createAgyLlmAdapter(
     },
     async disposeAll() {
       stopped = true
+      for (const waiter of auxiliaryWaiters.splice(0)) {
+        waiter.reject?.(new Error('agy2dsh: adapter disposed'))
+      }
       catalog.invalidate()
       for (const off of listeners.splice(0)) off?.()
       for (const key of sessionHosts.keys()) void adapter.disposeSessionHost(key)
@@ -722,8 +1010,38 @@ export function createAgyLlmAdapter(
     // while the old process exits, without inheriting its cancellation.
     void adapter.disposeSessionHost(session.id)
   }
+  function resolveScopedCompactionTarget(options) {
+    if (options?.purpose !== 'compaction' || !options.sessionId || scopedCompactionRequests.has(options)) return undefined
+    const config = readConfig()
+    if (config.compactor.summarizationScope !== 'all') return undefined
+    const { summarizationProvider, summarizationModel } = config.compactor
+    if (!summarizationProvider || !summarizationModel) return undefined
+    if (options.provider === summarizationProvider && options.model === summarizationModel) return undefined
+    const listed = resolveSessionPreset(options.sessionId)
+    const presetId = typeof listed === 'string' ? listed : listed?.id
+    if (presetId === 'agy-native' || presetId === 'agy-optimized-preview') return undefined
+    return { provider: summarizationProvider, model: summarizationModel }
+  }
   const listeners = ctx && 'on' in ctx ? [
-    ctx.on?.('llm/stream', (options, next) => trackCompactionRoute(options, next, captureSelection(options))),
+    ctx.on?.('llm/stream', (options, next) => {
+      const scoped = resolveScopedCompactionTarget(options)
+      if (scoped) {
+        if (Object.getOwnPropertyDescriptor(options, 'provider')?.writable &&
+            Object.getOwnPropertyDescriptor(options, 'model')?.writable) {
+          scopedCompactionRequests.add(options)
+          options.provider = scoped.provider
+          options.model = scoped.model
+        } else {
+          const llm = ctx && 'llm' in ctx ? ctx.llm : getService('llm')
+          if (typeof llm?.stream === 'function') {
+            const redirected = { ...options, provider: scoped.provider, model: scoped.model }
+            scopedCompactionRequests.add(redirected)
+            return llm.stream(redirected)
+          }
+        }
+      }
+      return trackCompactionRoute(options, next, captureSelection(options))
+    }),
     ctx.on?.('agent/disposed', ({ agent }) => detach(agent.session, agent), { global: true }),
     ctx.on?.('session/disposed', session => detach(session), { global: true }),
   ] : []

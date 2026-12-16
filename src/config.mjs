@@ -26,6 +26,7 @@ export const DEFAULT_APP_DATA_DIR = 'antigravity-cli'
 export const PROGRESSIVE_DISCLOSURE_MODES = Object.freeze(['native', 'fallback'])
 export const FILE_EDIT_BACKENDS = Object.freeze(['pi', 'stock', 'external'])
 export const MCP_CHANNEL_MODES = Object.freeze(['auto', 'unified', 'dual'])
+export const SUMMARIZATION_SCOPES = Object.freeze(['agy-native', 'all'])
 
 export const DEFAULT_CONFIG = Object.freeze({
   defaultPreset: 'agy-native',
@@ -40,6 +41,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     // Set an explicit positive ms value only if you want a hard per-turn deadline.
     turnTimeoutMs: 0,
     idleStopMs: 10 * 60_000,
+    maxConcurrentAuxiliary: 2,
     // 'native': delegate lazy tool disclosure to AGY native MCP lazy loading + call_mcp_tool + read_resource
     //           and use notifications/tools/list_changed for same-PID dynamic tool updates.
     // 'fallback': explicit legacy fallback using DSH discover_tools + filtered eager tools.
@@ -65,6 +67,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     interceptNativeAutoCheckpoint: true,
     summarizationProvider: '',
     summarizationModel: '',
+    summarizationScope: 'agy-native',
     fallbackEnabled: true,
     // Route used to summarize when the AGY replay budget rejects the history.
     // Empty means "the deployment default model", read from the host.
@@ -112,6 +115,7 @@ export function normalizeConfig(raw = {}) {
       ? 0
       : clampInt(rawAcp.turnTimeoutMs, DEFAULT_CONFIG.acp.turnTimeoutMs, 10_000, 86_400_000),
     idleStopMs: clampInt(rawAcp.idleStopMs, DEFAULT_CONFIG.acp.idleStopMs, 1_000, 3_600_000),
+    maxConcurrentAuxiliary: clampInt(rawAcp.maxConcurrentAuxiliary, DEFAULT_CONFIG.acp.maxConcurrentAuxiliary, 1, 16),
     progressiveDisclosure: PROGRESSIVE_DISCLOSURE_MODES.includes(rawAcp.progressiveDisclosure)
       ? rawAcp.progressiveDisclosure
       : DEFAULT_CONFIG.acp.progressiveDisclosure,
@@ -155,6 +159,9 @@ export function normalizeConfig(raw = {}) {
     nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
     summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',
     summarizationModel: summarizeProvider && summarizeModel ? summarizeModel : '',
+    summarizationScope: SUMMARIZATION_SCOPES.includes(rawComp.summarizationScope)
+      ? rawComp.summarizationScope
+      : DEFAULT_CONFIG.compactor.summarizationScope,
     fallbackEnabled: rawComp.fallbackEnabled !== false,
     fallbackProvider: fallbackProvider && fallbackModel ? fallbackProvider : '',
     fallbackModel: fallbackProvider && fallbackModel ? fallbackModel : '',
@@ -176,6 +183,7 @@ export function normalizeConfig(raw = {}) {
     dshPinnedVersion: DSH_PINNED_VERSION,
     defaultPreset,
     enhancements: {
+      useStockDshMode: input.enhancements?.useStockDshMode !== false,
       fileEditBackend: FILE_EDIT_BACKENDS.includes(input.enhancements?.fileEditBackend)
         ? input.enhancements.fileEditBackend : 'pi',
     },

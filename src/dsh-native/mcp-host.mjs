@@ -8,7 +8,7 @@
  *     Native AGY `read_file` stays on AGY side.
  *   - `dsh-standard` / `dsh-ptc` / `dsh-minimal` / `dsh-cordis`:
  *     DSH Native tool surface with Pi `edits[]` (on standard/ptc/cordis; NOT minimal),
- *     no observation tax, and Standard-only `discover_tools` progressive disclosure.
+ *     and Standard-only `discover_tools` progressive disclosure.
  *
  * Windows `optimized` uses the host's DSH PowerShell executor. JSON-RPC 2.0 MCP over stdio
  * (newline-delimited JSON, MCP protocolVersion 2024-11-05 / 2025-03-26).
@@ -93,7 +93,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
     },
     {
       name: 'edit',
-      description: 'Edit a file by replacing exact text. For multiple edits to the same file, pass all replacements in one `edits[]` call (Pi edits[] semantics: exact-then-fuzzy matching, BOM/CRLF preservation, atomic write, zero observation tax).',
+      description: 'Edit a file by replacing exact text. For multiple edits to the same file, pass all replacements in one `edits[]` call (Pi edits[] semantics: exact-then-fuzzy matching, BOM/CRLF preservation, atomic write).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -128,7 +128,7 @@ export function createMcpToolServer({ mode, workspace, permissionMode = process.
     },
     {
       name: 'write',
-      description: 'Create or overwrite a file atomically (zero observation tax).',
+      description: 'Create or overwrite a file atomically.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,

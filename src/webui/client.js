@@ -26,15 +26,21 @@ window.__ModuleLoader__.load({
       modeHelp: 'Fallback preset used when a session does not explicitly select one.',
       channel: 'MCP channel',
       channelHelp: 'Applies to new ACP hosts. auto selects automatically; unified or dual forces a mode.',
+      stockDshMode: 'Use stock DSH mode',
+      stockDshModeHelp: 'Keep stock DSH behavior for all sessions by default. Turn off for Custom Mode to enable AGY-only enhancements (such as Pi batch edit and Standard progressive disclosure); non-AGY sessions always remain stock DSH.',
       piEdit: 'File edit backend',
-      piEditHelp: 'Takes effect on profile reload. External leaves edit to another plugin while keeping stock apply_patch.',
+      piEditHelp: 'Applies to AGY sessions when stock DSH mode is off. External leaves edit to another plugin while keeping stock apply_patch (reload required for external).',
       pi: 'Pi batch edit',
       stock: 'Stock DSH edit',
       external: 'Third-party edit',
       disclosure: 'Standard progressive disclosure',
-      disclosureHelp: 'Defers tool definitions on demand in Standard mode. Applies on the next invocation.',
+      disclosureHelp: 'Defers tool definitions on demand for AGY sessions in Standard mode when stock DSH mode is off. Applies on the next invocation.',
       identity: 'Antigravity default identity',
       provider: 'Summary model',
+      summaryScope: 'Summary model scope',
+      summaryScopeHelp: 'Choose whether the summary model applies only to AGY Native or to all modes (Standard, PTC, Minimal, Creator, and AGY Native).',
+      summaryScopeAgyNative: 'AGY Native only',
+      summaryScopeAll: 'All modes',
       fallbackEnabled: 'Enable compaction fallback',
       fallbackEnabledHelp: 'If the full history exceeds the AGY replay limit, another model can summarize it. Turning this off keeps your selection and stops fallback requests.',
       fallback: 'Compaction fallback model',
@@ -110,15 +116,21 @@ window.__ModuleLoader__.load({
       modeHelp: '会话未显式指定预设时使用的默认回退模式。',
       channel: 'MCP 通道',
       channelHelp: '在新 ACP 宿主生效。auto 自动匹配，unified 或 dual 强制指定通道模式。',
+      stockDshMode: '使用原版 DSH 模式',
+      stockDshModeHelp: '默认所有会话保持原版 DSH 行为。关闭后进入定制模式，仅对 AGY 会话启用 Pi 批量编辑与 Standard 渐进披露等定制优化；非 AGY 会话始终保持原版 DSH。',
       piEdit: '文件编辑后端',
-      piEditHelp: '重载配置后生效。选择第三方时本插件不注册 edit，原生 apply_patch 仍保留。',
+      piEditHelp: '关闭「使用原版 DSH 模式」后仅对 AGY 会话生效。选择第三方时本插件不注册 edit，原生 apply_patch 仍保留（第三方需重载生效）。',
       pi: 'Pi 批量编辑',
       stock: 'DSH 原生 edit',
       external: '第三方 edit',
       disclosure: 'Standard 渐进披露',
-      disclosureHelp: '在 Standard 模式下按需延迟披露工具定义，下次调用生效。',
+      disclosureHelp: '关闭「使用原版 DSH 模式」后，在 Standard 模式的 AGY 会话中按需延迟披露工具定义，下次调用生效。',
       identity: 'Antigravity 默认身份',
       provider: '压缩模型',
+      summaryScope: '压缩模型生效范围',
+      summaryScopeHelp: '选择压缩模型仅对 AGY Native 生效，还是对所有模式（Standard、PTC、Minimal、Creator 与 AGY Native）生效。',
+      summaryScopeAgyNative: '仅 AGY Native',
+      summaryScopeAll: '所有模式',
       fallbackEnabled: '启用压缩回退',
       fallbackEnabledHelp: '整段历史超过 AGY 重放上限时，可由其他模型生成摘要。关闭后保留已选模型，不再发送回退请求。',
       fallback: '压缩回退模型',
@@ -696,6 +708,12 @@ window.__ModuleLoader__.load({
         { id: 'stock', label: t('stock') },
         { id: 'external', label: t('external') },
       ]
+      const summaryScopeOptions = [
+        { id: 'agy-native', label: t('summaryScopeAgyNative') },
+        { id: 'all', label: t('summaryScopeAll') },
+      ]
+      const stockDshMode = effective('enhancements.useStockDshMode') !== false
+      const summaryScope = effective('compactor.summarizationScope') === 'all' ? 'all' : 'agy-native'
 
       const fallbackEnabled = effective('compactor.fallbackEnabled') !== false
       function modelRow(kind) {
@@ -744,6 +762,7 @@ window.__ModuleLoader__.load({
       const modeId = baseId + '-mode'
       const channelId = baseId + '-channel'
       const editId = baseId + '-edit'
+      const summaryScopeId = baseId + '-summary-scope'
 
       return h(
         SettingsForm,
@@ -798,6 +817,16 @@ window.__ModuleLoader__.load({
             }),
           }),
           h(SettingRow, {
+            label: t('stockDshMode'),
+            help: t('stockDshModeHelp'),
+            control: h(Switch, {
+              checked: stockDshMode,
+              disabled,
+              label: t('stockDshMode'),
+              onChange: (v) => change({ 'enhancements.useStockDshMode': v }),
+            }),
+          }),
+          h(SettingRow, {
             label: t('piEdit'),
             labelId: editId + '-label',
             htmlFor: editId,
@@ -808,7 +837,7 @@ window.__ModuleLoader__.load({
               label: t('piEdit'),
               value: effective('enhancements.fileEditBackend') ?? 'pi',
               options: editOptions,
-              disabled,
+              disabled: disabled || stockDshMode,
               pick: (id) => change({ 'enhancements.fileEditBackend': id }),
             }),
           }),
@@ -817,7 +846,7 @@ window.__ModuleLoader__.load({
             help: t('disclosureHelp'),
             control: h(Switch, {
               checked: effective('acp.standardAutoDefer') !== false,
-              disabled,
+              disabled: disabled || stockDshMode,
               label: t('disclosure'),
               onChange: (v) => change({ 'acp.standardAutoDefer': v }),
             }),
@@ -836,6 +865,21 @@ window.__ModuleLoader__.load({
           Section,
           { id: baseId + '-compactor', title: t('sectionCompactor'), first: false },
           modelRow('summarization'),
+          h(SettingRow, {
+            label: t('summaryScope'),
+            labelId: summaryScopeId + '-label',
+            htmlFor: summaryScopeId,
+            help: t('summaryScopeHelp'),
+            control: h(Picker, {
+              id: summaryScopeId,
+              labelId: summaryScopeId + '-label',
+              label: t('summaryScope'),
+              value: summaryScope,
+              options: summaryScopeOptions,
+              disabled,
+              pick: (id) => change({ 'compactor.summarizationScope': id }),
+            }),
+          }),
           h(SettingRow, {
             label: t('fallbackEnabled'),
             help: t('fallbackEnabledHelp'),

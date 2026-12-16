@@ -22,9 +22,9 @@ import { resolveHostShell, withShellTool } from '../src/dsh-native/host-shell.mj
 import { FROZEN_E2_MCP_TOOLS } from '../src/e2/frozen-e2.mjs'
 import { DSH_NATIVE_MODES } from '../src/harness-groups.mjs'
 
-test('bundle disables Web-only harness-dev-context for the AGY route', () => {
+test('bundle keeps harness-dev-context enabled for non-AGY sessions while stripping it at the AGY boundary', () => {
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
-  assert.match(patch, /- id: harness-dev-context\n  disabled: true\n/)
+  assert.doesNotMatch(patch, /- id: harness-dev-context\n  disabled: true\n/)
 })
 
 test('stripDshHarnessIdentity removes ONLY exact leading DeepSeek Harness opener with no replacement', () => {
@@ -56,7 +56,7 @@ test('scoped optimizations preserve upstream mode differences across all 4 DSH N
   const byId = Object.fromEntries(DSH_NATIVE_MODES.map((m) => [m.id, m]))
   assert.equal(byId.standard.optimizations.piEditPort, true)
   assert.equal(byId.standard.optimizations.progressiveToolDisclosure, true)
-  assert.equal(byId.standard.optimizations.removeObservationTax, true)
+  assert.equal('removeObservationTax' in byId.standard.optimizations, false)
 
   assert.equal(byId.ptc.optimizations.piEditPort, true)
   assert.equal(byId.ptc.optimizations.progressiveToolDisclosure, false)

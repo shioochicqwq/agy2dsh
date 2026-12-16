@@ -416,6 +416,23 @@ export class AgyStateStore {
     return this.#db.prepare(`SELECT * FROM resources r WHERE r.owned=1 AND ${UNREFERENCED}`).all().map(descriptor)
   }
 
+  /**
+   * Conservatively report whether a conversation UUID is referenced anywhere in
+   * this store (durable history, active session bindings, live worker leases, or
+   * an in-flight collector claim). Exited worker PIDs are reaped first.
+   */
+  isReferenced(nativeId) {
+    if (!this.#db.isOpen || typeof nativeId !== 'string' || !nativeId) return true
+    this.#write(() => this.#reapExitedProcesses())
+    return Boolean(this.#db.prepare(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM history WHERE nativeId=?)
+      OR EXISTS (SELECT 1 FROM resources r WHERE r.nativeId=? AND (
+        r.collector IS NOT NULL
+        OR EXISTS (SELECT 1 FROM bindings WHERE resource=r.key)
+        OR EXISTS (SELECT 1 FROM leases WHERE resource=r.key)
+      ))`).get(nativeId, nativeId))
+  }
+
   async collect(remove) {
     if (typeof remove !== 'function') throw new TypeError('Expected an AGY resource cleanup function')
     if (this.#closing) return { collected: 0, failed: 0 }

@@ -34,6 +34,7 @@ import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
 import { antigravityIdentityFor, stripStockCodingPersona } from '../dsh-native/agy-identity.mjs'
+import { stripHarnessDevContextFromBlocks, stripHarnessDevContextFromText } from '../dsh-native/prompt-compat.mjs'
 import {
   latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeCommandResult,
   nativeSettledResults, nativeSettledNotice, nativeTaskHandoffMessage, nativeReplayPrompt,
@@ -103,7 +104,8 @@ async function toAcpPromptBlocks(message, attachments, signal) {
     const fallback = extractTextFromUserMessage(message)
     if (fallback) blocks.push({ type: 'text', text: fallback })
   }
-  return blocks
+  const filtered = stripHarnessDevContextFromBlocks(blocks, { role: message?.role ?? 'user' })
+  return filtered.length > 0 ? filtered : blocks
 }
 
 function makeMessageId() {
@@ -209,6 +211,7 @@ export class AgyAcpAgent {
     this.historyIncomplete = saved?.historyIncomplete === true
     this.nativeReferences = saved?.nativeReferences ?? []
     this._cancelTimer = null
+    this._idleTimer = null
 
     const lastSelection = this.session.snapshotEvents?.().findLast((e) => e.type === 'model/selection')?.data ??
       this.session.requestHeader?.()?.config
@@ -385,7 +388,44 @@ export class AgyAcpAgent {
     this._emitAgentEvent?.('agent/status', { agent: this, status })
     if (status === 'idle' && !this.maintenancePromise) {
       this._flushIdleWaiters()
+      this._armIdleStop()
+    } else if (status === 'running') {
+      this._cancelIdleStop()
     }
+  }
+
+  _isIdleForWorkerStop() {
+    return !this.disposed &&
+      Boolean(this.conn) &&
+      this.status === 'idle' &&
+      !this.activeTurnPromise &&
+      !this.maintenancePromise &&
+      this._nextTurn.length === 0 &&
+      this._nextStep.length === 0 &&
+      this.pendingPermissions.size === 0 &&
+      this.pendingQuestions.size === 0 &&
+      this.previewJobs.size === 0 &&
+      !this._nativeHasRunningTasks()
+  }
+
+  _cancelIdleStop() {
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer)
+      this._idleTimer = null
+    }
+  }
+
+  _armIdleStop() {
+    this._cancelIdleStop()
+    const idleMs = this.config?.acp?.idleStopMs
+    if (!Number.isFinite(idleMs) || idleMs <= 0 || !this._isIdleForWorkerStop()) return
+    const timer = setTimeout(() => {
+      if (this._idleTimer === timer) this._idleTimer = null
+      if (!this._isIdleForWorkerStop()) return
+      void this._closeAcp().catch(() => { /* next send() reconnects cleanly */ })
+    }, idleMs)
+    timer.unref?.()
+    this._idleTimer = timer
   }
 
   _flushIdleWaiters() {
@@ -429,6 +469,7 @@ export class AgyAcpAgent {
     if (this.status === 'running' || this.activeTurnPromise || this.maintenancePromise || this.disposed) {
       throw new Error('agy2dsh: agent is busy')
     }
+    this._cancelIdleStop()
     const abort = new AbortController()
     this.activeAbort = abort
     const promise = Promise.resolve().then(() => task(abort.signal)).catch(error => {
@@ -441,7 +482,10 @@ export class AgyAcpAgent {
         this.wakeAfterMaintenance = false
         void this._wakeDriver()
       }
-      if (this.status === 'idle') this._flushIdleWaiters()
+      if (this.status === 'idle') {
+        this._flushIdleWaiters()
+        this._armIdleStop()
+      }
     })
     this.maintenancePromise = promise
     return promise
@@ -742,7 +786,8 @@ export class AgyAcpAgent {
 
   async _loadHistory(conn, params, messages, signal, timeout = 30_000, projection) {
     const context = this._importContext()
-    const history = projection?.prepared ?? await prepareHistory(messages, this._imageResolver(signal), projection)
+    const filterText = (text, role) => stripHarnessDevContextFromText(text, { role })
+    const history = projection?.prepared ?? await prepareHistory(messages, this._imageResolver(signal), { ...projection, filterText })
     signal?.throwIfAborted()
     const receipt = await createImport({ ...context, agent: this.workerAgent }, history, {
       create: () => conn.request('session/new', params, timeout),
@@ -1190,6 +1235,7 @@ export class AgyAcpAgent {
   async _wakeDriver() {
     if (this.maintenancePromise) { this.wakeAfterMaintenance = true; return }
     if (this.activeTurnPromise || this.disposed) return
+    this._cancelIdleStop()
     const p = this._drainLoop()
     this.activeTurnPromise = p
     try {
@@ -1199,6 +1245,8 @@ export class AgyAcpAgent {
       this._setStatus('idle')
       if (!this.disposed && (this._nextTurn.length > 0 || this._nextStep.length > 0)) {
         void this._wakeDriver()
+      } else {
+        this._armIdleStop()
       }
     }
   }
@@ -1698,7 +1746,9 @@ export class AgyAcpAgent {
             // Check every current id and its exact payload. A large result
             // imported on a previous turn cannot trigger another handoff.
             splitHistory = this.session.deriveMessages()
-            prepared = await prepareHistory(splitHistory, this._imageResolver(signal))
+            prepared = await prepareHistory(splitHistory, this._imageResolver(signal), {
+              filterText: (text, role) => stripHarnessDevContextFromText(text, { role }),
+            })
             signal.throwIfAborted()
             if (!owns() || (originalStopped && !gateRetired) || transcriptDigest(this.session.deriveMessages()) !== prepared.digest) {
               throw new Error('AGY history changed while projecting current tool results')
@@ -2117,7 +2167,10 @@ export class AgyAcpAgent {
         if (part.type !== 'text') continue
         let job
         try { job = JSON.parse(part.text) } catch { continue }
-        if (tool === 'job_output' && job?.running === false) this.previewJobs.delete(job.id)
+        if (tool === 'job_output' && job?.running === false) {
+          this.previewJobs.delete(job.id)
+          if (this.status === 'idle') this._armIdleStop()
+        }
         else if (job?.status === 'running' && job.jobId) this.previewJobs.add(job.jobId)
       }
     }
@@ -2636,6 +2689,7 @@ export class AgyAcpAgent {
   async dispose() {
     if (this.disposed) return
     this.disposed = true
+    this._cancelIdleStop()
     this.cancel({ kind: 'disposed' }, { keepInbox: true })
     try {
       await this._closeAcp()

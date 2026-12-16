@@ -793,7 +793,10 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     },
   )
 
-  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, {
+    startTransport,
+    adapterConfig: { enhancements: { useStockDshMode: false } },
+  })
   let disposeStd
   let disposePtc
   try {
@@ -867,7 +870,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     assert.equal(finalText, 'WEB=search:agy-native;3P=lookup:k1')
     assert.deepEqual(executedTools.map((e) => e.name), ['web_search', 'acme_deferred_lookup'])
     assert.equal(adapter.getSessionHost(agent.id).processStarts, 1, 'native progressive disclosure must cause 0 ACP restarts')
-    ctx.provide('agy2dsh', { config: normalizeConfig({ acp: { standardAutoDefer: false } }) })
+    ctx.provide('agy2dsh', { config: normalizeConfig({ enhancements: { useStockDshMode: false }, acp: { standardAutoDefer: false } }) })
     agent.send(mods.createUserMessage({ content: [{ type: 'text', text: 'DISABLE_DEFAULTS' }], source: { kind: 'user' } }), 'next-turn', true)
     await agent.whenIdle()
     assert.ok(observed.advertisedToolsHistory.at(-1).includes('web_search'), 'the settings opt-out makes stock tools eager')
@@ -926,7 +929,7 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
 
   const { ctx, adapter, workDir } = await bootRealDshContext(mods, {
     startTransport,
-    adapterConfig: { acp: { progressiveDisclosure: 'fallback' } },
+    adapterConfig: { enhancements: { useStockDshMode: false }, acp: { progressiveDisclosure: 'fallback' } },
   })
   let disposeAgent
   try {

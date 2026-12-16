@@ -3,11 +3,11 @@ import { installLegacyNativeSource } from './dsh-plugin/legacy-native-source.mjs
 /**
  * agy2dsh — Official DSH 0.3.0-rc.2 plugin entry.
  *
- * Converges Antigravity ACP, DSH 0.3.0-rc.2 Native modes, scoped Pareto
- * improvements (Pi edits[], no observation tax, Standard-only progressive
- * disclosure), frozen Experimental E2, external turn-boundary compactor,
- * OMP-referenced DSH permission presets, and unmodified upstream `dsh-Go`
- * remote compatibility into one installable DSH bundle.
+ * Converges Antigravity ACP, DSH 0.3.0-rc.2 Native modes (stock DSH behavior
+ * by default, with opt-in AGY-scoped Pi edits[] and Standard progressive
+ * disclosure in Custom Mode), frozen Experimental E2, DSH turn-boundary
+ * compaction, OMP-referenced DSH permission presets, and `dsh-Go` remote
+ * compatibility into one installable DSH bundle.
  */
 import { createRequire } from 'node:module'
 import { importHostModule } from './node-runtime.mjs'
@@ -16,9 +16,10 @@ import { createHostActionHandler, HOST_ACTION_PATH } from './webui/host-actions.
 import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
 import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId, isRetiredAgyPresetId, getPresetDescriptor } from './harness-groups.mjs'
+import { buildEditToolDefinition } from './dsh-native/pi-edit-tool.mjs'
 import { isNativeAgyAgent } from './dsh-plugin/agent-factory.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
-import { collectConversations, retainNativeSources, retainReplayHistory, watchSessionDeletion } from './acp/conversation-lifetime.mjs'
+import { collectConversations, retainNativeSources, retainReplayHistory, sweepOwnedOrphanConversations, watchSessionDeletion } from './acp/conversation-lifetime.mjs'
 import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
 import { COMPATIBLE_AGY, prepareRuntime } from './acp/compatible-runtime.mjs'
 import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
@@ -92,6 +93,69 @@ function installPresetRoster(ctx) {
   })
 }
 
+// Overlay Pi batch `edit` strictly inside an agent's own tool scope when:
+//   1) Custom Mode is explicitly enabled (`enhancements.useStockDshMode === false`),
+//   2) `fileEditBackend === 'pi'`,
+//   3) The preset uses `tool-fs` edit (`standard`, `ptc`, `cordis` or legacy aliases), AND
+//   4) The agent's active provider is `antigravity-acp`.
+// Non-AGY sessions and Stock DSH Mode sessions always retain stock DSH `edit`.
+function installAgyCustomEditOverlay(ctx, current) {
+  if (typeof ctx?.on !== 'function') return
+  const overlays = new WeakMap()
+  const liveAgents = new Set()
+  const activeProviderFor = (agent) =>
+    agent?.model?.current?.()?.provider ??
+    agent?.session?.requestHeader?.()?.config?.provider ??
+    agent?.options?.provider
+  const presetSupportsEdit = (agent) => {
+    const listed = ctx.get?.('agentPresets')?.presetForSession?.(agent.session) ?? agent.session?.header?.agentPreset
+    const presetId = typeof listed === 'string' ? listed : listed?.id
+    const desc = presetId ? getPresetDescriptor(presetId) : undefined
+    return desc?.group === 'dsh-native' && desc.dshNativeMode !== 'minimal'
+  }
+  const shouldOverlay = (agent) => {
+    const cfg = current()
+    if (cfg.enhancements.useStockDshMode !== false) return false
+    if (cfg.enhancements.fileEditBackend !== 'pi') return false
+    if (!agent || isNativeAgyAgent(agent)) return false
+    if (!presetSupportsEdit(agent)) return false
+    return activeProviderFor(agent) === AGY_PROVIDER_ID
+  }
+  const detach = (agent) => {
+    const dispose = overlays.get(agent)
+    if (!dispose) return
+    overlays.delete(agent)
+    try { dispose() } catch { /* isolate disposal error */ }
+  }
+  const sync = (agent) => {
+    const tools = typeof agent?.ctx?.get === 'function' ? agent.ctx.get('tools') : undefined
+    if (!tools?.register) return
+    const want = shouldOverlay(agent)
+    const has = overlays.has(agent)
+    if (want && !has) {
+      try {
+        const dispose = tools.register(buildEditToolDefinition(agent.ctx))
+        if (typeof dispose === 'function') overlays.set(agent, dispose)
+      } catch { /* isolate scope conflict */ }
+    } else if (!want && has) {
+      detach(agent)
+    }
+  }
+  const offCreated = ctx.on('agent/created', ({ agent }) => { if (agent) { liveAgents.add(agent); sync(agent) } }, { global: true })
+  const offDisposed = ctx.on('agent/disposed', ({ agent }) => { if (agent) { liveAgents.delete(agent); detach(agent) } }, { global: true })
+  const offEvent = ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'model/selection') return
+    const agent = ctx.get?.('agents')?.get?.(session?.id)
+    if (agent) sync(agent)
+  }, { global: true })
+  const offConfig = ctx.on('loader/volatile-update', () => { for (const agent of liveAgents) sync(agent) })
+  ctx.effect?.(() => () => {
+    offCreated?.(); offDisposed?.(); offEvent?.(); offConfig?.()
+    for (const agent of liveAgents) detach(agent)
+    liveAgents.clear()
+  }, 'agy2dsh.customEditOverlay')
+}
+
 export function apply(ctx, rawConfig = {}) {
   if (typeof ctx?.accessor === 'function' && typeof ctx?.plugin === 'function') {
     ctx.plugin(installPresetRoster)
@@ -109,6 +173,7 @@ export function apply(ctx, rawConfig = {}) {
       await collectConversations(stateStore)
     } finally { stateStore.close() }
   }, 'agy2dsh.stateStore')
+  installAgyCustomEditOverlay(ctx, current)
   ctx?.on?.('session/created', session => {
     // Ordinary rc.2 forks omit parentSession. Their immutable event prefix
     // can still contain replay points hidden by the current surface.
@@ -205,7 +270,19 @@ export function apply(ctx, rawConfig = {}) {
   if (typeof ctx?.inject === 'function') {
     ctx.inject(['connection'], (wire) => {
       const lifecycle = new AbortController()
-      wire.effect(() => () => lifecycle.abort())
+      const runOrphanSweep = () => {
+        const { geminiDir } = current().acp
+        void sweepOwnedOrphanConversations(stateStore, { geminiDir: geminiDir || defaultGeminiDir() }).catch(() => {})
+      }
+      const initialSweep = setTimeout(runOrphanSweep, 30_000)
+      initialSweep.unref?.()
+      const periodicSweep = setInterval(runOrphanSweep, 60 * 60_000)
+      periodicSweep.unref?.()
+      wire.effect(() => () => {
+        clearTimeout(initialSweep)
+        clearInterval(periodicSweep)
+        lifecycle.abort()
+      })
       // Prepare asynchronously on a live host. dump-config and CLI metadata
       // lookups must not download binaries or change a user's AGY files.
       const warm = () => void prepare().catch(error => wire.get('logger')?.warn?.(`agy2dsh: ${error.message}`))

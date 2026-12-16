@@ -80,13 +80,24 @@ test('unsafe origins are not accepted; safe loopback HTTP can be enabled', () =>
 
 test('Pi, stock or external edit mounts never accidentally disable stock apply_patch', () => {
   const upstream = { name: 'tool-fs' }
+  // Stock DSH mode (default) always mounts stock tool-fs with edit:true and applyPatch:true
   for (const name of ['pi','stock','external']) {
     const mounted = []
     const { enhancements } = normalizeConfig({ enhancements: { fileEditBackend: name } })
-    mountProfileFilesystem({plugin: (...args) => mounted.push(args)}, upstream, enhancements.fileEditBackend)
-    assert.deepEqual(mounted[0], [upstream, {edit:name==='stock',applyPatch:true}])
-    assert.deepEqual(profiledFsOptions(name), mounted[0][1])
-    assert.equal(mounted.length, name === 'pi' ? 2 : 1)
-    if (name === 'pi') assert.equal(mounted[1][0].name, 'agy2dsh-pi-edit')
+    assert.equal(enhancements.useStockDshMode, true)
+    mountProfileFilesystem({plugin: (...args) => mounted.push(args)}, upstream, enhancements.fileEditBackend, enhancements)
+    assert.deepEqual(mounted[0], [upstream, {edit:true, applyPatch:true}])
+    assert.deepEqual(profiledFsOptions(name, enhancements), mounted[0][1])
+    assert.equal(mounted.length, 1)
+  }
+  // Custom mode: `pi` keeps stock edit mounted globally (per-agent overlay handles AGY sessions),
+  // while `external` disables stock edit and pins applyPatch:true.
+  for (const name of ['pi','stock','external']) {
+    const mounted = []
+    const { enhancements } = normalizeConfig({ enhancements: { useStockDshMode: false, fileEditBackend: name } })
+    mountProfileFilesystem({plugin: (...args) => mounted.push(args)}, upstream, enhancements.fileEditBackend, enhancements)
+    assert.deepEqual(mounted[0], [upstream, {edit: name !== 'external', applyPatch: true}])
+    assert.deepEqual(profiledFsOptions(name, enhancements), mounted[0][1])
+    assert.equal(mounted.length, 1)
   }
 })

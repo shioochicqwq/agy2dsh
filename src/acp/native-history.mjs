@@ -31,13 +31,18 @@ export function projectionDigest(digest, projection) {
   return sha256(stableStringify({ digest, projection }))
 }
 
-function callData(block) {
+function mapToolName(name, prefix) {
+  if (!prefix) return name
+  return name.startsWith(prefix) ? name : `${prefix}${name}`
+}
+
+function callData(block, toolNamePrefix) {
   const { id, name, arguments: json } = block
   check(typeof id === 'string' && id.trim() && typeof name === 'string' && name.trim(), 'missing tool ID or name')
   let args
   try { args = JSON.parse(json) } catch { throw new Error('Invalid retained tool arguments') }
   check(typeof json === 'string' && args && typeof args === 'object' && !Array.isArray(args), 'tool arguments must be a JSON object')
-  return { id, name, json, args }
+  return { id, name: mapToolName(name, toolNamePrefix), rawName: name, json, args }
 }
 
 // Map one logical body to its physical rows. Retain hashes, never duplicate
@@ -126,7 +131,7 @@ function physicalHistory(logical, messages, promptParts, promptMessage) {
 }
 
 /** Prepare and validate the whole retained surface before touching a worker. */
-export async function prepareHistory(messages, resolveImage, { promptParts, promptMessage, promptRole = 'user' } = {}) {
+export async function prepareHistory(messages, resolveImage, { promptParts, promptMessage, promptRole = 'user', toolNamePrefix, filterText } = {}) {
   const logical = []
   const pending = new Map()
   const seen = new Set()
@@ -144,7 +149,7 @@ export async function prepareHistory(messages, resolveImage, { promptParts, prom
     for (const part of parts) {
       // Provider-private thoughts and signatures don't belong on another route.
       if (role === 'assistant' && part?.type === 'reasoning') continue
-      if (role === 'assistant' && part?.type === 'tool-call') calls.push(callData(part))
+      if (role === 'assistant' && part?.type === 'tool-call') calls.push(callData(part, toolNamePrefix))
       else {
         check((part?.type === 'text' && typeof part.text === 'string') ||
           (role !== 'assistant' && ['image', 'tool-addition', 'tool-removal'].includes(part?.type)),
@@ -155,13 +160,17 @@ export async function prepareHistory(messages, resolveImage, { promptParts, prom
     const blocks = await toAcpContentBlocks(data, resolveImage)
     const images = blocks.filter(p => p.type === 'image')
     for (const image of images) checkImageBlock(image)
-    const text = blocks.filter(p => p.type === 'text').map(p => p.text).join('')
+    const rawText = blocks.filter(p => p.type === 'text').map(p => p.text).join('')
+    const filteredText = typeof filterText === 'function' && ['user', 'developer', 'system'].includes(role)
+      ? filterText(rawText, role)
+      : rawText
+    const text = filteredText || (rawText && !images.length && !calls.length && role !== 'tool' ? '[Context omitted]' : '')
     if (role === 'assistant' && !text && !calls.length && parts.some(p => p.type === 'reasoning')) continue
     check(text || calls.length || images.length || role === 'tool', `empty ${role} message`)
     if (role === 'tool') {
       const id = message.toolCallId ?? message.source?.callId
       const call = pending.get(id)
-      check(call && (!message.toolName || message.toolName === call.name) &&
+      check(call && (!message.toolName || message.toolName === call.rawName || message.toolName === call.name) &&
         (!message.source?.callId || message.source.callId === id), 'unmatched tool result')
       pending.delete(id)
       check(!message.isError || (text && !images.length), 'tool errors require a text result without images')

@@ -220,7 +220,7 @@ test('settings page keeps bilingual parity, uses tooltips instead of inline pros
   const rowByLabel = Object.fromEntries(rows.map((r) => [r.props.label, r.props]))
   assert.equal(rowByLabel.provider.help, undefined)
   assert.equal(rowByLabel.identity.help, undefined)
-  for (const explained of ['mode', 'channel', 'piEdit', 'disclosure', 'fallbackEnabled', 'fallback', 'nativeCheckpoint']) {
+  for (const explained of ['mode', 'channel', 'stockDshMode', 'piEdit', 'disclosure', 'summaryScope', 'fallbackEnabled', 'fallback', 'nativeCheckpoint']) {
     assert.ok(typeof rowByLabel[explained].help === 'string' && rowByLabel[explained].help.length > 0, explained)
   }
 
@@ -264,4 +264,30 @@ test('host diagnostics keep the installed CLI, worker, cached login, listing and
   assert.deepEqual(values, ['1.5.31', 'runtime.ready · 1.5.28', 'auth.authenticated', 'catalog.fallback · 3 · model.empty',
     'measured 1 · estimated 2 · model.unknown 0', 'model.quota', 'unknown'])
   dispose()
+})
+
+test('stock DSH mode defaults on, gates AGY-only customization controls, and stages summary scope', async () => {
+  const value = { enhancements: {}, compactor: {} }
+  const env = loadClient({ value })
+  const control = (label) => findAll(env.render(), n => n.props?.label === label && (n.props.pick || n.type === 'Switch'))[0].props
+  assert.equal(control('stockDshMode').checked, true)
+  assert.equal(control('piEdit').disabled, true)
+  assert.equal(control('disclosure').disabled, true)
+  assert.equal(control('summaryScope').value, 'agy-native')
+
+  control('stockDshMode').onChange(false)
+  assert.equal(control('stockDshMode').checked, false)
+  assert.equal(control('piEdit').disabled, false)
+  assert.equal(control('disclosure').disabled, false)
+  control('summaryScope').pick('all')
+  assert.equal(control('summaryScope').value, 'all')
+
+  await env.render().props.onSave()
+  assert.deepEqual(JSON.parse(JSON.stringify(env.ops)), [[
+    [
+      { op: 'set', path: ['enhancements', 'useStockDshMode'], value: false },
+      { op: 'set', path: ['compactor', 'summarizationScope'], value: 'all' },
+    ],
+    11,
+  ]])
 })

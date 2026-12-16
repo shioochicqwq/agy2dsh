@@ -20,6 +20,11 @@
 import { randomUUID } from 'node:crypto'
 import { AGY2DSH_VERSION } from '../version.mjs'
 import { withAgyIdentity } from '../dsh-native/agy-identity.mjs'
+import {
+  stripHarnessDevContext,
+  stripHarnessDevContextFromBlocks,
+  stripHarnessDevContextFromText,
+} from '../dsh-native/prompt-compat.mjs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -47,6 +52,8 @@ import {
 } from './conversation-store.mjs'
 import { collectConversations, retainReplayHistory } from './conversation-lifetime.mjs'
 import { checkStepBudget, prepareHistory, supportsImport } from './native-history.mjs'
+import { readNativeBoundary } from './native-sources.mjs'
+import { estimateContent } from '../dsh-plugin/retention.mjs'
 import { projectPrompt, promptText } from './prompt-projection.mjs'
 import { stepByteLimit } from './step-chunks.mjs'
 import { McpBridge, mcpSchemaResourceUri } from './mcp-bridge.mjs'
@@ -55,6 +62,7 @@ import {
   inputBlocks,
   lateToolResultPrompt,
   ledgerEntries,
+  MCP_INLINE_TEXT_BYTES,
   planCompactionHandoff,
   planTurn,
   projectionBoundary,
@@ -740,6 +748,7 @@ class DshStepEmitter {
       const reportedTotal = Number(turnUsage.totalTokens ?? turnUsage.total_tokens ?? 0) || 0
       let inputTokens = rawInput
       if (
+        !turnUsage.preSplit &&
         cacheReadTokens > 0 &&
         rawInput >= cacheReadTokens &&
         reportedTotal > 0 &&
@@ -854,6 +863,8 @@ export class AgyBridgeHost {
   #idleStop = undefined
   #contextTokens = 0
   #contextWindow = undefined
+  #localMaxContextTokens = undefined
+  #deferredSqliteRebuild = false
   #held = undefined
   #announced = new Map()
   #announcementWaiters = new Set()
@@ -884,6 +895,7 @@ export class AgyBridgeHost {
     idleStopMs = IDLE_STOP_MS,
     schedule = scheduleTimer,
     readCheckpoint = readConversationCheckpoint,
+    readBoundary = readNativeBoundary,
     forkStore = forkConversation,
     deleteStore = deleteConversation,
   } = {}) {
@@ -910,6 +922,7 @@ export class AgyBridgeHost {
       idleStopMs,
       schedule,
       readCheckpoint,
+      readBoundary,
       forkStore,
       deleteStore,
     }
@@ -950,6 +963,60 @@ export class AgyBridgeHost {
     return this.#contextWindow
   }
 
+  get localMaxContextTokens() {
+    return this.#localMaxContextTokens
+  }
+
+  #bridgeToolNamePrefix() {
+    return this.#process?.mcpChannelMode === 'dual'
+      ? 'mcp_ide-tools_'
+      : `mcp_${UNIFIED_MCP_SERVER_NAME}_`
+  }
+
+  #inspectBoundary(conversationId) {
+    if (!conversationId || typeof this.#options.readBoundary !== 'function') return undefined
+    try {
+      const boundary = this.#options.readBoundary({ ...this.#profile(), nativeId: conversationId })
+      if (Number.isSafeInteger(boundary?.maxContextTokens) && boundary.maxContextTokens > 0) {
+        this.#localMaxContextTokens = boundary.maxContextTokens
+      }
+      return boundary
+    } catch {
+      return undefined
+    }
+  }
+
+  #initialGeneration(conversationId) {
+    const boundary = this.#inspectBoundary(conversationId)
+    return Number.isSafeInteger(boundary?.generation) ? boundary.generation : -1
+  }
+
+  #resolveStepUsage(conversationId, { responseUsage, hadToolCalls = false, final = false } = {}) {
+    const boundary = this.#inspectBoundary(conversationId)
+    const prevGen = this.#conversation?.id === conversationId
+      ? (this.#conversation.lastGeneration ?? -1)
+      : -1
+    if (boundary && Number.isSafeInteger(boundary.generation) && boundary.generation > prevGen && boundary.usage) {
+      if (this.#conversation?.id === conversationId) {
+        this.#conversation.lastGeneration = boundary.generation
+      }
+      return {
+        contextTokens: this.#contextTokens,
+        turnUsage: {
+          preSplit: true,
+          inputTokens: boundary.usage.input,
+          outputTokens: boundary.usage.output,
+          cachedReadTokens: boundary.usage.cacheRead,
+          totalTokens: boundary.usage.total,
+        },
+      }
+    }
+    if (final && responseUsage && (!hadToolCalls || !(this.#contextTokens > 0))) {
+      return { contextTokens: this.#contextTokens, turnUsage: responseUsage }
+    }
+    return { contextTokens: this.#contextTokens, turnUsage: undefined }
+  }
+
   /** Stream one DSH `LlmAdapter.stream(options)` step as canonical `StreamChunk`s. */
   stream(options, { cwd = process.cwd(), resolveImage, handoff } = {}) {
     const queue = createAsyncQueue()
@@ -977,7 +1044,9 @@ export class AgyBridgeHost {
     // not prove that its effective serialized prefix matches this selection.
     const selection = planCompactionHandoff(options)
     const { system: composed, messages } = splitSystemAndConversation(selection ?? options)
-    const system = withAgyIdentity(composed, {
+    // Unconditionally strip Web-only `@deepseek-ai/dsh-harness-dev-context` at the AGY request boundary.
+    const sanitizedSystem = stripHarnessDevContext(composed)
+    const system = withAgyIdentity(sanitizedSystem, {
       provider: options.provider,
       model: options.model,
       enabled: !selection && options.agyIdentity === true,
@@ -1078,6 +1147,9 @@ export class AgyBridgeHost {
       let effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
       let systemKey = effectiveSystem
 
+      // Dynamically observe local serializer budget from SQLite (never hardcode 256K/512K).
+      const liveBoundary = this.#conversation?.id ? this.#inspectBoundary(this.#conversation.id) : undefined
+
       let plan = selection?.plan ?? (this.#contextDirty ? { kind: 'fresh', replay: messages } : planTurn(messages, this.#ledger))
       const parkedTurnMoves =
         this.#pending?.state !== 'detached' &&
@@ -1094,7 +1166,35 @@ export class AgyBridgeHost {
         plan = planTurn(messages, undefined)
       }
 
+      if (!selection && Number.isSafeInteger(this.#localMaxContextTokens) && this.#localMaxContextTokens > 0) {
+        const localBudget = this.#localMaxContextTokens
+        const overheadTokens = liveBoundary?.overheadTokens ??
+          Math.ceil(((liveBoundary?.systemBytes ?? Buffer.byteLength(effectiveSystem, 'utf8')) + (liveBoundary?.toolBytes ?? 0)) / 4)
+        if (plan.kind === 'resume' && liveBoundary) {
+          const liveUsed = Math.max(liveBoundary.usage?.total ?? 0, liveBoundary.estimatedTokensUsed ?? 0)
+          const deltaTokens = estimateContent([...(plan.toolResult ? [plan.toolResult] : []), ...plan.input])
+          if (liveBoundary.classification === 'unexpected' || liveUsed + deltaTokens >= localBudget) {
+            if (!(plan.toolResult && this.#pending?.state === 'parked' && this.#queued.length > 0)) {
+              plan = { kind: 'fresh', replay: messages }
+            }
+          }
+        }
+        if (plan.kind === 'fresh') {
+          const freshEstimate = estimateContent(messages) + overheadTokens
+          if (freshEstimate >= localBudget) {
+            throw Object.assign(
+              new Error(`AGY local context budget (${localBudget} tokens) exceeded (~${freshEstimate} tokens); compact before retrying.`),
+              { code: 'AGY_PREFIX_TRIM' },
+            )
+          }
+        }
+      }
+
       let replay, history, resumedInput, resultBlocks
+      const filterOutboundBlocks = (blocks, role) => {
+        const cleaned = stripHarnessDevContextFromBlocks(blocks, { role })
+        return cleaned.length > 0 ? cleaned : (blocks.length > 0 ? [{ type: 'text', text: '[Context omitted]' }] : blocks)
+      }
       const prepare = async () => {
         if (this.#process?.canImport && plan.kind === 'resume') {
           // Never split a live MCP response into multiple executions. Import
@@ -1103,15 +1203,32 @@ export class AgyBridgeHost {
           const result = plan.toolResult
           if (result) resultBlocks = await this.#setup(toAcpContentBlocks(result.content, resolveImage))
           const tail = await this.#setup(Promise.all(plan.input.map(async m =>
-            projectPrompt(await toAcpContentBlocks(m.content, resolveImage), m.id, 0, m.role))))
-          const oversized = result && Buffer.byteLength(promptText(resultBlocks)) > stepByteLimit('tool')
+            projectPrompt(filterOutboundBlocks(await toAcpContentBlocks(m.content, resolveImage), m.role), m.id, 0, m.role))))
+          const resultTextBytes = result
+            ? resultBlocks.filter(b => b.type === 'text').reduce((sum, b) => sum + Buffer.byteLength(b.text, 'utf8'), 0)
+            : 0
+          const hasResultImages = Boolean(result && resultBlocks.some(b => b.type === 'image'))
+          // Route >8 KiB (and image) tool results directly through SQLite history instead of
+          // injecting `<tool_result>` into `<USER_REQUEST>` via steering.
+          const oversized = Boolean(result && (resultTextBytes > MCP_INLINE_TEXT_BYTES || hasResultImages))
           const budget = stepByteLimit('user')
           // A detached result may arrive with a larger envelope than a live
           // reply. Use the actual envelope rather than a guessed allowance.
           const late = result && !oversized ? await lateToolResultPrompt(result, { allMessages: messages, resultBlocks }) : []
           const prompts = tail.map(item => item.prompt)
-          if (oversized || plan.input.length > 1 || tail[0]?.promptParts || Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget) {
-            plan = { kind: 'fresh', replay: messages }
+          const needsRebuild = this.#deferredSqliteRebuild || oversized || plan.input.length > 1 ||
+            Boolean(tail[0]?.promptParts) || Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget
+          if (needsRebuild) {
+            if (result && this.#pending?.state === 'parked' && this.#queued.length > 0) {
+              // Preserve every queued parallel sibling tool call in this batch:
+              // drain siblings to DSH first, then rebuild SQLite once the batch finishes.
+              this.#deferredSqliteRebuild = true
+              resumedInput = []
+              plan = { ...plan, deferRebuildForSiblings: true }
+            } else {
+              this.#deferredSqliteRebuild = false
+              plan = { kind: 'fresh', replay: messages }
+            }
           } else resumedInput = prompts
         }
         if (selection && !this.#process?.canImport) {
@@ -1127,7 +1244,10 @@ export class AgyBridgeHost {
         }
         if (plan.kind === 'resume') return
         if (!this.#process?.canImport) {
-          replay = await this.#setup(replayPrompt(plan.replay, { allMessages: messages, resolveImage }))
+          replay = filterOutboundBlocks(
+            await this.#setup(replayPrompt(plan.replay, { allMessages: messages, resolveImage })),
+            'user',
+          )
           return
         }
         // A checkpoint before a tool result or a foreign provider's reply
@@ -1142,7 +1262,11 @@ export class AgyBridgeHost {
           ? { history: plan.replay, input: [{ role: 'user', content: 'Summarize the selected history following the supplied instructions. Do not execute tools.' }] }
           : projectionBoundary(plan.replay)
         const input = split.input[0]
-        const projection = projectPrompt(await this.#setup(toAcpContentBlocks(input.content, resolveImage)), input.id, 0, input.role)
+        const inputContentBlocks = filterOutboundBlocks(
+          await this.#setup(toAcpContentBlocks(input.content, resolveImage)),
+          input.role,
+        )
+        const projection = projectPrompt(inputContentBlocks, input.id, 0, input.role)
         if (projection.promptParts && plan.kind === 'restore') {
           // A checkpoint fork is a completed conversation. Never append an
           // ungenerated prefix to it. Rebuild from the authoritative surface.
@@ -1152,6 +1276,8 @@ export class AgyBridgeHost {
         if (split.history.length || projection.promptParts) {
           history = await this.#setup(prepareHistory(split.history, resolveImage, {
             promptParts: projection.promptParts, promptRole: input.role, promptMessage: input,
+            toolNamePrefix: this.#bridgeToolNamePrefix(),
+            filterText: (text, role) => stripHarnessDevContextFromText(text, { role }),
           }))
         }
         replay = projection.prompt
@@ -1263,6 +1389,7 @@ export class AgyBridgeHost {
           await this.#setup(this.#unloadConversation())
           this.#conversation = candidate
           this.#contextTokens = 0
+          this.#deferredSqliteRebuild = false
         } catch (error) {
           this.#conversation = previous
           try {
@@ -1308,8 +1435,10 @@ export class AgyBridgeHost {
           throw err
         }
         await this.#setup(this.#unloadConversation())
+        candidate.lastGeneration = this.#initialGeneration(sid)
         this.#conversation = candidate
         this.#contextTokens = 0
+        this.#deferredSqliteRebuild = false
       } else {
         await this.#setup(this.#configure(options.model, options.reasoningEffort))
       }
@@ -1320,6 +1449,20 @@ export class AgyBridgeHost {
         if (pending?.drain) await this.#setup(pending.drain)
         const detached = plan.toolResult && pending?.state === 'detached'
         pending?.expiry.cancel()
+        if (plan.deferRebuildForSiblings) {
+          step.controller.signal.throwIfAborted()
+          if (this.#pending !== pending || !pending || pending.state !== 'parked') {
+            throw new Error('Antigravity CLI tool continuation was interrupted')
+          }
+          this.#releasePending()?.settle({
+            content: [{ type: 'text', text: '[Tool result deferred to SQLite history rebuild after parallel batch completes]' }],
+            isError: Boolean(plan.toolResult?.isError),
+          })
+          const sibling = this.#queued.shift()
+          if (sibling) this.#park(sibling, step)
+          await step.done.promise
+          return
+        }
         // Image resolution may outlive cancellation. Race only the read, never
         // the side effect that dispatches the continuation or settles MCP.
         const resultOptions = { allMessages: messages, resolveImage, resultBlocks }
@@ -1328,7 +1471,7 @@ export class AgyBridgeHost {
           step.interrupted.promise,
         ]) : undefined
         const tailBlocks = resumedInput ?? await Promise.race([
-          Promise.all(plan.input.map(m => inputBlocks(m, resolveImage))), step.interrupted.promise,
+          Promise.all(plan.input.map(async m => filterOutboundBlocks(await inputBlocks(m, resolveImage), m.role))), step.interrupted.promise,
         ])
         step.controller.signal.throwIfAborted()
         if (detached) {
@@ -1606,6 +1749,7 @@ export class AgyBridgeHost {
   #stopProcess() {
     const agy = this.#process
     this.#process = undefined
+    this.#deferredSqliteRebuild = false
     if (this.#turn || this.#pending) this.#ledger = undefined
     this.#turn?.stopped.reject(new Error('Antigravity CLI turn stopped'))
     this.#turn = undefined
@@ -1662,10 +1806,12 @@ export class AgyBridgeHost {
         loaded: true,
         agyModels: modelValuesFromConfig(loaded?.configOptions),
         defaultEffort: thoughtLevelFromConfig(loaded?.configOptions),
+        lastGeneration: this.#initialGeneration(id),
       }
       if (stage) return candidate
       this.#conversation = candidate
       this.#contextTokens = 0
+      this.#deferredSqliteRebuild = false
     } finally {
       if (this.#loading === loading) this.#loading = undefined
     }
@@ -1716,6 +1862,7 @@ export class AgyBridgeHost {
       response: deferred(),
       stopped: deferred(),
       cancelling: false,
+      hadToolCalls: false,
     }
     this.#held = undefined
     this.#turn = turn
@@ -1794,6 +1941,7 @@ export class AgyBridgeHost {
 
   async #abandonTurn() {
     this.#ledger = undefined
+    this.#deferredSqliteRebuild = false
     this.#pending?.expiry.cancel()
     try {
       if (this.#pending?.drain) await this.#pending.drain
@@ -1890,14 +2038,16 @@ export class AgyBridgeHost {
   #park(pending, step) {
     const conversationId = this.#conversation?.id
     if (!conversationId) throw new Error('Antigravity CLI conversation is unavailable')
+    if (this.#turn) this.#turn.hadToolCalls = true
     this.#pending = pending
     this.#releaseHeld(step.emitter)
     step.emitter.toolCall(pending.call)
-    step.emitter.usage(this.#contextTokens)
+    const stepUsage = this.#resolveStepUsage(conversationId, { hadToolCalls: true, final: false })
+    step.emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
     const assistantMsg = step.emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
-    const checkpoint = this.#recordCheckpoint(conversationId, digest, step)
+    const checkpoint = this.#deferredSqliteRebuild ? undefined : this.#recordCheckpoint(conversationId, digest, step)
     const payload = { type: 'antigravityCli', conversationId, digest, ...(checkpoint ? { checkpoint } : {}) }
     if (!this.#retainReply(step, conversationId)) return
     step.emitter.finish('tool-calls', payload)
@@ -2051,7 +2201,10 @@ export class AgyBridgeHost {
     const apiError = response?.stopReason === 'end_turn' && this.#held?.kind === 'text' && finalApiError(this.#held.text)
     if (apiError) {
       this.#held = undefined
-      emitter.usage(this.#contextTokens, response?.usage)
+      const stepUsage = this.#resolveStepUsage(turn.conversationId, {
+        responseUsage: response?.usage, hadToolCalls: Boolean(turn.hadToolCalls), final: true,
+      })
+      emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
       this.#fail(apiError)
       return
     }
@@ -2070,7 +2223,10 @@ export class AgyBridgeHost {
       return
     }
 
-    emitter.usage(this.#contextTokens, response?.usage)
+    const stepUsage = this.#resolveStepUsage(turn.conversationId, {
+      responseUsage: response?.usage, hadToolCalls: Boolean(turn.hadToolCalls), final: true,
+    })
+    emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
     const assistantMsg = emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)

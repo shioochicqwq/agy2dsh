@@ -5,13 +5,17 @@ export function settingsSchema(z) {
   const vol = (x) => x.volatile()
   const str = () => vol(z.string())
   return z.object({
-    enhancements: z.object({fileEditBackend:vol(z.union(['pi','stock','external'].map(x=>z.const(x))).default('pi'))}),
+    enhancements: z.object({
+      useStockDshMode: vol(z.boolean().default(true)),
+      fileEditBackend: vol(z.union(['pi','stock','external'].map(x=>z.const(x))).default('pi')),
+    }),
     defaultPreset: vol(z.string().default('agy-native')),
     acp: z.object({standardAutoDefer:vol(z.boolean().default(true)), mcpChannelMode:vol(z.union(['auto','unified','dual'].map(x=>z.const(x))).default('auto'))}),
     prompt:z.object({identity:z.object({enabled:vol(z.boolean().default(true))})}),
     compactor: z.object({
       summarizationProvider: str(),
       summarizationModel: str(),
+      summarizationScope: vol(z.union(['agy-native', 'all'].map(x => z.const(x))).default('agy-native')),
       fallbackEnabled: vol(z.boolean().default(true)),
       fallbackProvider: str(),
       fallbackModel: str(),

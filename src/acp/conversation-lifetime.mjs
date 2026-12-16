@@ -1,9 +1,130 @@
-import { lstatSync, realpathSync, statSync } from 'node:fs'
-import { lstat } from 'node:fs/promises'
-import { dirname, isAbsolute } from 'node:path'
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { lstat, readdir } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { DEFAULT_APP_DATA_DIR } from './agy-auth.mjs'
 import { inspectNativeBackgroundTasks } from './agy-protocol-adapter.mjs'
 import { conversationStorePath, deleteConversation } from './conversation-store.mjs'
+import { DSH_APP_DATA } from './dsh-generation.mjs'
+import { IMPORT_SCHEMA } from './native-history.mjs'
+import { one } from './protobuf.mjs'
 import { extractAgyReplayPayload } from './reconcile.mjs'
+
+const UUID_DB_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.db$/i
+const OWNED_AGENT_NAME_RE = /^(?:agy2dsh-|agy-optimized-)/
+const DEFAULT_ORPHAN_GRACE_MS = 15 * 60_000
+
+function hasImportedCheckpointMarker(dbFile) {
+  try {
+    const firstLine = readFileSync(`${dbFile}.checkpoints`, 'utf8').split('\n', 1)[0]
+    if (!firstLine) return false
+    const parsed = JSON.parse(firstLine)
+    return parsed?.schema === IMPORT_SCHEMA || parsed?.kind === 'imported'
+  } catch {
+    return false
+  }
+}
+
+function readAgentNameFromDb(dbFile) {
+  let db
+  try {
+    db = new DatabaseSync(dbFile, { readOnly: true, timeout: 1_000 })
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;')
+    const row = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main'").get()
+    if (!row?.data) return ''
+    const definition = one(row.data, 4, 2, Buffer.alloc(0))
+    return one(definition, 1, 2, '').toString()
+  } catch {
+    return ''
+  } finally {
+    try { db?.close() } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Safely reclaim orphan `.db` conversation stores that are *provably* owned by
+ * `agy2dsh`:
+ *   - located under `DSH_APP_DATA` (`agy2dsh/dsh-provider`), OR
+ *   - carries an `agy2dsh` import `.checkpoints` receipt (`agy-1.5.28/steps-2`), OR
+ *   - `trajectory_metadata_blob` agent matches `agy2dsh-*` / `agy-optimized-*`.
+ *
+ * Never touches untracked native AGY conversations (empty agent `""` or user agents),
+ * anything referenced by `stateStore` (history/bindings/leases/active collector),
+ * anything with running/stopping native background tasks, or files within `graceMs`.
+ */
+export async function sweepOwnedOrphanConversations(
+  store,
+  {
+    geminiDir,
+    appDataDirs = [DEFAULT_APP_DATA_DIR, DSH_APP_DATA],
+    graceMs = DEFAULT_ORPHAN_GRACE_MS,
+    now = Date.now(),
+    remove = deleteConversation,
+  } = {},
+) {
+  if (!store || typeof store.isReferenced !== 'function' || !geminiDir) {
+    return { scanned: 0, collected: 0, skipped: 0 }
+  }
+  let scanned = 0
+  let collected = 0
+  let skipped = 0
+  for (const appDataDir of appDataDirs) {
+    const dir = join(geminiDir, appDataDir, 'conversations')
+    let entries
+    try {
+      entries = await readdir(dir)
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const match = UUID_DB_RE.exec(entry)
+      if (!match) continue
+      const nativeId = match[1]
+      scanned++
+      const dbFile = join(dir, entry)
+      let info
+      try {
+        info = await lstat(dbFile)
+      } catch {
+        skipped++
+        continue
+      }
+      if (!info.isFile() || (graceMs > 0 && now - info.mtimeMs < graceMs)) {
+        skipped++
+        continue
+      }
+      if (store.isReferenced(nativeId)) {
+        skipped++
+        continue
+      }
+      const ownedByPath = appDataDir === DSH_APP_DATA
+      const ownedByReceipt = !ownedByPath && hasImportedCheckpointMarker(dbFile)
+      const agentName = (!ownedByPath && !ownedByReceipt) ? readAgentNameFromDb(dbFile) : ''
+      const ownedByAgent = OWNED_AGENT_NAME_RE.test(agentName)
+      if (!ownedByPath && !ownedByReceipt && !ownedByAgent) {
+        skipped++
+        continue
+      }
+      const jobs = inspectNativeBackgroundTasks(nativeId, { geminiDir, appDataDir, strict: true })
+      if (jobs.some(task => task.status === 'running' || task.status === 'stopping')) {
+        skipped++
+        continue
+      }
+      // Re-check store reference immediately before deletion to narrow races.
+      if (store.isReferenced(nativeId)) {
+        skipped++
+        continue
+      }
+      try {
+        if (await remove(geminiDir, nativeId, appDataDir) !== false) collected++
+        else skipped++
+      } catch {
+        skipped++
+      }
+    }
+  }
+  return { scanned, collected, skipped }
+}
 
 /** Only the store may authorize deletion. A detached worker can leave native jobs running. */
 export async function collectConversations(store, remove = deleteConversation) {
