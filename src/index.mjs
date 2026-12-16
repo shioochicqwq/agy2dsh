@@ -15,7 +15,8 @@ import { AGY2DSH_VERSION } from './version.mjs'
 import { createHostActionHandler, HOST_ACTION_PATH } from './webui/host-actions.mjs'
 import { readSettings, settingsSchema } from './webui/schema.mjs'
 import { normalizeConfig, resolveEffectiveSessionPolicy, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
-import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId, isRetiredAgyPresetId } from './harness-groups.mjs'
+import { HARNESS_GROUPS, DSH_NATIVE_MODES, ALL_PRESETS, newSessionPresetId, parsePresetId, isAgyManagedPresetId, isRetiredAgyPresetId, getPresetDescriptor } from './harness-groups.mjs'
+import { isNativeAgyAgent } from './dsh-plugin/agent-factory.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
 import { collectConversations, retainNativeSources, retainReplayHistory, watchSessionDeletion } from './acp/conversation-lifetime.mjs'
 import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
@@ -42,6 +43,13 @@ async function rejectRetiredPreset(agentPreset) {
   const { RemoteError } = await importHostModule('@deepseek-ai/dsh-typert-protocol')
   const reason = `Preset "${agentPreset}" is available for existing sessions only. Choose AGY Native for a new session.`
   throw new RemoteError('agent-preset/invalid', reason, { agentPreset, reason })
+}
+
+async function rejectAgentLoopSwitch(agentPreset, agent) {
+  const { RemoteError } = await importHostModule('@deepseek-ai/dsh-typert-protocol')
+  throw new RemoteError('agent-preset/locked',
+    'AGY Native and DSH presets use different agent loops. Set the target preset as the default for new tasks in Settings, then start a new session.',
+    { sessionId: agent?.id, agentPreset, reason: 'agent-loop-requires-new-session' })
 }
 
 // rc.2's Remote list adds isDefault to this.list(). Mobile Remote and RCM
@@ -71,9 +79,15 @@ function installPresetRoster(ctx) {
   ctx.accessor('agentPresets.select', {
     get(registry) {
       const select = Reflect.get(Object.getPrototypeOf(registry), 'select', registry)
-      return (agent, id) => isRetiredAgyPresetId(id) && registry.presetForSession(agent.session) !== id
-        ? rejectRetiredPreset(id)
-        : select.call(registry, agent, id)
+      return (agent, id) => {
+        if (isRetiredAgyPresetId(id) && registry.presetForSession(agent.session) !== id) return rejectRetiredPreset(id)
+        const group = getPresetDescriptor(id)?.group
+        const wantsNativeAgent = group === 'agy-native' || group === 'agy-optimized'
+        if (isNativeAgyAgent(agent) !== wantsNativeAgent) {
+          return rejectAgentLoopSwitch(id, agent)
+        }
+        return select.call(registry, agent, id)
+      }
     },
   })
 }

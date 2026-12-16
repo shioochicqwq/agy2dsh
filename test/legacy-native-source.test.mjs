@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { installLegacyNativeSource, legacyNativeView } from '../src/dsh-plugin/legacy-native-source.mjs'
+import { installLegacyNativeSource, legacyNativeView, normalizeLegacyUsageEvents } from '../src/dsh-plugin/legacy-native-source.mjs'
 
 const id = 'legacy-bound'
 const route = { provider: 'antigravity-acp', model: 'gemini-3.1-pro' }
@@ -65,4 +65,41 @@ test('recovery requires the pinned refusal and native binding, preserves revisio
   failure = refusal
   assert.match((await open()).bytes.toString(), /"kind":"model"/)
   assert.equal(calls, 4)
+})
+
+test('legacy nested ACP usage is normalized in memory without changing stored events', () => {
+  const nested = {
+    messageUsage: { inputTokens: 10273, outputTokens: 32, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 25 },
+    turnUsage: { uncachedInputTokens: 10273, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 32, reasoningTokens: 25, totalTokens: 10305 },
+    promptTokens: 10273,
+  }
+  const event = {
+    seq: 10, type: 'assistant/message', data: {
+      turn: 1, step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      stream: [{ type: 'chunk', chunk: { type: 'usage', usage: nested } }],
+      usage: nested,
+    },
+  }
+  const events = [event]
+  const normalized = normalizeLegacyUsageEvents(events)
+  assert.notEqual(normalized, events)
+  const usage = normalized[0].data.usage
+  assert.deepEqual(usage, {
+    inputTokens: 10273, outputTokens: 32, cacheReadTokens: 0, cacheWriteTokens: 0,
+    reasoningTokens: 25, totalTokens: 10305,
+  })
+  assert.equal('messageUsage' in usage || 'turnUsage' in usage, false)
+  assert.equal(normalized[0].data.stream[0].chunk.usage.inputTokens, 10273)
+  assert.equal(event.data.usage, nested)
+  assert.equal(event.data.stream[0].chunk.usage, nested)
+  assert.equal(events[0], event)
+  const flatEvent = {
+    type: 'assistant/message', data: {
+      usage: { inputTokens: 1, outputTokens: 2 },
+      stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 1, outputTokens: 2 } } }],
+      message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    },
+  }
+  assert.equal(normalizeLegacyUsageEvents([flatEvent])[0], flatEvent)
 })

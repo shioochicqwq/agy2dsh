@@ -33,7 +33,7 @@ import { prepareRuntime } from '../acp/compatible-runtime.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from '../acp/agy-auth.mjs'
 import { resolveAgyModelValue } from '../acp/agy-bridge-host.mjs'
 import { isValidPermissionPreset } from '../acp/agy-sandbox.mjs'
-import { antigravityIdentityFor } from '../dsh-native/agy-identity.mjs'
+import { antigravityIdentityFor, stripStockCodingPersona } from '../dsh-native/agy-identity.mjs'
 import {
   latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeCommandResult,
   nativeSettledResults, nativeSettledNotice, nativeTaskHandoffMessage, nativeReplayPrompt,
@@ -609,7 +609,10 @@ export class AgyAcpAgent {
     const { renderPrompt, PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION } = await importHostModule('@deepseek-ai/dsh-system-prompt')
     const assembly = await prompt.assemble({ agent: this, scope: this, signal, modelSelection: selection })
     const sections = assembly.sections.filter(s => s.name === PERSONA_PREFIX_SECTION || s.name === PERSONA_SUFFIX_SECTION)
-    return renderPrompt({ ...assembly, sections, variables: { ...assembly.variables, model: selection.model } })
+    const rendered = renderPrompt({ ...assembly, sections, variables: { ...assembly.variables, model: selection.model } })
+    // The official Web/Desktop bundle supplies DSH's stock coding-agent persona
+    // globally. AGY Native keeps AGY's own identity; custom persona text stays.
+    return this.policy.group === 'agy-native' ? stripStockCodingPersona(rendered, selection.model) : rendered
   }
 
   _sessionParams(cwd, overlay) {

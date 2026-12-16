@@ -928,25 +928,13 @@ export function normalizeAcpUsage(raw, modelId) {
 	const totalTokens = totalReported > 0 ? totalReported : (uncachedInput + cacheRead + cacheWrite + output + reasoning);
 	if (totalTokens === 0 && rawInput === 0 && output === 0) return undefined;
 	return {
-		// DSH assistant/message.usage keys:
-		messageUsage: {
-			inputTokens: uncachedInput,
-			outputTokens: output,
-			cacheReadTokens: cacheRead,
-			cacheWriteTokens: cacheWrite,
-			reasoningTokens: reasoning,
-		},
-		// DSH turn/end.tokenUsage keys (read by TurnUsageButton / turnUsageDialog):
-		turnUsage: {
-			uncachedInputTokens: uncachedInput,
-			cacheReadTokens: cacheRead,
-			cacheWriteTokens: cacheWrite,
-			outputTokens: output,
-			...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
-			totalTokens,
-			...(modelId ? { routes: [{ provider: 'agy', model: modelId }] } : {}),
-		},
-		promptTokens: uncachedInput + cacheRead + cacheWrite,
+		// DSH TokenUsage: counts are disjoint; inputTokens is uncached input.
+		inputTokens: uncachedInput,
+		outputTokens: output,
+		cacheReadTokens: cacheRead,
+		cacheWriteTokens: cacheWrite,
+		reasoningTokens: reasoning,
+		totalTokens,
 	};
 }
 

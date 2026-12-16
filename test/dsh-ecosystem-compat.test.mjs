@@ -1033,6 +1033,10 @@ test('rc.2 host, RCM and Remote share new-session presets while the registry sti
         await assert.rejects(ctx.sessionController.create({ agentPreset, sessionId: session.id }), { code: 'agent-preset/invalid' })
         assert.equal(presets.presetForSession(session), 'standard')
         await assert.rejects(factory.createAgent(ctx, { meta: { agentPreset } }), /existing sessions only/)
+        await assert.rejects(presets.select({ id: session.id, session }, 'agy-native'),
+          error => error.code === 'agent-preset/locked' &&
+            error.details?.reason === 'agent-loop-requires-new-session')
+        assert.equal(presets.presetForSession(session), 'standard')
       } finally { await data.close() }
     }
     await bundle.dispose()

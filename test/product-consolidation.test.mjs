@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { withAgyIdentity, ANTIGRAVITY_IDENTITY, antigravityIdentityFor } from '../src/dsh-native/agy-identity.mjs'
+import { withAgyIdentity, stripStockCodingPersona, ANTIGRAVITY_IDENTITY, antigravityIdentityFor } from '../src/dsh-native/agy-identity.mjs'
 import { splitSystemAndConversation } from '../src/acp/reconcile.mjs'
 import { readNativeArtifacts } from '../src/acp/native-artifacts.mjs'
 import { presentNativeArtifact } from '../src/dsh-plugin/artifact-present.mjs'
@@ -45,6 +45,15 @@ test('Antigravity identity is exact, provider-local and idempotent; does not rew
   assert.equal(withAgyIdentity('You are a helpful software engineer assistant.', route), ANTIGRAVITY_IDENTITY)
   assert.deepEqual(split.messages, messages)
   assert.doesNotMatch(split.messages[0].content[0].text, /USER_REQUEST/)
+})
+
+test('AGY Native omits only the stock DSH coding-agent persona and keeps custom persona text', () => {
+  assert.equal(stripStockCodingPersona(stock, route.model), '')
+  assert.equal(stripStockCodingPersona(`${stock}\n\nUse project conventions.`, route.model), 'Use project conventions.')
+  assert.equal(stripStockCodingPersona('You are my custom persona.', route.model), 'You are my custom persona.')
+  assert.equal(stripStockCodingPersona(`${stock}\n\nYou are my custom persona.`, route.model), 'You are my custom persona.')
+  assert.equal(stripStockCodingPersona(stock, 'other-model'), stock)
+  assert.equal(stripStockCodingPersona(stock, ''), stock)
 })
 
 test('the installed upstream preset sources regenerate the checked-in patch exactly', (t) => {

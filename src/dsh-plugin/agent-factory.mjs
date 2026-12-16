@@ -27,6 +27,11 @@ export const name = 'agy2dsh-agent-factory'
 export const inject = ['agents', 'sessions', 'sessionData', 'sessionProjections', 'agy2dsh']
 
 const NATIVE_ACP_AGENT_GROUPS = new Set(['agy-native', 'agy-optimized'])
+const nativeAgyAgents = new WeakSet()
+
+export function isNativeAgyAgent(agent) {
+  return Boolean(agent && typeof agent === 'object' && nativeAgyAgents.has(agent))
+}
 
 /**
  * AGY Native and AGY Optimized presets bypass ReactLoopAgent and run
@@ -121,6 +126,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
         cleanup.defer(() => {
           lifecycles.delete(dispose)
           if (agent && liveAgyAgents.get(agent.id)?.agent === agent) liveAgyAgents.delete(agent.id)
+          if (agent) nativeAgyAgents.delete(agent)
         })
         cleanup.defer(() => detachSession?.())
         cleanup.defer(() => detachAgent?.())
@@ -164,6 +170,7 @@ export function createRoutingAgentFactory(ctx, rawConfig = {}, {
         emitAgentEvent: (ev, payload) => ev === 'agent/status' ? dispatch.emit(ev, { status: payload.status }) : emitEvent(ev, payload),
         emitAssistantStream: ({ frame }) => dispatch.emit('agent/assistant-stream', { frame }),
       })
+      nativeAgyAgents.add(agent)
       const dispatch = agentEvents(ctx, agent)
       scope = createScope(ctx, agent)
       agent.scope = scope

@@ -22,6 +22,11 @@ import { resolveHostShell, withShellTool } from '../src/dsh-native/host-shell.mj
 import { FROZEN_E2_MCP_TOOLS } from '../src/e2/frozen-e2.mjs'
 import { DSH_NATIVE_MODES } from '../src/harness-groups.mjs'
 
+test('bundle disables Web-only harness-dev-context for the AGY route', () => {
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(patch, /- id: harness-dev-context\n  disabled: true\n/)
+})
+
 test('stripDshHarnessIdentity removes ONLY exact leading DeepSeek Harness opener with no replacement', () => {
   const original = `${DSH_HARNESS_IDENTITY_OPENER}\n\nYou are a coding agent powered by the gemini-4-neon model.\nKeep every other line verbatim.`
   const res = stripDshHarnessIdentity(original)

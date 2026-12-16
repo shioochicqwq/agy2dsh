@@ -5,6 +5,12 @@
 - id: agent-loop
   disabled: true
 
+# The Web-only developer context is incompatible with the AGY upstream route
+# (observed as repeated HTTP 429). Keep the host row for other profiles; this
+# bundle disables it for its pinned Web/Desktop composition.
+- id: harness-dev-context
+  disabled: true
+
 - insert:
     # Routing AgentFactory (AGY ACP presets -> AgyAcpAgent; non-AGY -> native dsh-agent-loop)
     - id: agy2dsh-agent-factory
