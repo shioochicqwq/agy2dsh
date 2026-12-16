@@ -326,3 +326,19 @@ test('pinned rc.2 remote discovery and resolution both return the ACP-observed w
   assert.equal((await ctx.llm.resolveModelInfo(provider, first.id)).context.contextWindow, first.contextWindow)
   await adapter.disposeAll()
 })
+
+test('createModelCatalog localMaxFor stays strictly scoped to each model without cross-model fallback', async () => {
+  const { createModelCatalog } = await import('../src/dsh-plugin/model-catalog.mjs')
+  const catalog = createModelCatalog({
+    enabled: false,
+    fallback: [],
+    readConfig: () => ({ acp: {} }),
+    load: async () => ({ models: [] }),
+    shared: () => undefined,
+    changed: () => {},
+  })
+  catalog.observeLocalMax('claude-sonnet-4-6', 200_000)
+  assert.equal(catalog.localMaxFor('claude-sonnet-4-6'), 200_000)
+  assert.equal(catalog.localMaxFor('gemini-4-neon'), undefined)
+  assert.equal(catalog.localMaxFor(undefined), undefined)
+})

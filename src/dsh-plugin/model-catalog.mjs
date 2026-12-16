@@ -51,13 +51,11 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
   let lastCall = 'unknown'
   const observed = new Map()
   const observedLocalMax = new Map()
-  let lastLocalMax = undefined
   const disabled = { models: fallback, issue: 'disabled' }
 
   function localMaxFor(id) {
     const exact = id ? observedLocalMax.get(id) : undefined
-    if (Number.isSafeInteger(exact) && exact > 0) return exact
-    return Number.isSafeInteger(lastLocalMax) && lastLocalMax > 0 ? lastLocalMax : undefined
+    return Number.isSafeInteger(exact) && exact > 0 ? exact : undefined
   }
 
   function windowFor(id, fallbackSize) {
@@ -81,10 +79,9 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
   }
 
   function observeLocalMax(model, maxTokens) {
-    if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) return
-    const prev = model ? observedLocalMax.get(model) : lastLocalMax
-    lastLocalMax = maxTokens
-    if (model) observedLocalMax.set(model, maxTokens)
+    if (!model || !Number.isSafeInteger(maxTokens) || maxTokens <= 0) return
+    const prev = observedLocalMax.get(model)
+    observedLocalMax.set(model, maxTokens)
     if (prev !== maxTokens) {
       try { changed?.() } catch { /* ignore observer errors */ }
     }
@@ -95,7 +92,6 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     key = current = undefined
     observed.clear()
     observedLocalMax.clear()
-    lastLocalMax = undefined
     lastCall = 'unknown'
     pending?.controller.abort()
     pending = undefined

@@ -21,7 +21,14 @@ import { collectConversations } from '../acp/conversation-lifetime.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
 import { hasNativeGaps } from '../acp/native-sources.mjs'
 import { prepareRuntime } from '../acp/compatible-runtime.mjs'
-import { REPLAY_TEXT_LIMIT, planCompactionHandoff, reconcileCompactionMessages } from '../acp/reconcile.mjs'
+import {
+  REPLAY_TEXT_LIMIT,
+  countTextLines,
+  findToolName,
+  planCompactionHandoff,
+  reconcileCompactionMessages,
+  utf8HeadSlice,
+} from '../acp/reconcile.mjs'
 import {
   buildSessionCatalogView,
   isCompatibleAgyAgent,
@@ -41,130 +48,126 @@ import { createModelCatalog, modelFailure } from './model-catalog.mjs'
 export const name = 'agy2dsh-llm-provider'
 export const inject = ['llm', 'agy2dsh']
 
-const MAX_COMPACTION_CHUNK_DEPTH = 4
-const COMPACTION_SAFE_BYTES_RATIO = 0.72
-const COMPACTION_SAFE_TOKENS_RATIO = 0.75
-const CHUNK_PART_INSTRUCTION =
-  'Summarize this partial conversation segment concisely, preserving all key facts, decisions, file paths, code changes, tool outcomes, and open tasks for a later merge. Output only the summary text and do not call tools.'
+const COMPACTION_SAFE_TOKENS_RATIO = 0.85
+const COMPACTION_SAFE_REPLAY_RATIO = 0.85
+const MIN_SHRINKABLE_TOOL_BYTES = 512
+const TOOL_OMISSION_HEAD_BYTES = 180
 
-/**
- * Partition compaction messages into atomic tool-pair-safe units plus an optional
- * trailing user summarization directive.
- */
-export function partitionCompactionUnits(messages) {
-  const list = Array.isArray(messages) ? messages : []
-  let start = 0
-  while (start < list.length && list[start]?.role === 'system') start++
-  const leadingSystem = list.slice(0, start)
-  const rest = list.slice(start)
-  const hasTrailingDirective = rest.length >= 2 && rest.at(-1)?.role === 'user'
-  const body = hasTrailingDirective ? rest.slice(0, -1) : rest
-  const directive = hasTrailingDirective ? rest.at(-1) : undefined
-  const units = []
-  let current = []
-  const openCalls = new Set()
-  for (const msg of body) {
-    current.push(msg)
-    if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
-      for (const part of msg.content) {
-        if (part?.type === 'tool-call' && part.id) openCalls.add(String(part.id))
-      }
-    } else if (msg?.role === 'tool') {
-      const id = msg.toolCallId ?? msg.source?.callId
-      if (id !== undefined) openCalls.delete(String(id))
+function estimateMessageBytes(msg) {
+  let bytes = 32
+  if (typeof msg?.content === 'string') {
+    bytes += Buffer.byteLength(msg.content, 'utf8')
+  } else if (Array.isArray(msg?.content)) {
+    for (const part of msg.content) {
+      if (part?.type === 'text' && typeof part.text === 'string') bytes += Buffer.byteLength(part.text, 'utf8')
+      else if (part?.type === 'tool-call') bytes += Buffer.byteLength(String(part.arguments ?? ''), 'utf8') + 64
+      else if (part?.type === 'image') bytes += Number(part.attachment?.bytes) || Buffer.byteLength(String(part.data ?? ''), 'utf8')
     }
-    if (openCalls.size === 0) {
-      units.push(current)
-      current = []
-    }
-  }
-  if (current.length > 0) units.push(current)
-  return { leadingSystem, units, directive }
-}
-
-function estimateUnitBytes(unit) {
-  let bytes = 0
-  for (const msg of unit) {
-    if (typeof msg?.content === 'string') {
-      bytes += Buffer.byteLength(msg.content, 'utf8')
-    } else if (Array.isArray(msg?.content)) {
-      for (const part of msg.content) {
-        if (part?.type === 'text' && typeof part.text === 'string') bytes += Buffer.byteLength(part.text, 'utf8')
-        else if (part?.type === 'tool-call') bytes += Buffer.byteLength(String(part.arguments ?? ''), 'utf8') + 64
-        else if (part?.type === 'image') bytes += Number(part.attachment?.bytes) || Buffer.byteLength(String(part.data ?? ''), 'utf8')
-      }
-    }
-    bytes += 32
   }
   return bytes
 }
 
-function splitUnitsInHalf(units) {
-  const sizes = units.map(estimateUnitBytes)
-  const total = sizes.reduce((a, b) => a + b, 0)
-  const target = total / 2
-  let acc = 0
-  let splitIndex = 1
-  let bestDiff = Infinity
-  for (let i = 1; i < units.length; i++) {
-    acc += sizes[i - 1]
-    const diff = Math.abs(acc - target)
-    if (diff < bestDiff) {
-      bestDiff = diff
-      splitIndex = i
-    }
-  }
-  return [units.slice(0, splitIndex).flat(), units.slice(splitIndex).flat()]
-}
-
-function estimateTokensFromBytes(bytes) {
-  // Conservative 3 bytes/token ratio covers mixed English, code, and UTF-8 CJK.
-  return Math.ceil(bytes / 3)
-}
-
-function packCompactionSegments(units, { maxBytes, maxTokens }) {
-  const segments = []
-  let current = []
-  let currentBytes = 0
-  let currentTokens = 0
-  for (const unit of units) {
-    const uBytes = estimateUnitBytes(unit)
-    const uTokens = estimateTokensFromBytes(uBytes)
-    const wouldOverflow = current.length > 0 && (
-      (Number.isFinite(maxBytes) && currentBytes + uBytes > maxBytes) ||
-      (Number.isFinite(maxTokens) && currentTokens + uTokens > maxTokens)
-    )
-    if (wouldOverflow) {
-      segments.push(current.flat())
-      current = [unit]
-      currentBytes = uBytes
-      currentTokens = uTokens
-    } else {
-      current.push(unit)
-      currentBytes += uBytes
-      currentTokens += uTokens
-    }
-  }
-  if (current.length > 0) segments.push(current.flat())
-  return segments
-}
-
-export function planCompactionPreSplit(options, localMaxTokens) {
-  const { leadingSystem, units, directive } = partitionCompactionUnits(options?.messages)
-  if (units.length < 2) return null
+function estimateCompactionTokens(options) {
   const systemBytes = typeof options?.system === 'string' ? Buffer.byteLength(options.system, 'utf8') : 0
-  const overheadBytes = systemBytes +
-    estimateUnitBytes(leadingSystem) +
-    (directive ? estimateUnitBytes([directive]) : 0) +
-    Buffer.byteLength(CHUNK_PART_INSTRUCTION, 'utf8') +
-    1024
-  const maxBytes = Math.max(16_000, Math.floor(REPLAY_TEXT_LIMIT * COMPACTION_SAFE_BYTES_RATIO) - overheadBytes)
-  const hasLocalMax = Number.isSafeInteger(localMaxTokens) && localMaxTokens > 0
-  const maxTokens = hasLocalMax
-    ? Math.max(2048, Math.floor(localMaxTokens * COMPACTION_SAFE_TOKENS_RATIO) - estimateTokensFromBytes(overheadBytes))
-    : Infinity
-  const segments = packCompactionSegments(units, { maxBytes, maxTokens })
-  return segments.length >= 2 ? { leadingSystem, directive, segments } : null
+  const messages = Array.isArray(options?.messages) ? options.messages : []
+  let totalBytes = systemBytes
+  for (const msg of messages) totalBytes += estimateMessageBytes(msg)
+  return { totalBytes, estimatedTokens: Math.ceil(totalBytes / 4) }
+}
+
+function extractToolText(msg) {
+  if (typeof msg?.content === 'string') {
+    return { kind: 'string', text: msg.content, bytes: Buffer.byteLength(msg.content, 'utf8'), nonTextBlocks: [] }
+  }
+  if (!Array.isArray(msg?.content)) return null
+  const textParts = []
+  const nonTextBlocks = []
+  for (const part of msg.content) {
+    if (part?.type === 'text' && typeof part.text === 'string') textParts.push(part.text)
+    else nonTextBlocks.push(part)
+  }
+  if (textParts.length === 0) return null
+  const text = textParts.join('\n')
+  return { kind: 'blocks', text, bytes: Buffer.byteLength(text, 'utf8'), nonTextBlocks }
+}
+
+function buildOmittedToolPlaceholder({ toolName, isError, totalBytes, totalLines, text }) {
+  const head = utf8HeadSlice(text, TOOL_OMISSION_HEAD_BYTES, { preferLineBreak: false })
+    .replace(/\s+/g, ' ')
+    .trim()
+  const status = isError ? 'error' : 'ok'
+  const header = `[Tool output omitted during compaction to fit AGY context window: tool=${toolName}, status=${status}, original=${totalBytes} bytes (${totalLines} lines).]`
+  return head ? `${header}\nHead excerpt: ${head}...` : header
+}
+
+/**
+ * Codex-style compaction budget trimming: replace the largest plain-text `tool`
+ * outputs (from largest to smallest) with compact metadata + short head excerpt
+ * placeholders while preserving every legal tool-call / tool-result pair, until
+ * the estimated request fits within `targetTokens` / `targetBytes`.
+ */
+export function shrinkCompactionToolOutputs(options, { targetTokens = Infinity, targetBytes = Infinity, shrinkAll = false } = {}) {
+  const messages = Array.isArray(options?.messages) ? options.messages : []
+  const initial = estimateCompactionTokens(options)
+  const overBudget = initial.estimatedTokens > targetTokens || initial.totalBytes > targetBytes
+  if (!shrinkAll && !overBudget) {
+    return {
+      messages,
+      shrunkCount: 0,
+      remainingShrinkable: 0,
+      bytesSaved: 0,
+      estimatedTokens: initial.estimatedTokens,
+      totalBytes: initial.totalBytes,
+    }
+  }
+
+  const candidates = []
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]
+    if (msg?.role !== 'tool') continue
+    const extracted = extractToolText(msg)
+    if (!extracted || extracted.bytes < MIN_SHRINKABLE_TOOL_BYTES) continue
+    const callId = msg.toolCallId ?? msg.source?.callId
+    const toolName = msg.toolName || findToolName(messages, callId)
+    const placeholder = buildOmittedToolPlaceholder({
+      toolName,
+      isError: Boolean(msg.isError),
+      totalBytes: extracted.bytes,
+      totalLines: countTextLines(extracted.text),
+      text: extracted.text,
+    })
+    const placeholderBytes = Buffer.byteLength(placeholder, 'utf8')
+    const saved = extracted.bytes - placeholderBytes
+    if (saved <= 0) continue
+    candidates.push({ index: i, msg, extracted, placeholder, saved })
+  }
+
+  candidates.sort((a, b) => b.saved - a.saved)
+
+  let currentBytes = initial.totalBytes
+  let shrunkCount = 0
+  let bytesSaved = 0
+  const nextMessages = messages.slice()
+
+  for (const item of candidates) {
+    if (!shrinkAll && Math.ceil(currentBytes / 4) <= targetTokens && currentBytes <= targetBytes) break
+    const replacementContent = item.extracted.kind === 'string'
+      ? item.placeholder
+      : [{ type: 'text', text: item.placeholder }, ...item.extracted.nonTextBlocks]
+    nextMessages[item.index] = { ...item.msg, content: replacementContent }
+    currentBytes -= item.saved
+    bytesSaved += item.saved
+    shrunkCount++
+  }
+
+  return {
+    messages: shrunkCount > 0 ? nextMessages : messages,
+    shrunkCount,
+    remainingShrinkable: candidates.length - shrunkCount,
+    bytesSaved,
+    estimatedTokens: Math.ceil(currentBytes / 4),
+    totalBytes: currentBytes,
+  }
 }
 
 function normalizePrimaryChunk(chunk) {
@@ -632,81 +635,6 @@ export function createAgyLlmAdapter(
     }
   }
 
-  /**
-   * Pure AGY-only chunked compaction when the full history exceeds AGY's local
-   * context/replay budget and no non-AGY fallback route is configured.
-   * Pre-splits in one pass along legal tool-pair boundaries using the observed
-   * local `maxContextTokens` and replay byte budget, falling back to recursive
-   * bisection only if a single pre-packed segment still overflows on AGY.
-   */
-  async function summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff, localMaxTokens, preSplit } = {}) {
-    const resolvedPlan = preSplit ?? planCompactionPreSplit(effectiveOptions, localMaxTokens)
-    let leadingSystem, directive, initialSegments
-    if (resolvedPlan) {
-      ;({ leadingSystem, directive, segments: initialSegments } = resolvedPlan)
-    } else {
-      const parsed = partitionCompactionUnits(effectiveOptions.messages)
-      if (parsed.units.length < 2) return null
-      leadingSystem = parsed.leadingSystem
-      directive = parsed.directive
-      initialSegments = splitUnitsInHalf(parsed.units)
-    }
-
-    const summarizeSegment = async (segmentMessages, depth) => {
-      handoff?.assertCurrent()
-      effectiveOptions.signal?.throwIfAborted()
-      const segmentRequest = {
-        ...effectiveOptions,
-        messages: [
-          ...leadingSystem,
-          ...segmentMessages,
-          { role: 'user', content: [{ type: 'text', text: CHUNK_PART_INSTRUCTION }] },
-        ],
-      }
-      const res = await runEphemeralCompaction(segmentRequest, { cwd, resolveImage, handoff })
-      if (res.ok) return res.text
-      if (!res.overflow || depth >= MAX_COMPACTION_CHUNK_DEPTH) return null
-      const sub = partitionCompactionUnits([...segmentMessages, { role: 'user', content: [{ type: 'text', text: 'split' }] }])
-      if (sub.units.length < 2) return null
-      const [leftSub, rightSub] = splitUnitsInHalf(sub.units)
-      const leftText = await summarizeSegment(leftSub, depth + 1)
-      if (!leftText) return null
-      const rightText = await summarizeSegment(rightSub, depth + 1)
-      if (!rightText) return null
-      return `<part index="1">\n${leftText}\n</part>\n<part index="2">\n${rightText}\n</part>`
-    }
-
-    const segmentSummaries = []
-    for (const seg of initialSegments) {
-      const text = await summarizeSegment(seg, 1)
-      if (!text) return null
-      segmentSummaries.push(text)
-    }
-
-    handoff?.assertCurrent()
-    effectiveOptions.signal?.throwIfAborted()
-    const mergedPrompt = [
-      `The conversation history was summarized in ${segmentSummaries.length} consecutive chronological segments:`,
-      '',
-      ...segmentSummaries.flatMap((text, idx) => [
-        `<segment index="${idx + 1}">`,
-        text,
-        '</segment>',
-        '',
-      ]),
-      'Merge these chronological segment summaries into one coherent, complete compaction checkpoint summary.',
-    ].join('\n')
-    const mergeMessages = [
-      ...leadingSystem,
-      { role: 'user', content: [{ type: 'text', text: mergedPrompt }] },
-      ...(directive ? [directive] : []),
-    ]
-    const finalRes = await runEphemeralCompaction({ ...effectiveOptions, messages: mergeMessages }, { cwd, resolveImage, handoff })
-    if (!finalRes.ok) return null
-    handoff?.assertCurrent()
-    return finalRes.chunks
-  }
-
   function reportCompactionFallback(route, failure) {
     const message = `agy2dsh compaction input rejected by AGY (${failure?.code}); summarizing with ${route.provider}/${route.model}`
     try {
@@ -974,30 +902,25 @@ export function createAgyLlmAdapter(
         const releaseSlot = await acquireAuxiliarySlot(effectiveOptions.signal)
         try {
         const fallbackRoute = resolveCompactionFallback(config)
-        const localMaxTokens = (effectiveOptions.sessionId
-          ? sessionHosts.get(String(effectiveOptions.sessionId))?.host?.localMaxContextTokens
-          : undefined) ?? catalog.localMaxFor(effectiveOptions.model)
+        const externalFallbackAllowed = Boolean(fallbackRoute) && config.compactor.fallbackEnabled !== false
+        const pureAgyCompaction = effectiveOptions.purpose === 'compaction' && !externalFallbackAllowed
+        const localMaxTokens = catalog.localMaxFor(effectiveOptions.model) ??
+          (effectiveOptions.sessionId
+            ? sessionHosts.get(String(effectiveOptions.sessionId))?.host?.localMaxContextTokens
+            : undefined)
 
-        // Pure AGY-only mode (no non-AGY fallback route): pre-split in one pass
-        // before hitting AGY's local context or replay ceiling, regardless of
-        // `fallbackEnabled` (nothing leaves AGY).
-        if (effectiveOptions.purpose === 'compaction' && !fallbackRoute) {
-          const preSplit = planCompactionPreSplit(effectiveOptions, localMaxTokens)
-          if (preSplit) {
-            let chunked
-            try {
-              chunked = await summarizeChunkedWithAgy(effectiveOptions, { cwd, resolveImage, handoff, localMaxTokens, preSplit })
-            } catch (error) {
-              if (error?.code === 'AGY_STATE_CONFLICT' || effectiveOptions.signal?.aborted) throw error
-              chunked = null
-            }
-            if (chunked) {
-              for (const c of chunked) {
-                reportModelChunk(effectiveOptions, c)
-                yield c
-              }
-              return
-            }
+        // Pure AGY compaction (no external fallback route, or fallbackEnabled === false):
+        // Do NOT apply the 150 KB non-import replay ceiling to SQLite-backed compaction.
+        // Only when the selection actually exceeds the observed local context window do
+        // we shrink the largest plain-text tool outputs (Codex-style) and send ONE call.
+        let dispatchOptions = effectiveOptions
+        let shrunkAllToolOutputs = false
+        if (pureAgyCompaction && Number.isSafeInteger(localMaxTokens) && localMaxTokens > 0) {
+          const targetTokens = Math.max(1024, Math.floor(localMaxTokens * COMPACTION_SAFE_TOKENS_RATIO))
+          const preShrunk = shrinkCompactionToolOutputs(effectiveOptions, { targetTokens })
+          if (preShrunk.shrunkCount > 0) {
+            dispatchOptions = { ...effectiveOptions, messages: preShrunk.messages }
+            shrunkAllToolOutputs = preShrunk.remainingShrinkable === 0
           }
         }
 
@@ -1005,9 +928,9 @@ export function createAgyLlmAdapter(
         auxiliaryHosts.add(ephemeral)
         try {
           let started = false
-          for await (const chunk of ephemeral.stream(effectiveOptions, { cwd, resolveImage, ...(handoff ? { handoff } : {}) })) {
+          for await (const chunk of ephemeral.stream(dispatchOptions, { cwd, resolveImage, ...(handoff ? { handoff } : {}) })) {
             if (chunk.type === 'finish') handoff?.assertCurrent()
-            reportModelChunk(effectiveOptions, chunk)
+            reportModelChunk(dispatchOptions, chunk)
             // Replay rejection precedes any model output. Never splice a new
             // provider's summary onto a partial response from the first one.
             const fallback = !started && compactionFallbackFor(chunk, effectiveOptions)
@@ -1028,26 +951,50 @@ export function createAgyLlmAdapter(
               yield* summary
               return
             }
-            // Pure AGY-only overflow recovery: when no non-AGY fallback route exists
-            // (even if `fallbackEnabled` is false) and AGY rejects the full history due
-            // to local budget, split in tool-pair-safe segments on AGY and merge.
-            if (!started && !fallbackRoute && isCompactionBudgetOverflow(chunk, effectiveOptions)) {
-              const latestLocalMax = ephemeral.localMaxContextTokens ?? localMaxTokens ?? catalog.localMaxFor(effectiveOptions.model)
-              if (auxiliaryHosts.delete(ephemeral)) await disposeHost(ephemeral, true)
-              let chunked
-              try {
-                chunked = await summarizeChunkedWithAgy(effectiveOptions, {
-                  cwd, resolveImage, handoff, localMaxTokens: latestLocalMax,
-                })
-              } catch (error) {
-                if (error?.code === 'AGY_STATE_CONFLICT' || effectiveOptions.signal?.aborted) throw error
-                chunked = null
-              }
-              if (chunked) {
-                for (const c of chunked) {
-                  reportModelChunk(effectiveOptions, c)
-                  yield c
+            // Pure AGY overflow recovery (when no external fallback will be used,
+            // including fallbackEnabled === false with a configured fallback target):
+            // shrink the largest tool outputs and retry ONCE on AGY. If no shrinkable
+            // tool outputs remain or the single shrunk retry still overflows, fail
+            // explicitly without falling back to K+1 chunked summarization.
+            if (!started && pureAgyCompaction && !shrunkAllToolOutputs && isCompactionBudgetOverflow(chunk, dispatchOptions)) {
+              const latestLocalMax = ephemeral.localMaxContextTokens ?? catalog.localMaxFor(effectiveOptions.model) ?? localMaxTokens
+              const isReplayByteOverflow = chunk.reason?.failure?.code === 'CONTEXT_WINDOW_EXCEEDED' &&
+                COMPACTION_REPLAY_OVERFLOW.test(chunk.reason?.failure?.message ?? '')
+              const currentEst = estimateCompactionTokens(dispatchOptions)
+              const hasTargetTokens = Number.isSafeInteger(latestLocalMax) && latestLocalMax > 0
+              const targetTokens = hasTargetTokens
+                ? Math.max(1024, Math.floor(latestLocalMax * COMPACTION_SAFE_TOKENS_RATIO))
+                : Infinity
+              const targetBytes = isReplayByteOverflow
+                ? Math.max(16_000, Math.floor(REPLAY_TEXT_LIMIT * COMPACTION_SAFE_REPLAY_RATIO))
+                : Infinity
+              const needShrinkAll = (!hasTargetTokens && !isReplayByteOverflow) ||
+                (currentEst.estimatedTokens <= targetTokens && currentEst.totalBytes <= targetBytes)
+              const shrunk = shrinkCompactionToolOutputs(dispatchOptions, {
+                targetTokens,
+                targetBytes,
+                shrinkAll: needShrinkAll,
+              })
+              if (shrunk.shrunkCount > 0) {
+                if (auxiliaryHosts.delete(ephemeral)) await disposeHost(ephemeral, true)
+                const shrunkRequest = { ...dispatchOptions, messages: shrunk.messages }
+                let recovery
+                try {
+                  recovery = await runEphemeralCompaction(shrunkRequest, { cwd, resolveImage, handoff })
+                } catch (error) {
+                  if (error?.code === 'AGY_STATE_CONFLICT' || effectiveOptions.signal?.aborted) throw error
+                  recovery = null
                 }
+                if (recovery?.ok) {
+                  for (const c of recovery.chunks) {
+                    reportModelChunk(shrunkRequest, c)
+                    yield c
+                  }
+                  return
+                }
+                const failureChunk = recovery?.finish ?? chunk
+                if (recovery?.finish) reportModelChunk(shrunkRequest, recovery.finish)
+                yield failureChunk
                 return
               }
               yield chunk

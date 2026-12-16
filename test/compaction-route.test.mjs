@@ -226,7 +226,7 @@ for (const preset of ['agy-native', 'standard', 'third-party']) {
     assert.equal(host('./package.json').version, DSH_PINNED_VERSION)
     const load = name => import(pathToFileURL(host.resolve(`@deepseek-ai/${name}`)).href)
     const { Context } = await load('cordis')
-    const { BlockAssembler, createUserMessage, LlmAdapter, LlmRuntime } = await load('dsh-llm')
+    const { BlockAssembler, createAssistantMessage, createToolResultMessage, createUserMessage, LlmAdapter, LlmRuntime } = await load('dsh-llm')
     const { BasicCompactionEngine } = await load('dsh-compaction-basic')
     using root = mkdtempDisposableSync(join(tmpdir(), 'agy-summary-'))
     await using cleanup = new AsyncDisposableStack()
@@ -404,5 +404,50 @@ for (const preset of ['agy-native', 'standard', 'third-party']) {
     config.compactor.fallbackEnabled = false
     await compact(null)
     assert.equal(delegated.length, 10)
+
+    // With fallbackEnabled=false and a configured external fallback target, AGY still
+    // recovers locally by shrinking oversized tool outputs instead of dead-ending or
+    // leaking history to the disabled external fallback route.
+    guard = false
+    const shrinkId = randomUUID()
+    const shrinkData = await ctx.sessionData.create(shrinkId, { agentPreset: preset, cwd: root.path })
+    try {
+      const session = ctx.sessions.prepare(shrinkData, { mode: 'create' })
+      await shrinkData.flush()
+      const detach = ctx.sessions.enter(session)
+      try {
+        ctx.sessions.announce(session)
+        session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'inspect logs' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        session.append('turn/start', { turn: 1 })
+        session.append('step/start', { turn: 1, step: 1 })
+        const callMsg = createAssistantMessage({
+          content: [{ type: 'tool-call', id: 'tc-big', name: 'read', arguments: '{"path":"huge.log"}' }],
+          source: { ...primary },
+        })
+        session.append('assistant/message', { turn: 1, step: 1, message: callMsg, stream: [] }, { surfaceOp: 'append' })
+        const callSeq = session.append('tool/call', { turn: 1, step: 1, callId: 'tc-big', name: 'read', arguments: '{"path":"huge.log"}' }).seq
+        const toolMsg = createToolResultMessage({
+          callId: 'tc-big',
+          content: [{ type: 'text', text: 'BIG_LOG_LINE\n'.repeat(13_000) }],
+          isError: false,
+        })
+        session.append('tool/result', { turn: 1, step: 1, message: toolMsg }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] })
+        session.append('step/end', { turn: 1, step: 1 })
+        session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+        session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'retained request' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const agent = { session, options: primary, runMaintenance: fn => fn(new AbortController().signal) }
+        assert.ok(await scope.compaction.compactNow(agent, new AbortController().signal))
+        await ctx.sessions.flush(session)
+      } finally { detach() }
+    } finally { await shrinkData.close() }
+    const restoredShrink = await ctx.sessionData.open(shrinkId, { mode: 'read' })
+    try {
+      const events = await restoredShrink.readEvents()
+      const rows = events.filter(e => e.type === 'compaction/summary')
+      assert.equal(rows.length, 1)
+      assert.deepEqual({ provider: rows[0].data.provider, model: rows[0].data.model }, primary)
+      assert.equal(rows[0].data.summary[0].text, 'AGY summary')
+    } finally { await restoredShrink.close?.() }
+    assert.equal(delegated.length, 10, 'disabled external fallback must never receive history during pure AGY shrink recovery')
   })
 }

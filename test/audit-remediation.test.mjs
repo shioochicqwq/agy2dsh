@@ -25,7 +25,7 @@ import {
   stripHarnessDevContextFromBlocks,
   stripHarnessDevContextFromText,
 } from '../src/dsh-native/prompt-compat.mjs'
-import { createAgyLlmAdapter, partitionCompactionUnits, planCompactionPreSplit } from '../src/dsh-plugin/llm-provider.mjs'
+import { createAgyLlmAdapter, shrinkCompactionToolOutputs } from '../src/dsh-plugin/llm-provider.mjs'
 import { buildEditToolDefinition } from '../src/dsh-native/pi-edit-tool.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import * as bundleEntry from '../src/index.mjs'
@@ -192,7 +192,7 @@ test('AgyBridgeHost enforces dynamically observed SQLite maxContextTokens and Ll
   assert.equal(end.failure.details?.agyCode, 'AGY_PREFIX_TRIM')
 })
 
-test('pure AGY-only compaction recursively summarizes along tool-pair boundaries when no non-AGY fallback is available', async (t) => {
+test('pure AGY-only compaction shrinks largest tool outputs into ONE retry while preserving legal tool pairs and fails explicitly without K+1 chunking', async (t) => {
   const seenRequests = []
   const config = normalizeConfig({ compactor: { fallbackEnabled: true } })
   const session = { id: 'agy-only', seq: 1, header: { agentPreset: 'standard' }, deriveMessages: () => [] }
@@ -205,13 +205,13 @@ test('pure AGY-only compaction recursively summarizes along tool-pair boundaries
     createHost: () => ({
       async *stream(options) {
         seenRequests.push(options.messages)
-        // Reject any request whose total text exceeds 1200 chars to force recursive splitting
+        // Reject any request whose total text exceeds 1800 chars (cold start without localMax)
         const totalChars = options.messages.reduce((n, m) => n + JSON.stringify(m.content).length, 0)
-        if (totalChars > 1200) {
+        if (totalChars > 1800) {
           yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AGY_PREFIX_TRIM', message: 'prefix rejected' } } }
           return
         }
-        // Assert no split request ever separates a tool-call from its tool result
+        // Assert shrunk request keeps every tool-call / tool-result pair intact
         const open = new Set()
         for (const msg of options.messages) {
           if (msg.role === 'assistant' && Array.isArray(msg.content)) {
@@ -220,9 +220,8 @@ test('pure AGY-only compaction recursively summarizes along tool-pair boundaries
             assert.ok(open.delete(msg.toolCallId), `unpaired tool result ${msg.toolCallId}`)
           }
         }
-        assert.equal(open.size, 0, 'unclosed tool calls inside compaction chunk')
-        const isMerge = options.messages.some(m => typeof m.content?.[0]?.text === 'string' && m.content[0].text.includes('<segment index="1">'))
-        const summaryText = isMerge ? 'FINAL_MERGED_SUMMARY' : `SEG_${seenRequests.length}`
+        assert.equal(open.size, 0, 'unclosed tool calls inside shrunk compaction request')
+        const summaryText = 'SINGLE_SHRUNK_SUMMARY'
         yield { type: 'block-start', index: 0, blockType: 'text' }
         yield { type: 'text-delta', index: 0, text: summaryText }
         yield { type: 'block-end', index: 0, block: { type: 'text', text: summaryText } }
@@ -234,30 +233,32 @@ test('pure AGY-only compaction recursively summarizes along tool-pair boundaries
   t.after(() => adapter.disposeAll())
 
   const messages = [
-    user('A'.repeat(400)),
+    user('Please investigate the build failure.'),
     { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"p":"1"}' }] },
-    { role: 'tool', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: 'B'.repeat(400) }] },
-    user('C'.repeat(400)),
+    { role: 'tool', toolCallId: 'c1', toolName: 'read', isError: true, content: [{ type: 'text', text: 'ERR_LOG_HEAD ' + 'B'.repeat(2500) }] },
+    user('Now check second file.'),
     { role: 'assistant', content: [{ type: 'tool-call', id: 'c2', name: 'read', arguments: '{"p":"2"}' }] },
-    { role: 'tool', toolCallId: 'c2', toolName: 'read', content: [{ type: 'text', text: 'D'.repeat(400) }] },
+    { role: 'tool', toolCallId: 'c2', toolName: 'read', content: [{ type: 'text', text: 'small-ok-result' }] },
     user('Summarize everything.'),
   ]
   const chunks = await Array.fromAsync(adapter.stream({ ...primary, sessionId: 'agy-only', purpose: 'compaction', messages }))
   assert.equal(chunks.at(-1).reason.kind, 'stop')
   const finalText = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
-  assert.equal(finalText, 'FINAL_MERGED_SUMMARY')
-  assert.ok(seenRequests.length >= 4, 'expected full attempt + chunk summaries + merge')
+  assert.equal(finalText, 'SINGLE_SHRUNK_SUMMARY')
+  assert.equal(seenRequests.length, 2, 'cold-start overflow should make only ONE shrunk retry (no K+1 chunking)')
+  const shrunkTool1 = seenRequests[1].find(m => m.role === 'tool' && m.toolCallId === 'c1')
+  const shrunkTool2 = seenRequests[1].find(m => m.role === 'tool' && m.toolCallId === 'c2')
+  assert.match(shrunkTool1.content[0].text, /tool=read, status=error, original=\d+ bytes/)
+  assert.match(shrunkTool1.content[0].text, /ERR_LOG_HEAD/)
+  assert.equal(shrunkTool2.content[0].text, 'small-ok-result', 'small tool output must remain untouched')
 
-  // Single unsplittable unit still fails closed with AGY_PREFIX_TRIM
-  const singleHuge = [user('Z'.repeat(2000)), user('Summarize.')]
-  const failed = await Array.fromAsync(adapter.stream({ ...primary, sessionId: 'agy-only', purpose: 'compaction', messages: singleHuge }))
+  // Pure user prose exceeding window (no shrinkable tool outputs) fails explicitly without K+1 chunking
+  seenRequests.length = 0
+  const hugeProse = [user('Z'.repeat(1200)), { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, user('W'.repeat(1200)), user('Summarize.')]
+  const failed = await Array.fromAsync(adapter.stream({ ...primary, sessionId: 'agy-only', purpose: 'compaction', messages: hugeProse }))
   assert.equal(failed.at(-1).reason.kind, 'error')
   assert.equal(failed.at(-1).reason.failure.code, 'AGY_PREFIX_TRIM')
-
-  // partitionCompactionUnits preserves leading system messages outside split units
-  const partitioned = partitionCompactionUnits([{ role: 'system', content: 'sys' }, user('only'), user('directive')])
-  assert.equal(partitioned.leadingSystem.length, 1)
-  assert.equal(partitioned.units.length, 1)
+  assert.equal(seenRequests.length, 1, 'must fail directly without falling back to K+1 chunked summarization')
 })
 
 // ── Item 3 / Follow-up #1: >10 KiB text spills hot (0 rebuild); multimodal image rebuilds via SQLite ──
@@ -1155,21 +1156,30 @@ test('AgyBridgeHost preserves #lateBatch sibling tool calls when first batch tri
   assert.equal(importedConversationIds.length, 1, 'deferred SQLite rebuild executes once late sibling settles')
 })
 
-// ── Follow-up #4: dynamic localMaxContextTokens -> resolveModel + one-pass pre-split without fallbackEnabled ──
+// ── Follow-up #4 / #1 / #3 / #9: model-scoped localMaxContextTokens, >108KB single-call SQLite compaction, Codex-style tool shrink, and fallbackEnabled=false recovery ──
 
-test('dynamic SQLite localMaxContextTokens tightens resolveModel contextWindow and pure AGY pre-splits in one pass even with fallbackEnabled=false', async (t) => {
+test('dynamic SQLite localMaxContextTokens stays model-scoped, >108KB compaction uses 1 call within localMax, and over-budget compaction shrinks largest tool outputs into 1 call even with fallbackEnabled=false', async (t) => {
   const f = fixture(t)
   const updatedEvents = []
+  const delegatedCalls = []
   const config = normalizeConfig({
-    compactor: { fallbackEnabled: false, fallbackProvider: '', fallbackModel: '' },
+    compactor: {
+      fallbackEnabled: false,
+      fallbackProvider: 'magpie',
+      fallbackModel: 'gpt-fallback',
+    },
   })
   const ctx = {
-    get: (k) => k === 'agy2dsh' ? { config } : undefined,
+    get: (k) => k === 'agy2dsh'
+      ? { config }
+      : k === 'agentDefaultModel'
+        ? { currentSelection: () => ({ provider: 'magpie', model: 'gpt-default' }) }
+        : k === 'llm'
+          ? { stream: (opts) => { delegatedCalls.push(opts); throw new Error('must never call disabled fallback') } }
+          : undefined,
     emit: (ev, arg) => { if (ev === 'llm/models-updated') updatedEvents.push(arg) },
   }
 
-  let summaryCalls = 0
-  const seenSegments = []
   const adapter = createAgyLlmAdapter({}, {
     ctx,
     enableLiveProbe: false,
@@ -1199,74 +1209,128 @@ test('dynamic SQLite localMaxContextTokens tightens resolveModel contextWindow a
   })
   t.after(() => adapter.disposeAll())
 
-  // Before observing local max, fallback model reports 1_048_576
+  // 1. Dynamic localMaxContextTokens tightens ONLY the observed model (never leaks cross-model)
   const before = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-neon')
   assert.equal(before.context.contextWindow, 1_048_576)
-
-  // Primary turn observes SQLite maxContextTokens = 16_000
   await Array.fromAsync(adapter.stream({ ...primary, sessionId: 'sess-local-max', messages: [user('hello')] }))
   const after = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-neon')
   assert.equal(after.context.contextWindow, 16_000, 'resolveModel must clamp to observed AGY local maxContextTokens')
+  const otherModel = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-hydrogen')
+  assert.equal(otherModel.context.contextWindow, 1_048_576, 'localMaxContextTokens from gemini-4-neon must NEVER leak to another model')
   assert.ok(updatedEvents.includes(AGY_PROVIDER_ID), 'observing tighter localMaxContextTokens must emit llm/models-updated')
 
-  // Pure AGY-only compaction with fallbackEnabled=false pre-splits directly into K segments without first failing full history
-  const preSplitPlan = planCompactionPreSplit({
+  // 2. Ordinary >108 KB (180 KB) history that fits within localMaxContextTokens (128_000) sends ONE single unmodified request
+  const normalCalls = []
+  const normalAdapter = createAgyLlmAdapter({}, {
+    ctx,
+    enableLiveProbe: false,
+    createHost: () => ({
+      localMaxContextTokens: 128_000,
+      async *stream(opts) {
+        if (opts.purpose === 'compaction') normalCalls.push(opts.messages)
+        yield { type: 'text-delta', index: 0, text: 'ONE_CALL_180KB_OK' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+      async dispose() {},
+    }),
+  })
+  t.after(() => normalAdapter.disposeAll())
+  await Array.fromAsync(normalAdapter.stream({ ...primary, sessionId: 'sess-180kb', messages: [user('seed')] }))
+  const bigWithinBudget = 'DATA_CHUNK_'.repeat(16_500) // ~181 KB (>108 KB old pre-split threshold, ~45k tokens < 128k * 0.85)
+  const normalRes = await Array.fromAsync(normalAdapter.stream({
+    ...primary,
+    sessionId: 'sess-180kb',
+    purpose: 'compaction',
+    messages: [
+      user('read large file'),
+      { role: 'assistant', content: [{ type: 'tool-call', id: 't-180k', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 't-180k', toolName: 'read', content: [{ type: 'text', text: bigWithinBudget }] },
+      user('Summarize'),
+    ],
+  }))
+  assert.equal(normalRes.at(-1).reason.kind, 'stop')
+  assert.equal(normalCalls.length, 1, '>108KB history within localMaxContextTokens must make exactly ONE compaction call')
+  assert.equal(normalCalls[0].find(m => m.role === 'tool').content[0].text, bigWithinBudget, 'tool output within localMax must not be unnecessarily shrunk')
+
+  // 3. History exceeding localMaxContextTokens (16_000) with fallbackEnabled=false + configured external fallback:
+  // shrinks largest tool outputs first (preserving smaller ones & legal pairs) and sends ONE single AGY call
+  const shrunkPlan = shrinkCompactionToolOutputs({
     ...primary,
     purpose: 'compaction',
     messages: [
-      user('seg1 '.repeat(6000)),
-      { role: 'assistant', content: [{ type: 'text', text: 'ans1' }] },
-      user('seg2 '.repeat(6000)),
-      { role: 'assistant', content: [{ type: 'text', text: 'ans2' }] },
-      user('seg3 '.repeat(6000)),
-      user('Summarize conversation'),
+      user('run checks'),
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'big-1', name: 'bash', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'big-1', toolName: 'bash', content: [{ type: 'text', text: 'BIG_1_HEAD ' + 'X'.repeat(50_000) }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'med-2', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'med-2', toolName: 'read', content: [{ type: 'text', text: 'MED_2_BODY ' + 'Y'.repeat(8_000) }] },
+      user('Summarize'),
     ],
-  }, 16_000)
-  assert.ok(preSplitPlan && preSplitPlan.segments.length >= 3, 'planCompactionPreSplit should pack into >=3 segments in one pass')
+  }, { targetTokens: 13_600 })
+  assert.equal(shrunkPlan.shrunkCount, 1, 'should shrink only the largest tool output needed to fit within targetTokens')
+  assert.match(shrunkPlan.messages.find(m => m.toolCallId === 'big-1').content[0].text, /tool=bash, status=ok/)
+  assert.match(shrunkPlan.messages.find(m => m.toolCallId === 'med-2').content[0].text, /^MED_2_BODY /, 'smaller tool output stays intact once budget fits')
 
-  const chunkAdapter = createAgyLlmAdapter({}, {
+  const shrinkCalls = []
+  const shrinkAdapter = createAgyLlmAdapter({}, {
     ctx,
     enableLiveProbe: false,
     createHost: () => ({
       localMaxContextTokens: 16_000,
       async *stream(opts) {
         if (opts.purpose === 'compaction') {
-          summaryCalls++
-          const totalChars = JSON.stringify(opts.messages).length
-          seenSegments.push(totalChars)
-          // Would reject if full unsplit (>80 KB) request were ever sent!
-          if (totalChars > 55_000) {
-            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AGY_PREFIX_TRIM', message: 'should never hit full wall' } } }
+          shrinkCalls.push(opts.messages)
+          const totalBytes = Buffer.byteLength(JSON.stringify(opts.messages), 'utf8')
+          if (totalBytes > 55_000) {
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AGY_PREFIX_TRIM', message: 'exceeded 16k window' } } }
             return
           }
         }
-        yield { type: 'text-delta', index: 0, text: `summary-${summaryCalls}` }
+        yield { type: 'text-delta', index: 0, text: 'ONE_CALL_SHRUNK_OK' }
         yield { type: 'finish', reason: { kind: 'stop' } }
       },
       async dispose() {},
     }),
   })
-  t.after(() => chunkAdapter.disposeAll())
+  t.after(() => shrinkAdapter.disposeAll())
 
-  // Seed primary session host so adapter reads host.localMaxContextTokens = 16_000
-  await Array.fromAsync(chunkAdapter.stream({ ...primary, sessionId: 'pure-agy-presplit', messages: [user('seed')] }))
-
-  const chunks = await Array.fromAsync(chunkAdapter.stream({
+  await Array.fromAsync(shrinkAdapter.stream({ ...primary, sessionId: 'pure-agy-shrink', messages: [user('seed')] }))
+  const chunks = await Array.fromAsync(shrinkAdapter.stream({
     ...primary,
-    sessionId: 'pure-agy-presplit',
+    sessionId: 'pure-agy-shrink',
     purpose: 'compaction',
     messages: [
-      user('A'.repeat(40_000)),
-      { role: 'assistant', content: [{ type: 'text', text: 'ok1' }] },
-      user('B'.repeat(40_000)),
-      { role: 'assistant', content: [{ type: 'text', text: 'ok2' }] },
-      user('C'.repeat(40_000)),
+      user('inspect repo'),
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-huge', name: 'bash', arguments: '{"cmd":"cat log"}' }] },
+      { role: 'tool', toolCallId: 'tc-huge', toolName: 'bash', content: [{ type: 'text', text: 'HUGE_START ' + 'A'.repeat(70_000) }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-small', name: 'read', arguments: '{"p":"a.js"}' }] },
+      { role: 'tool', toolCallId: 'tc-small', toolName: 'read', content: [{ type: 'text', text: 'small-file-contents' }] },
       user('Summarize all'),
     ],
   }))
   assert.equal(chunks.at(-1).reason.kind, 'stop')
-  assert.ok(seenSegments.every((len) => len <= 55_000), 'one-pass pre-split must avoid ever sending an oversized full compaction call')
-  assert.ok(summaryCalls >= 4, 'should summarize each pre-split segment plus one final merge')
+  assert.equal(shrinkCalls.length, 1, 'pre-shrunk over-budget compaction must succeed in ONE single AGY call')
+  assert.equal(delegatedCalls.length, 0, 'fallbackEnabled=false must never forward history to external fallback route')
+  const sentMsgs = shrinkCalls[0]
+  assert.equal(sentMsgs.filter(m => m.role === 'tool').length, 2, 'must preserve both tool-call / tool-result pairs')
+  assert.match(sentMsgs.find(m => m.toolCallId === 'tc-huge').content[0].text, /tool=bash, status=ok, original=\d+ bytes/)
+  assert.equal(sentMsgs.find(m => m.toolCallId === 'tc-small').content[0].text, 'small-file-contents')
+
+  // 4. Even after shrinking all tool outputs, if remaining history still exceeds window, fail explicitly (no K+1 fallback)
+  shrinkCalls.length = 0
+  const stillTooBig = await Array.fromAsync(shrinkAdapter.stream({
+    ...primary,
+    sessionId: 'pure-agy-shrink',
+    purpose: 'compaction',
+    messages: [
+      user('P'.repeat(65_000)),
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'tc-big2', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'tc-big2', toolName: 'read', content: [{ type: 'text', text: 'T'.repeat(20_000) }] },
+      user('Summarize all'),
+    ],
+  }))
+  assert.equal(stillTooBig.at(-1).reason.kind, 'error')
+  assert.equal(stillTooBig.at(-1).reason.failure.code, 'AGY_PREFIX_TRIM')
+  assert.equal(shrinkCalls.length, 1, 'must fail explicitly after ONE attempt when all tool outputs were shrunk and window still overflows')
 })
 
 // ── Follow-up #5: post-rebuild usage non-zero flicker guard & real DSH pi-edit scope execution ──
