@@ -184,7 +184,7 @@ function entryMatchesMessage(entry, message) {
 /**
  * Decide how to reconcile DSH's current derived conversation messages with
  * AGY's stateful ACP conversation:
- *   - `resume`: prefix matches live ledger; send only new toolResult + input tail.
+ *   - `resume`: prefix matches live ledger; send only new toolResult(s) + input tail.
  *   - `restore`: prefix matches a durable checkpoint stored in an assistant message's
  *     `source.replayState`; fork SQLite store at that checkpoint and replay only suffix.
  *   - `fresh`: no matching live prefix or checkpoint (new session, compaction, edit before checkpoint).
@@ -196,16 +196,41 @@ export function planTurn(messages, ledger) {
     ledger.entries.every((entry, idx) => entryMatchesMessage(entry, messages[idx]))
   ) {
     const tail = messages.slice(ledger.entries.length)
-    const first = tail[0]
-    const toolResult =
-      ledger.pendingToolCallId !== undefined &&
-      first?.role === 'tool' &&
-      String(first.toolCallId ?? first.source?.callId ?? '') === ledger.pendingToolCallId
-        ? first
-        : undefined
-    const input = toolResult ? tail.slice(1) : tail
-    if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
-      return { kind: 'resume', toolResult, input }
+    const expectedIds = Array.isArray(ledger.pendingToolCallIds)
+      ? ledger.pendingToolCallIds
+      : ledger.pendingToolCallId !== undefined
+        ? [ledger.pendingToolCallId]
+        : []
+    if (expectedIds.length === 0) {
+      if (tail.every(isInputMessage)) {
+        return { kind: 'resume', toolResult: undefined, toolResults: [], input: tail }
+      }
+    } else if (tail.length >= expectedIds.length) {
+      const expectedSet = new Set(expectedIds)
+      const seen = new Set()
+      const candidateResults = tail.slice(0, expectedIds.length)
+      let allMatched = true
+      for (const msg of candidateResults) {
+        if (msg?.role !== 'tool') {
+          allMatched = false
+          break
+        }
+        const callId = String(msg.toolCallId ?? msg.source?.callId ?? '')
+        if (!expectedSet.has(callId) || seen.has(callId)) {
+          allMatched = false
+          break
+        }
+        seen.add(callId)
+      }
+      const input = tail.slice(expectedIds.length)
+      if (allMatched && seen.size === expectedIds.length && input.every(isInputMessage)) {
+        return {
+          kind: 'resume',
+          toolResult: candidateResults.length === 1 ? candidateResults[0] : undefined,
+          toolResults: candidateResults,
+          input,
+        }
+      }
     }
   }
 

@@ -103,6 +103,8 @@ const LIST_CHANGED_TIMEOUT_MS = 5_000
 const HOLD_LIMIT_MS = 165_000
 const CANCEL_TIMEOUT_MS = 5_000
 const IDLE_STOP_MS = 10 * 60_000
+const TOOL_BATCH_WINDOW_MS = 15
+const TOOL_BATCH_MAX_WAIT_MS = 200
 
 const MCP_TOOL_NAME_RE = /\bmcp_(?:dsh-tools|ide-tools)_(\S+)/
 const GENERIC_MCP_TOKEN_RE = /\bmcp_(\S+)/
@@ -855,7 +857,8 @@ export class AgyBridgeHost {
   #conversation = undefined
   #ledger = undefined
   #pending = undefined
-  #queued = []
+  #collecting = undefined
+  #lateBatch = []
   #step = undefined
   #turn = undefined
   #turns = new Set()
@@ -864,7 +867,6 @@ export class AgyBridgeHost {
   #contextTokens = 0
   #contextWindow = undefined
   #localMaxContextTokens = undefined
-  #deferredSqliteRebuild = false
   #held = undefined
   #announced = new Map()
   #announcementWaiters = new Set()
@@ -893,6 +895,8 @@ export class AgyBridgeHost {
     announcementTimeoutMs = ANNOUNCEMENT_TIMEOUT_MS,
     startupTimeoutMs = STARTUP_TIMEOUT_MS,
     idleStopMs = IDLE_STOP_MS,
+    toolBatchWindowMs = TOOL_BATCH_WINDOW_MS,
+    toolBatchMaxWaitMs = TOOL_BATCH_MAX_WAIT_MS,
     schedule = scheduleTimer,
     readCheckpoint = readConversationCheckpoint,
     readBoundary = readNativeBoundary,
@@ -920,6 +924,8 @@ export class AgyBridgeHost {
       announcementTimeoutMs,
       startupTimeoutMs,
       idleStopMs,
+      toolBatchWindowMs: Number.isFinite(toolBatchWindowMs) && toolBatchWindowMs >= 0 ? toolBatchWindowMs : TOOL_BATCH_WINDOW_MS,
+      toolBatchMaxWaitMs: Number.isFinite(toolBatchMaxWaitMs) && toolBatchMaxWaitMs >= 0 ? toolBatchMaxWaitMs : TOOL_BATCH_MAX_WAIT_MS,
       schedule,
       readCheckpoint,
       readBoundary,
@@ -936,7 +942,7 @@ export class AgyBridgeHost {
   }
 
   get hasPendingTurn() {
-    return this.#turn !== undefined || this.#pending !== undefined || this.#step !== undefined
+    return this.#turn !== undefined || this.#pending !== undefined || this.#collecting !== undefined || this.#step !== undefined
   }
 
   get processStarts() {
@@ -1151,6 +1157,8 @@ export class AgyBridgeHost {
       const liveBoundary = this.#conversation?.id ? this.#inspectBoundary(this.#conversation.id) : undefined
 
       let plan = selection?.plan ?? (this.#contextDirty ? { kind: 'fresh', replay: messages } : planTurn(messages, this.#ledger))
+      const resumeToolResults = (p) =>
+        p?.kind === 'resume' ? (Array.isArray(p.toolResults) ? p.toolResults : (p.toolResult ? [p.toolResult] : [])) : []
       const parkedTurnMoves =
         this.#pending?.state !== 'detached' &&
         this.#pending !== undefined &&
@@ -1159,9 +1167,16 @@ export class AgyBridgeHost {
           this.#conversation.model !== options.model ||
           this.#conversation.requestedEffort !== options.reasoningEffort)
 
+      const initialPlanResults = resumeToolResults(plan)
+      const pendingMatches = initialPlanResults.length === 0 || (
+        this.#pending !== undefined &&
+        this.#pending.items.length === initialPlanResults.length &&
+        initialPlanResults.every((r) => this.#pending.byId.has(String(r.toolCallId ?? r.source?.callId ?? '')))
+      )
+
       if (
         plan.kind === 'resume' &&
-        (!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
+        (!this.#conversation || parkedTurnMoves || !pendingMatches)
       ) {
         plan = planTurn(messages, undefined)
       }
@@ -1172,11 +1187,9 @@ export class AgyBridgeHost {
           Math.ceil(((liveBoundary?.systemBytes ?? Buffer.byteLength(effectiveSystem, 'utf8')) + (liveBoundary?.toolBytes ?? 0)) / 4)
         if (plan.kind === 'resume' && liveBoundary) {
           const liveUsed = Math.max(liveBoundary.usage?.total ?? 0, liveBoundary.estimatedTokensUsed ?? 0)
-          const deltaTokens = estimateContent([...(plan.toolResult ? [plan.toolResult] : []), ...plan.input])
+          const deltaTokens = estimateContent([...resumeToolResults(plan), ...plan.input])
           if (liveBoundary.classification === 'unexpected' || liveUsed + deltaTokens >= localBudget) {
-            if (!(plan.toolResult && this.#pending?.state === 'parked' && this.#queued.length > 0)) {
-              plan = { kind: 'fresh', replay: messages }
-            }
+            plan = { kind: 'fresh', replay: messages }
           }
         }
         if (plan.kind === 'fresh') {
@@ -1190,7 +1203,7 @@ export class AgyBridgeHost {
         }
       }
 
-      let replay, history, resumedInput, resultBlocks
+      let replay, history, resumedInput, resultBlocksById
       const filterOutboundBlocks = (blocks, role) => {
         const cleaned = stripHarnessDevContextFromBlocks(blocks, { role })
         return cleaned.length > 0 ? cleaned : (blocks.length > 0 ? [{ type: 'text', text: '[Context omitted]' }] : blocks)
@@ -1198,44 +1211,49 @@ export class AgyBridgeHost {
       const prepare = async () => {
         if (this.#process?.canImport && plan.kind === 'resume') {
           // Never split a live MCP response into multiple executions. Import
-          // the complete call/result pair and all but the last user part
-          // before dispatch, while the old parked request can still be kept.
-          const result = plan.toolResult
-          if (result) resultBlocks = await this.#setup(toAcpContentBlocks(result.content, resolveImage))
+          // the complete parallel call/result batch and all but the last user
+          // part before dispatch, while the old parked batch can still be kept.
+          const results = resumeToolResults(plan)
+          resultBlocksById = new Map()
+          let anyOversized = false
+          for (const result of results) {
+            const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+            const blocks = await this.#setup(toAcpContentBlocks(result.content, resolveImage))
+            resultBlocksById.set(callId, blocks)
+            const textBytes = blocks
+              .filter((b) => b.type === 'text')
+              .reduce((sum, b) => sum + Buffer.byteLength(b.text, 'utf8'), 0)
+            const hasImages = blocks.some((b) => b.type === 'image')
+            // Route >8 KiB (and image) tool results directly through SQLite history instead of
+            // injecting `<tool_result>` into `<USER_REQUEST>` via steering.
+            if (textBytes > MCP_INLINE_TEXT_BYTES || hasImages) {
+              anyOversized = true
+            }
+          }
           const tail = await this.#setup(Promise.all(plan.input.map(async m =>
             projectPrompt(filterOutboundBlocks(await toAcpContentBlocks(m.content, resolveImage), m.role), m.id, 0, m.role))))
-          const resultTextBytes = result
-            ? resultBlocks.filter(b => b.type === 'text').reduce((sum, b) => sum + Buffer.byteLength(b.text, 'utf8'), 0)
-            : 0
-          const hasResultImages = Boolean(result && resultBlocks.some(b => b.type === 'image'))
-          // Route >8 KiB (and image) tool results directly through SQLite history instead of
-          // injecting `<tool_result>` into `<USER_REQUEST>` via steering.
-          const oversized = Boolean(result && (resultTextBytes > MCP_INLINE_TEXT_BYTES || hasResultImages))
           const budget = stepByteLimit('user')
           // A detached result may arrive with a larger envelope than a live
           // reply. Use the actual envelope rather than a guessed allowance.
-          const late = result && !oversized ? await lateToolResultPrompt(result, { allMessages: messages, resultBlocks }) : []
+          const late = []
+          if (!anyOversized) {
+            for (const result of results) {
+              const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+              late.push(...(await lateToolResultPrompt(result, { allMessages: messages, resultBlocks: resultBlocksById.get(callId) })))
+            }
+          }
           const prompts = tail.map(item => item.prompt)
-          const needsRebuild = this.#deferredSqliteRebuild || oversized || plan.input.length > 1 ||
+          const needsRebuild = anyOversized || plan.input.length > 1 ||
             Boolean(tail[0]?.promptParts) || Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget
           if (needsRebuild) {
-            if (result && this.#pending?.state === 'parked' && this.#queued.length > 0) {
-              // Preserve every queued parallel sibling tool call in this batch:
-              // drain siblings to DSH first, then rebuild SQLite once the batch finishes.
-              this.#deferredSqliteRebuild = true
-              resumedInput = []
-              plan = { ...plan, deferRebuildForSiblings: true }
-            } else {
-              this.#deferredSqliteRebuild = false
-              plan = { kind: 'fresh', replay: messages }
-            }
+            plan = { kind: 'fresh', replay: messages }
           } else resumedInput = prompts
         }
         if (selection && !this.#process?.canImport) {
           throw new Error('AGY compaction requires a worker supporting independent SQLite history import')
         }
         if (!this.#process?.canImport) {
-          const items = plan.kind === 'resume' ? [...(plan.toolResult ? [plan.toolResult] : []), ...plan.input] : plan.replay
+          const items = plan.kind === 'resume' ? [...resumeToolResults(plan), ...plan.input] : plan.replay
           for (const msg of items) {
             const body = typeof msg.content === 'string' ? msg.content : (msg.content ?? []).map(b =>
               b?.type === 'tool-call' ? b.arguments : b?.text ?? '').join('')
@@ -1389,7 +1407,6 @@ export class AgyBridgeHost {
           await this.#setup(this.#unloadConversation())
           this.#conversation = candidate
           this.#contextTokens = 0
-          this.#deferredSqliteRebuild = false
         } catch (error) {
           this.#conversation = previous
           try {
@@ -1438,7 +1455,6 @@ export class AgyBridgeHost {
         candidate.lastGeneration = this.#initialGeneration(sid)
         this.#conversation = candidate
         this.#contextTokens = 0
-        this.#deferredSqliteRebuild = false
       } else {
         await this.#setup(this.#configure(options.model, options.reasoningEffort))
       }
@@ -1447,38 +1463,33 @@ export class AgyBridgeHost {
       if (plan.kind === 'resume') {
         const pending = this.#pending
         if (pending?.drain) await this.#setup(pending.drain)
-        const detached = plan.toolResult && pending?.state === 'detached'
+        const results = resumeToolResults(plan)
+        const detached = results.length > 0 && pending?.state === 'detached'
         pending?.expiry.cancel()
-        if (plan.deferRebuildForSiblings) {
-          step.controller.signal.throwIfAborted()
-          if (this.#pending !== pending || !pending || pending.state !== 'parked') {
-            throw new Error('Antigravity CLI tool continuation was interrupted')
-          }
-          this.#releasePending()?.settle({
-            content: [{ type: 'text', text: '[Tool result deferred to SQLite history rebuild after parallel batch completes]' }],
-            isError: Boolean(plan.toolResult?.isError),
-          })
-          const sibling = this.#queued.shift()
-          if (sibling) this.#park(sibling, step)
-          await step.done.promise
-          return
-        }
         // Image resolution may outlive cancellation. Race only the read, never
         // the side effect that dispatches the continuation or settles MCP.
-        const resultOptions = { allMessages: messages, resolveImage, resultBlocks }
-        const delivery = plan.toolResult ? await Promise.race([
-          detached ? lateToolResultPrompt(plan.toolResult, resultOptions) : toolResultDelivery(plan.toolResult, resultOptions),
-          step.interrupted.promise,
-        ]) : undefined
+        const deliveries = results.length > 0
+          ? await Promise.race([
+              Promise.all(results.map(async (result) => {
+                const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+                const resultOptions = { allMessages: messages, resolveImage, resultBlocks: resultBlocksById?.get(callId) }
+                const payload = detached
+                  ? await lateToolResultPrompt(result, resultOptions)
+                  : await toolResultDelivery(result, resultOptions)
+                return { callId, payload }
+              })),
+              step.interrupted.promise,
+            ])
+          : []
         const tailBlocks = resumedInput ?? await Promise.race([
           Promise.all(plan.input.map(async m => filterOutboundBlocks(await inputBlocks(m, resolveImage), m.role))), step.interrupted.promise,
         ])
         step.controller.signal.throwIfAborted()
         if (detached) {
           this.#releasePending()
-          this.#prompt([...delivery, ...tailBlocks.flat()])
+          this.#prompt([...deliveries.flatMap((d) => d.payload), ...tailBlocks.flat()])
         } else {
-          const steer = [...(delivery?.prompt ?? []), ...tailBlocks.flat()]
+          const steer = [...deliveries.flatMap((d) => d.payload.prompt ?? []), ...tailBlocks.flat()]
           if (steer.length > 0) {
             const previous = this.#turn
             this.#prompt(steer)
@@ -1494,13 +1505,22 @@ export class AgyBridgeHost {
             }
           }
           if (pending?.drain) await this.#setup(pending.drain)
-          if (delivery) {
+          if (deliveries.length > 0) {
             if (this.#pending !== pending || !pending || pending.state !== 'parked') {
               throw new Error('Antigravity CLI tool continuation was interrupted')
             }
-            this.#releasePending()?.settle(delivery.mcp)
-            const sibling = this.#queued.shift()
-            if (sibling) this.#park(sibling, step)
+            const released = this.#releasePending()
+            for (const { callId, payload } of deliveries) {
+              const item = released?.byId.get(callId)
+              if (item && !item.settled) {
+                item.settled = true
+                item.settle(payload.mcp)
+              }
+            }
+            if (this.#lateBatch.length > 0) {
+              const lateItems = this.#lateBatch.splice(0)
+              this.#parkBatch(lateItems, step)
+            }
           }
         }
       } else {
@@ -1749,8 +1769,7 @@ export class AgyBridgeHost {
   #stopProcess() {
     const agy = this.#process
     this.#process = undefined
-    this.#deferredSqliteRebuild = false
-    if (this.#turn || this.#pending) this.#ledger = undefined
+    if (this.#turn || this.#pending || this.#collecting) this.#ledger = undefined
     this.#turn?.stopped.reject(new Error('Antigravity CLI turn stopped'))
     this.#turn = undefined
     for (const turn of this.#turns) {
@@ -1760,8 +1779,9 @@ export class AgyBridgeHost {
     }
     this.#turns.clear()
     const cancelled = errorOutput('Tool call cancelled: the host stopped this turn.')
-    this.#releasePending()?.settle(cancelled)
-    this.#dropQueued(cancelled)
+    this.#clearCollecting(cancelled)
+    this.#settlePending(this.#releasePending(), cancelled)
+    this.#dropLateBatch(cancelled)
     for (const waiter of this.#announcementWaiters) waiter.finish(false)
     this.#announced.clear()
     if (this.#conversation) this.#conversation.loaded = false
@@ -1811,7 +1831,6 @@ export class AgyBridgeHost {
       if (stage) return candidate
       this.#conversation = candidate
       this.#contextTokens = 0
-      this.#deferredSqliteRebuild = false
     } finally {
       if (this.#loading === loading) this.#loading = undefined
     }
@@ -1895,17 +1914,29 @@ export class AgyBridgeHost {
     return pending
   }
 
+  #settlePending(pending, output) {
+    if (!pending) return
+    for (const item of pending.items) {
+      if (!item.settled) {
+        item.settled = true
+        item.settle(output)
+      }
+    }
+  }
+
   #detach(pending) {
     if (this.#pending !== pending || pending.state !== 'parked') return
     pending.expiry.cancel()
-    this.#dropQueued(errorOutput('Tool call cancelled before execution: the turn was interrupted.'))
+    this.#clearCollecting(errorOutput('Tool call cancelled before execution: the turn was interrupted.'))
+    this.#dropLateBatch(errorOutput('Tool call cancelled before execution: the turn was interrupted.'))
     pending.state = 'cancelling'
     pending.drain = this.#cancelTurn().then(() => {
       if (this.#pending !== pending) {
         throw new Error('Antigravity CLI tool call was interrupted during cancellation')
       }
       pending.state = 'detached'
-      pending.settle(
+      this.#settlePending(
+        pending,
         errorOutput(
           'Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.',
         ),
@@ -1941,14 +1972,15 @@ export class AgyBridgeHost {
 
   async #abandonTurn() {
     this.#ledger = undefined
-    this.#deferredSqliteRebuild = false
+    this.#cancelCollectingTimer(this.#collecting)
     this.#pending?.expiry.cancel()
     try {
       if (this.#pending?.drain) await this.#pending.drain
       await this.#cancelTurn()
       const cancelled = errorOutput('Tool call cancelled: the supplied conversation changed.')
-      this.#releasePending()?.settle(cancelled)
-      this.#dropQueued(cancelled)
+      this.#clearCollecting(cancelled)
+      this.#settlePending(this.#releasePending(), cancelled)
+      this.#dropLateBatch(cancelled)
     } catch {
       this.#stopProcess()
     }
@@ -1990,17 +2022,13 @@ export class AgyBridgeHost {
       return errorOutput(describeToolArguments(tool, args, validation))
     }
     const result = deferred()
-    const pending = {
+    const item = {
       call: { id: `agy_${randomUUID().replaceAll('-', '')}`, name, arguments: args },
-      state: 'parked',
       settle: result.resolve,
-      expiry: this.#options.schedule(this.#options.holdLimitMs, () => {
-        if (this.#pending === pending) this.#detach(pending)
-        else pending.expired = true
-      }),
+      settled: false,
     }
-    if (live && !this.#pending) this.#park(pending, live)
-    else this.#queued.push(pending)
+    if (live && !this.#pending) this.#collectToolCall(item, live)
+    else this.#lateBatch.push(item)
     return await result.promise
   }
 
@@ -2035,31 +2063,148 @@ export class AgyBridgeHost {
     }
   }
 
-  #park(pending, step) {
+  #pendingAnnouncementCount() {
+    let total = 0
+    for (const count of this.#announced.values()) total += count
+    return total
+  }
+
+  #cancelCollectingTimer(collecting) {
+    if (!collecting?.timer) return
+    if (collecting.isImmediate) clearImmediate(collecting.timer)
+    else clearTimeout(collecting.timer)
+    collecting.timer = null
+    collecting.isImmediate = false
+  }
+
+  #clearCollecting(output) {
+    const collecting = this.#collecting
+    if (!collecting) return
+    this.#collecting = undefined
+    this.#cancelCollectingTimer(collecting)
+    if (output) {
+      for (const item of collecting.items) {
+        if (!item.settled) {
+          item.settled = true
+          item.settle(output)
+        }
+      }
+    }
+  }
+
+  #scheduleBatchFlush(collecting) {
+    this.#cancelCollectingTimer(collecting)
+    const elapsed = Date.now() - collecting.startedAt
+    const remainingMax = Math.max(0, this.#options.toolBatchMaxWaitMs - elapsed)
+    const hasMoreAnnounced = this.#pendingAnnouncementCount() > 0
+    const quietMs = this.#options.toolBatchWindowMs
+    const delayMs = hasMoreAnnounced
+      ? Math.min(Math.max(quietMs, 50), remainingMax)
+      : Math.min(quietMs, remainingMax)
+
+    const fire = () => {
+      if (this.#collecting !== collecting) return
+      collecting.timer = null
+      collecting.isImmediate = false
+      this.#flushCollecting(collecting)
+    }
+
+    if (delayMs <= 0) {
+      collecting.isImmediate = true
+      collecting.timer = setImmediate(fire)
+      collecting.timer.unref?.()
+    } else {
+      collecting.isImmediate = false
+      collecting.timer = setTimeout(fire, delayMs)
+      collecting.timer.unref?.()
+    }
+  }
+
+  #collectToolCall(item, step) {
+    let collecting = this.#collecting
+    if (!collecting || collecting.step !== step) {
+      if (collecting) this.#clearCollecting(errorOutput('Tool call cancelled: superseded by a new step.'))
+      collecting = { step, items: [], timer: null, isImmediate: false, startedAt: Date.now() }
+      this.#collecting = collecting
+    }
+    collecting.items.push(item)
+    this.#scheduleBatchFlush(collecting)
+  }
+
+  #flushCollecting(collecting) {
+    if (this.#collecting !== collecting) return
+    this.#collecting = undefined
+    this.#cancelCollectingTimer(collecting)
+    const { step, items } = collecting
+    if (
+      items.length === 0 ||
+      this.#step !== step ||
+      step.emitter.done ||
+      step.aborted ||
+      !this.#turn ||
+      this.#turn.cancelling ||
+      this.#pending
+    ) {
+      const cancelled = errorOutput('Tool call cancelled before execution: the step ended.')
+      for (const item of items) {
+        if (!item.settled) {
+          item.settled = true
+          item.settle(cancelled)
+        }
+      }
+      return
+    }
+    try {
+      this.#parkBatch(items, step)
+    } catch (err) {
+      const failed = errorOutput('Tool transport failed; the turn was stopped.')
+      for (const item of items) {
+        if (!item.settled) {
+          item.settled = true
+          item.settle(failed)
+        }
+      }
+      this.#fail(err)
+    }
+  }
+
+  #parkBatch(items, step) {
     const conversationId = this.#conversation?.id
     if (!conversationId) throw new Error('Antigravity CLI conversation is unavailable')
     if (this.#turn) this.#turn.hadToolCalls = true
+    const pending = {
+      items,
+      byId: new Map(items.map((item) => [item.call.id, item])),
+      state: 'parked',
+      drain: undefined,
+      expiry: this.#options.schedule(this.#options.holdLimitMs, () => {
+        if (this.#pending === pending) this.#detach(pending)
+      }),
+    }
     this.#pending = pending
     this.#releaseHeld(step.emitter)
-    step.emitter.toolCall(pending.call)
+    for (const item of items) {
+      step.emitter.toolCall(item.call)
+    }
     const stepUsage = this.#resolveStepUsage(conversationId, { hadToolCalls: true, final: false })
     step.emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
     const assistantMsg = step.emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
-    const checkpoint = this.#deferredSqliteRebuild ? undefined : this.#recordCheckpoint(conversationId, digest, step)
+    const checkpoint = this.#recordCheckpoint(conversationId, digest, step)
     const payload = { type: 'antigravityCli', conversationId, digest, ...(checkpoint ? { checkpoint } : {}) }
     if (!this.#retainReply(step, conversationId)) return
     step.emitter.finish('tool-calls', payload)
-    this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id }
+    this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallIds: items.map((item) => item.call.id) }
     step.done.resolve()
-    if (pending.expired) this.#detach(pending)
   }
 
-  #dropQueued(output) {
-    for (const call of this.#queued.splice(0)) {
-      call.expiry.cancel()
-      call.settle(output)
+  #dropLateBatch(output) {
+    for (const item of this.#lateBatch.splice(0)) {
+      if (!item.settled) {
+        item.settled = true
+        item.settle(output)
+      }
     }
   }
 
@@ -2137,6 +2282,7 @@ export class AgyBridgeHost {
         const waiter = [...this.#announcementWaiters].find((w) => w.name === name)
         if (waiter) waiter.finish(true)
         else this.#announced.set(name, (this.#announced.get(name) ?? 0) + 1)
+        if (this.#collecting) this.#scheduleBatchFlush(this.#collecting)
         return
       }
       default:
@@ -2184,7 +2330,7 @@ export class AgyBridgeHost {
     if (this.#turn !== turn || turn.cancelling) return
     this.#turn = undefined
     const step = this.#step
-    if (!step || step.emitter.done || this.#pending) {
+    if (!step || step.emitter.done || this.#pending || this.#collecting) {
       this.#fail(new Error('Antigravity CLI ended a turn while its tool was still parked'))
       return
     }

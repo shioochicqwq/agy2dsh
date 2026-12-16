@@ -1087,3 +1087,91 @@ test('agent factory routes resume by recorded preset without claiming a write ha
     rmSync(workDir, { recursive: true, force: true })
   }
 })
+
+test('DSH 0.3.0-rc.2 ReactLoopAgent executes concurrent AGY MCP tools genuinely in parallel and resumes cleanly', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
+  let inFlight = 0
+  let peakParallel = 0
+  const barrier = Promise.withResolvers()
+
+  const { startTransport } = createRealMcpScriptedTransport(
+    async ({ sessionId, mcpClient, emitUpdate }) => {
+      // Emit two concurrent tool calls in one batch over real TCP McpBridge
+      emitUpdate({ sessionUpdate: 'tool_call', title: 'mcp_ide-tools_parallel_probe' })
+      emitUpdate({ sessionUpdate: 'tool_call', title: 'mcp_ide-tools_parallel_probe' })
+      const [r1, r2] = await Promise.all([
+        mcpClient.rpc('tools/call', {
+          name: 'parallel_probe',
+          arguments: { tag: 'first' },
+          _meta: { 'antigravity.google/conversation_id': sessionId },
+        }),
+        mcpClient.rpc('tools/call', {
+          name: 'parallel_probe',
+          arguments: { tag: 'second' },
+          _meta: { 'antigravity.google/conversation_id': sessionId },
+        }),
+      ])
+      emitUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: `PARALLEL=${r1.content[0].text}+${r2.content[0].text}` },
+      })
+      return { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } }
+    },
+  )
+
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
+  let disposeAgent
+  try {
+    ctx.tools.register({
+      name: 'parallel_probe',
+      description: 'Barrier-synchronized probe that only completes when two calls execute concurrently.',
+      isConcurrencySafe: () => true,
+      parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      async execute(args) {
+        inFlight++
+        peakParallel = Math.max(peakParallel, inFlight)
+        try {
+          if (inFlight >= 2) barrier.resolve()
+          // Under serial execution this barrier would time out; true parallel execution releases immediately.
+          await Promise.race([
+            barrier.promise,
+            new Promise((_, reject) => setTimeout(() => reject(new Error('tools did not run in parallel')), 2000)),
+          ])
+          return `ok:${args.tag}`
+        } finally {
+          inFlight--
+        }
+      },
+    })
+
+    const created = await ctx.agents.create({
+      sessionId: `sess_par_${randomUUID()}`,
+      meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    disposeAgent = created.dispose
+    created.agent.send(
+      mods.createUserMessage({ content: [{ type: 'text', text: 'RUN_PARALLEL' }], source: { kind: 'user' } }),
+      'next-turn',
+      true,
+    )
+    await created.agent.whenIdle()
+
+    assert.equal(peakParallel, 2, 'DSH ReactLoopAgent must execute both AGY tool calls concurrently')
+    const msgs = created.agent.session.deriveMessages()
+    const assistantWithCalls = msgs.find((m) => m.role === 'assistant' && m.content.some((b) => b.type === 'tool-call'))
+    assert.equal(
+      assistantWithCalls.content.filter((b) => b.type === 'tool-call').length,
+      2,
+      'both concurrent tool calls must appear in a single assistant message',
+    )
+    assert.equal(msgs.at(-1).content.map((b) => b.text).join(''), 'PARALLEL=ok:first+ok:second')
+  } finally {
+    await disposeAgent?.().catch(() => {})
+    await adapter.disposeAll().catch(() => {})
+    await ctx.fiber.dispose().catch(() => {})
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})

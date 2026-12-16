@@ -14,7 +14,7 @@ import { sweepOwnedOrphanConversations } from '../src/acp/conversation-lifetime.
 import { importConversation } from '../src/acp/conversation-store.mjs'
 import { DSH_APP_DATA } from '../src/acp/dsh-generation.mjs'
 import { prepareHistory } from '../src/acp/native-history.mjs'
-import { one } from '../src/acp/protobuf.mjs'
+import { fields, one } from '../src/acp/protobuf.mjs'
 import { transcriptDigest } from '../src/acp/reconcile.mjs'
 import { agyPlatformKey } from '../src/acp/agy-binary.mjs'
 import { BUILDS, prepareRuntime } from '../src/acp/compatible-runtime.mjs'
@@ -259,7 +259,7 @@ test('pure AGY-only compaction recursively summarizes along tool-pair boundaries
 
 // ── Item 3: >8 KiB tool result -> SQLite + preserve parallel siblings + tool name prefix mapping ──
 
-test('AgyBridgeHost routes >8 KiB tool results via SQLite, preserves parallel sibling calls, and maps bridge tool names with mcp_dsh-tools_', async (t) => {
+test('AgyBridgeHost delivers parallel tool calls in one batch and routes mixed <=8 KiB / >8 KiB results via unified SQLite rebuild with mcp_dsh-tools_ prefix', async (t) => {
   const f = fixture(t)
   const promptsSent = []
   const importedConversationIds = []
@@ -294,18 +294,20 @@ test('AgyBridgeHost routes >8 KiB tool results via SQLite, preserves parallel si
             activeTurnResolve = resolve
             queueMicrotask(async () => {
               if (promptsSent.length === 1) {
-                // Emit TWO parallel tool calls in one batch
+                // Emit THREE parallel tool calls in one batch (small + >8 KiB + small)
                 onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'big.txt' } } })
                 onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_glob', rawInput: { pattern: '*.js' } } })
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'small.txt' } } })
                 const p1 = onCall('read', { path: 'big.txt' }, sessionId)
                 const p2 = onCall('glob', { pattern: '*.js' }, sessionId)
-                await Promise.all([p1, p2])
+                const p3 = onCall('read', { path: 'small.txt' }, sessionId)
+                await Promise.all([p1, p2, p3])
                 if (activeTurnResolve === resolve) {
                   activeTurnResolve = null
                   resolve({ stopReason: 'end_turn' })
                 }
               } else {
-                onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'BOTH_RECEIVED' } } })
+                onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ALL_THREE_RECEIVED' } } })
                 activeTurnResolve = null
                 resolve({ stopReason: 'end_turn' })
               }
@@ -321,43 +323,239 @@ test('AgyBridgeHost routes >8 KiB tool results via SQLite, preserves parallel si
     { name: 'read', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
     { name: 'glob', description: 'Glob files', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
   ]
-  const u1 = user('read big.txt and glob')
+  const u1 = user('read big.txt, glob, and read small.txt in parallel')
   const s1 = await Array.fromAsync(host.stream({ ...primary, messages: [u1], tools }, { cwd: f.cwd }))
   assert.equal(s1.at(-1).reason.kind, 'tool-calls')
-  const tc1 = s1.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
-  assert.equal(tc1.name, 'read')
-  const a1 = { role: 'assistant', content: [tc1], source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
+  const callBlocks = s1.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
+  assert.equal(callBlocks.length, 3, 'all 3 concurrent tool calls must be delivered in one single step')
+  assert.deepEqual(callBlocks.map(b => b.name), ['read', 'glob', 'read'])
+  const [tc1, tc2, tc3] = callBlocks
+  const a1 = { role: 'assistant', content: callBlocks, source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
 
-  // tc1 returns 10 KiB (> 8 KiB MCP_INLINE_TEXT_BYTES) -> must NOT drop sibling tc2 and must NOT steer <tool_result>
+  // Mixed-size parallel results: tc1 > 8 KiB, tc2 & tc3 <= 8 KiB -> unified SQLite rebuild preserving all 3 pairs!
   const bigOutput = 'BIG_DATA_'.repeat(1200)
   const tr1 = { role: 'tool', toolCallId: tc1.id, toolName: 'read', content: [{ type: 'text', text: bigOutput }] }
-  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1], tools }, { cwd: f.cwd }))
-  assert.equal(s2.at(-1).reason.kind, 'tool-calls', 'parallel sibling tool call must be delivered, not dropped')
-  const tc2 = s2.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
-  assert.equal(tc2.name, 'glob')
-  assert.equal(cancelCount, 0, 'must not cancel turn before sibling finishes')
-  const a2 = { role: 'assistant', content: [tc2], source: { kind: 'model', ...primary, replayState: s2.at(-1).replayState } }
   const tr2 = { role: 'tool', toolCallId: tc2.id, toolName: 'glob', content: [{ type: 'text', text: 'index.js' }] }
+  const tr3 = { role: 'tool', toolCallId: tc3.id, toolName: 'read', content: [{ type: 'text', text: 'small-content' }] }
 
-  // Now sibling tc2 settles -> SQLite rebuild imports BOTH tc1 (full 10 KiB) and tc2 (index.js) with mcp_dsh-tools_ prefix!
-  const s3 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1, a2, tr2], tools }, { cwd: f.cwd }))
-  assert.equal(s3.at(-1).reason.kind, 'stop')
-  assert.equal(s3.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'BOTH_RECEIVED')
+  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr2, tr1, tr3], tools }, { cwd: f.cwd }))
+  assert.equal(s2.at(-1).reason.kind, 'stop')
+  assert.equal(s2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'ALL_THREE_RECEIVED')
   assert.equal(importedConversationIds.length, 1, 'should rebuild via SQLite import')
+  assert.equal(cancelCount, 1, 'cancels old parked turn once for unified rebuild')
   assert.ok(!promptsSent.some(p => p.text.includes('<tool_result')), 'must NEVER inject >8 KiB tool result into <USER_REQUEST>')
 
   const importedId = importedConversationIds[0]
   const rows = f.withDb(importedId, db => db.prepare('SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx').all())
-  const toolCalls = rows.filter(r => r.step_type === 15).map(r => one(one(one(r.step_payload, 20), 7), 2).toString())
+  const assistantSteps = rows.filter(r => r.step_type === 15)
+  assert.equal(assistantSteps.length, 1, 'parallel batch imports as one single type-15 assistant step')
+  const toolCalls = fields(one(assistantSteps[0].step_payload, 20))
+    .filter(field => field.number === 7)
+    .map(field => one(field.value, 2).toString())
   const toolResults = rows.filter(r => r.step_type === 132).map(r => ({
     name: one(one(r.metadata, 4), 2).toString(),
     text: one(one(one(r.step_payload, 140), 2), 1).toString(),
   }))
-  assert.deepEqual(toolCalls, ['mcp_dsh-tools_read', 'mcp_dsh-tools_glob'])
+  assert.deepEqual(toolCalls, ['mcp_dsh-tools_read', 'mcp_dsh-tools_glob', 'mcp_dsh-tools_read'])
   assert.deepEqual(toolResults, [
-    { name: 'mcp_dsh-tools_read', text: bigOutput },
     { name: 'mcp_dsh-tools_glob', text: 'index.js' },
+    { name: 'mcp_dsh-tools_read', text: bigOutput },
+    { name: 'mcp_dsh-tools_read', text: 'small-content' },
   ])
+})
+
+test('AgyBridgeHost hot-reuses live ACP turn for parallel <=8 KiB tool results (even out-of-order) with accurate single-step usage', async (t) => {
+  const f = fixture(t)
+  const boundaries = [
+    { generation: 0, maxContextTokens: 262_144, usage: { input: 1000, output: 120, cacheRead: 4000, total: 5120 } },
+    { generation: 1, maxContextTokens: 262_144, usage: { input: 600, output: 180, cacheRead: 5200, total: 5980 } },
+  ]
+  let boundaryIdx = -1
+  let promptCount = 0
+  let loadCount = 0
+  let cancelCount = 0
+  const settledReplies = {}
+
+  const host = new AgyBridgeHost({
+    geminiDir: f.cwd,
+    readBoundary: () => (boundaryIdx >= 0 ? boundaries[boundaryIdx] : { generation: null, maxContextTokens: 262_144 }),
+    startTransport: async ({ onCall, onUpdate }) => {
+      const exit = Promise.withResolvers()
+      return {
+        exited: exit.promise,
+        close: () => exit.resolve(0),
+        mcpChannelMode: 'unified',
+        connection: {
+          initialize: async () => hello,
+          newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+          closeSession: async () => ({}),
+          loadSession: async ({ sessionId }) => { loadCount++; return { sessionId, configOptions } },
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async () => { cancelCount++ },
+          prompt: ({ sessionId }) => new Promise((resolve) => {
+            promptCount++
+            queueMicrotask(async () => {
+              boundaryIdx = 0
+              onUpdate({ sessionId, update: { sessionUpdate: 'usage_update', used: 5120, size: 1_048_576 } })
+              onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'a.txt' } } })
+              onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'b.txt' } } })
+              onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_glob', rawInput: { pattern: '*.md' } } })
+              // Simulate slight arrival jitter (3ms) between concurrent MCP calls
+              const p1 = onCall('read', { path: 'a.txt' }, sessionId)
+              await delay(3)
+              const p2 = onCall('read', { path: 'b.txt' }, sessionId)
+              await delay(3)
+              const p3 = onCall('glob', { pattern: '*.md' }, sessionId)
+              const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+              settledReplies.a = r1.content[0].text
+              settledReplies.b = r2.content[0].text
+              settledReplies.g = r3.content[0].text
+              boundaryIdx = 1
+              onUpdate({ sessionId, update: { sessionUpdate: 'usage_update', used: 5980, size: 1_048_576 } })
+              onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${settledReplies.a}|${settledReplies.b}|${settledReplies.g}` } } })
+              resolve({ stopReason: 'end_turn', usage: { inputTokens: 9999, outputTokens: 999, totalTokens: 10998 } })
+            })
+          }),
+        },
+      }
+    },
+  })
+  t.after(() => host.dispose({ deleteOwned: true }))
+
+  const tools = [
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { name: 'glob', description: 'Glob', parameters: { type: 'object', properties: { pattern: { type: 'string' } } } },
+  ]
+  const u1 = user('inspect three files')
+  const s1 = await Array.fromAsync(host.stream({ ...primary, messages: [u1], tools }, { cwd: f.cwd }))
+  assert.equal(s1.at(-1).reason.kind, 'tool-calls')
+  const calls = s1.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
+  assert.equal(calls.length, 3)
+  const uStep1 = s1.filter(c => c.type === 'usage')
+  assert.equal(uStep1.length, 1, 'single usage emission for the whole parallel batch')
+  assert.deepEqual(uStep1[0].usage, { inputTokens: 1000, outputTokens: 120, cacheReadTokens: 4000, totalTokens: 5120 })
+
+  const a1 = { role: 'assistant', content: calls, source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
+  // Return results out-of-order (c3, c1, c2) to prove ID-based parallel settlement
+  const tr3 = { role: 'tool', toolCallId: calls[2].id, toolName: 'glob', content: [{ type: 'text', text: 'README.md' }] }
+  const tr1 = { role: 'tool', toolCallId: calls[0].id, toolName: 'read', content: [{ type: 'text', text: 'A_BODY' }] }
+  const tr2 = { role: 'tool', toolCallId: calls[1].id, toolName: 'read', content: [{ type: 'text', text: 'B_BODY' }] }
+
+  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr3, tr1, tr2], tools }, { cwd: f.cwd }))
+  assert.equal(s2.at(-1).reason.kind, 'stop')
+  assert.equal(s2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'A_BODY|B_BODY|README.md')
+  assert.deepEqual(settledReplies, { a: 'A_BODY', b: 'B_BODY', g: 'README.md' })
+  assert.equal(promptCount, 1, 'hot-reuse must stay on the same single ACP prompt turn')
+  assert.equal(loadCount, 0, 'hot-reuse must not trigger SQLite rebuild')
+  assert.equal(cancelCount, 0, 'hot-reuse must not cancel the ACP turn')
+  assert.deepEqual(s2.find(c => c.type === 'usage')?.usage, { inputTokens: 600, outputTokens: 180, cacheReadTokens: 5200, totalTokens: 5980 })
+})
+
+test('AgyBridgeHost parallel batch handles abort during collection and shared holdLimitMs detach without cascading queued timeout', async (t) => {
+  const f = fixture(t)
+  const timers = []
+  const fakeSchedule = (ms, cb) => {
+    const entry = { ms, cb, cancelled: false }
+    timers.push(entry)
+    return { cancel() { entry.cancelled = true } }
+  }
+  let activeResolve = null
+  let cancelCount = 0
+  const mcpReplies = []
+  const promptHistory = []
+
+  const host = new AgyBridgeHost({
+    geminiDir: f.cwd,
+    holdLimitMs: 120_000,
+    toolBatchWindowMs: 25,
+    schedule: fakeSchedule,
+    startTransport: async ({ onCall, onUpdate }) => {
+      const exit = Promise.withResolvers()
+      return {
+        exited: exit.promise,
+        close: () => exit.resolve(0),
+        mcpChannelMode: 'unified',
+        connection: {
+          initialize: async () => hello,
+          newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+          closeSession: async () => ({}),
+          loadSession: async ({ sessionId }) => ({ sessionId, configOptions }),
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async () => {
+            cancelCount++
+            const res = activeResolve
+            activeResolve = null
+            res?.({ stopReason: 'cancelled' })
+          },
+          prompt: ({ sessionId, prompt }) => new Promise((resolve) => {
+            const text = prompt.map(b => b.text || '').join('\n')
+            promptHistory.push(text)
+            activeResolve = resolve
+            queueMicrotask(async () => {
+              if (text.includes('DETACH_PARALLEL')) {
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: '1' } } })
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: '2' } } })
+                const [r1, r2] = await Promise.all([
+                  onCall('read', { path: '1' }, sessionId),
+                  onCall('read', { path: '2' }, sessionId),
+                ])
+                mcpReplies.push(r1, r2)
+              } else if (text.includes('ABORT_COLLECT')) {
+                onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'abort' } } })
+                const r = await onCall('read', { path: 'abort' }, sessionId)
+                mcpReplies.push(r)
+              } else {
+                onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DETACHED_RESUMED_OK' } } })
+                activeResolve = null
+                resolve({ stopReason: 'end_turn' })
+              }
+            })
+          }),
+        },
+      }
+    },
+  })
+  t.after(() => host.dispose({ deleteOwned: true }))
+
+  const tools = [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } }]
+
+  // Part A: Parked parallel batch uses ONE shared holdLimitMs timer -> firing it detaches BOTH calls cleanly
+  const u1 = user('DETACH_PARALLEL')
+  const s1 = await Array.fromAsync(host.stream({ ...primary, messages: [u1], tools }, { cwd: f.cwd }))
+  const calls = s1.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
+  assert.equal(calls.length, 2)
+  const holdTimers = timers.filter(tm => tm.ms === 120_000 && !tm.cancelled)
+  assert.equal(holdTimers.length, 1, 'parallel batch must use exactly one shared holdLimitMs timer')
+
+  // Fire shared holdLimitMs timer while DSH is still executing both tools
+  holdTimers[0].cb()
+  await delay(10)
+  assert.equal(cancelCount, 1)
+  assert.equal(mcpReplies.length, 2, 'both parked MCP calls settle with detach notice')
+  assert.ok(mcpReplies.every(r => r.isError && r.content[0].text.includes('Tool transport cancelled')))
+
+  // Resume with both completed results -> both delivered in lateToolResultPrompt on the same conversation!
+  const a1 = { role: 'assistant', content: calls, source: { kind: 'model', ...primary, replayState: s1.at(-1).replayState } }
+  const tr1 = { role: 'tool', toolCallId: calls[0].id, toolName: 'read', content: [{ type: 'text', text: 'LATE_ONE' }] }
+  const tr2 = { role: 'tool', toolCallId: calls[1].id, toolName: 'read', content: [{ type: 'text', text: 'LATE_TWO' }] }
+  const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1, tr2], tools }, { cwd: f.cwd }))
+  assert.equal(s2.at(-1).reason.kind, 'stop')
+  assert.equal(s2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'DETACHED_RESUMED_OK')
+  assert.match(promptHistory.at(-1), /LATE_ONE/)
+  assert.match(promptHistory.at(-1), /LATE_TWO/)
+
+  // Part B: Aborting during batch collection window cleans up #collecting fail-closed
+  const abort = new AbortController()
+  const prevReplies = mcpReplies.length
+  const abortPromise = Array.fromAsync(host.stream({ ...primary, messages: [user('ABORT_COLLECT')], tools, signal: abort.signal }, { cwd: f.cwd }))
+  await delay(5) // inside 25ms collection window
+  abort.abort()
+  const abortedChunks = await abortPromise
+  assert.equal(abortedChunks.at(-1).reason.kind, 'aborted')
+  await delay(5)
+  assert.equal(mcpReplies.length, prevReplies + 1, 'collected MCP call must be settled on abort')
+  assert.equal(mcpReplies.at(-1).isError, true)
+  assert.equal(host.hasPendingTurn, false)
 })
 
 test('prepareHistory toolNamePrefix prefixes bridge tool names without double-prefixing or changing transcriptDigest', async () => {
