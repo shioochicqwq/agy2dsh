@@ -1,0 +1,51 @@
+// Portable, credential-free package metadata and npm pack content check.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { AGY2DSH_VERSION, DSH_PINNED_VERSION } from '../src/version.mjs'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+assert.equal(manifest.name, 'agy2dsh')
+assert.match(manifest.version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
+assert.equal(AGY2DSH_VERSION, manifest.version)
+assert.equal(manifest.engines.dsh, '0.3.0-rc.2')
+assert.equal(DSH_PINNED_VERSION, manifest.engines.dsh)
+assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh'], DSH_PINNED_VERSION)
+assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
+assert.ok(manifest.files.includes('src') && manifest.files.includes('locale') && manifest.files.includes('LICENSE'))
+assert.equal(statSync(join(root, manifest.main)).isFile(), true)
+assert.equal(statSync(join(root, manifest.bin.agy2dsh)).isFile(), true)
+for (const [name, target] of Object.entries(manifest.exports)) {
+  if (typeof target !== 'string') continue
+  if (target.includes('*')) {
+    assert.ok(target.endsWith('*.json') && existsSync(join(root, target.replace('*.json', 'en.json'))), `${name}: missing locale export`)
+  } else assert.equal(statSync(join(root, target)).isFile(), true, `${name}: missing export ${target}`)
+}
+for (const required of ['README.md', 'LICENSE', 'NOTICE', 'cordis.patch.yml', 'bin/agy2dsh.mjs', 'src/index.mjs',
+  'src/dsh-plugin/legacy-native-source.mjs', 'src/acp/compatible-runtime.mjs', 'src/dsh-plugin/retention.mjs',
+  'scripts/generate-presets.mjs', 'docs/install.md', 'docs/compatibility.md', 'docs/host-actions.md',
+  'locale/en.json', 'locale/zh.json', 'src/vendor/pi/LICENSE']) {
+  const full = join(root, required)
+  assert.equal(statSync(full).isFile(), true, `missing ${required}`)
+}
+const output = execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
+  ['pack', '--dry-run', '--json', '--ignore-scripts'],
+  { cwd: root, encoding: 'utf8', shell: process.platform === 'win32', env: { ...process.env, npm_config_loglevel: 'error' } })
+const [packed] = JSON.parse(output)
+assert.equal(packed.name, manifest.name)
+assert.equal(packed.version, manifest.version)
+const entries = packed.files.map(file => file.path)
+assert.ok(entries.includes('package.json') && entries.includes('src/index.mjs') && entries.includes('bin/agy2dsh.mjs'))
+assert.ok(entries.includes('cordis.patch.yml') && entries.includes('LICENSE') && entries.includes('NOTICE'))
+assert.ok(entries.includes('scripts/generate-presets.mjs') && entries.includes('src/dsh-plugin/legacy-native-source.mjs'))
+for (const entry of entries) {
+  assert.ok(!entry.startsWith('/') && !entry.split('/').includes('..'), `unsafe pack entry ${entry}`)
+  assert.equal(statSync(join(root, entry)).isFile(), true, `pack entry does not exist: ${entry}`)
+  assert.ok(!/^(?:test|delivery|\.github|node_modules|\.git)\//.test(entry), `local-only entry packed: ${entry}`)
+  assert.ok(!/\.(?:tgz|db|exe|py|log|zstd)$/i.test(entry), `unexpected artifact packed: ${entry}`)
+  assert.ok(!/(?:^|\/)(?:token|credentials?)(?:\.|$)/i.test(entry), `credential-like entry packed: ${entry}`)
+}
+console.log(JSON.stringify({ package: packed.name, version: packed.version, files: packed.entryCount, unpackedSize: packed.unpackedSize, ok: true }))
