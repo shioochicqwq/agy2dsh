@@ -6,7 +6,7 @@
 
 | 项目 | 范围 |
 |---|---|
-| DSH | Web profile 及保留四个上游编码预设的派生组合。`engines.dsh` 与可选 peer 精确匹配 `0.3.0-rc.2`。Desktop 需看应用内置的 DSH 版本 |
+| DSH | Web profile、保留四个上游编码预设的派生组合，以及官方 Desktop `0.3.0-rc.2` 的隔离 profile。`engines.dsh` 与可选 peer 精确匹配 `0.3.0-rc.2`。其他 Desktop 版本需先看应用内置的 DSH 版本 |
 | 宿主 | Linux x64（glibc）、Windows x64。Node `^24.22.3` 或 `>=26.13.1`，使用宿主提供的 `node:sqlite`、子进程、标准输入输出和本机回环通信 |
 | AGY 运行环境 | 固定 Google 原版 **1.5.28** 对应平台构建。Linux 历史包为压缩包，使用系统 `tar` 提取。Windows 历史包为可执行文件 |
 | 其他平台 | Linux musl、ARM64、macOS、Android、Termux 与手机 PRoot 不在自动兼容运行环境的支持范围内。其他版本的 AGY 可以留在系统中使用 |
@@ -43,6 +43,8 @@
 | 旧版 CLI 与移动端调查 | 当时默认 `headless`、`sdk`、`sdk-minimal`、`acp` 组合缺少四个 Web 预设。Go Remote 研究覆盖客户端资料、旧 Remote 转发及 `session/modelCatalog` 迁往 `models/catalog` 的差异。Go Local 调查基于 Ubuntu/PRoot 预检 |
 
 ### Windows Desktop
+
+2026-12-16，dj-pc 的官方 Desktop `0.3.0.0`（文件版本 `0.3.0-rc.2`，内置 Node `24.22.3`、Chrome 152）通过隔离 `DSH_HOME` 和独立 Electron 用户数据目录完成插件入口验收，未替换或重启正式 Desktop。通过官方插件页从本地目录安装并点击「立即启用」候选 `0.3.1`；`agy2dsh` 的 83 个包文件与交付包逐一哈希一致，自动准备的 `dsh-guarded` 副本就绪且 SHA-256 与既有 Windows 验收一致。设置页显示 AGY 登录已就绪、ACP 模型目录列出 8 个模型、「由 DSH 接管压缩」默认开启；正常选择器选择 `Gemini 4 Hydrogen` 并发送真实请求。该请求及随后 Low 档尝试均收到 AGY 上游 `429 RESOURCE_EXHAUSTED`，已在有限尝试后停止；正常退出并重启隔离 Desktop 后，同一会话、两轮记录和模型选择仍可恢复。实际 Desktop 推理成功结果尚待账号配额恢复后补验。正式用户配置、会话和现有插件未改动。
 
 2026-12-14，dj-pc 通过应用内更新从 `0.2.2-rc.3` 升至 `0.3.0-rc.1`。内置 Node 24.22.3、Electron 44.11.5、pnpm 11.28.5，应用签名有效，原 profiles 和会话保留。通过插件页安装 `agy2dsh 0.2.1`，当时的菜单还包含 Optimized。Standard 使用 DeepSeek 完成请求并调用 `pwsh` 执行 `Get-Location`，`/compact` 压缩 6 条历史，重启 Host 后会话与摘要恢复。退出应用后通过内置 CLI 完成卸载和重装，未执行 Desktop 版本回退。
 

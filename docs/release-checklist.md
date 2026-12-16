@@ -2,6 +2,8 @@
 
 目标宿主为 DSH `0.3.0-rc.2`。本次候选聚焦 Linux 和 Windows x64 的实包安装、升级恢复、守卫和有界 Hydrogen 验收。随包清单注明构建时已验证内容，实包哈希及安装后的结果在包外交付记录中单列。未勾选项保留为完整发布时的检查范围。旧版实测见[历史记录](research/native-host-services-audit.md)。
 
+本次补充：官方 Desktop `0.3.0-rc.2` 的隔离安装、启用、设置默认值、模型选择与正常重启恢复已验收；真实 Hydrogen 请求因 AGY 上游配额 `429 RESOURCE_EXHAUSTED` 尚未取得首次成功回复。最小无凭据 CI 工作流和本地等价检查已加入，远端 GitHub Actions 尚未运行。
+
 ## 版本与交付包
 
 - [ ] 记录提交、包版本、平台和架构、Node、DSH、pnpm、AGY 原版及运行副本摘要。核对 `engines.dsh`、可选 peer、包描述、语言资源、CLI、ACP/MCP 版本和设置页文案。
