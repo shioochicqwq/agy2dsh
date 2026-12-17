@@ -19,8 +19,8 @@
    - **DSH Web / CLI**：
 
      ```sh
-     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.3.3/agy2dsh-0.3.3.tgz
-     dsh plugin --profile web add ./agy2dsh-0.3.3.tgz
+     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.4.0/agy2dsh-0.4.0.tgz
+     dsh plugin --profile web add ./agy2dsh-0.4.0.tgz
      ```
 
    - **DSH Desktop**：将 `agy2dsh-<version>.tgz` 解压到固定目录（如 `tar -xzf agy2dsh-<version>.tgz` 得到 `package/`），在 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径并点击 **立即启用**。本地目录会以链接方式被宿主引用，请保留在固定位置。
