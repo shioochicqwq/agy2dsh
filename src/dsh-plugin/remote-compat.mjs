@@ -1,6 +1,6 @@
 /**
- * Remote compatibility helpers for upstream `ccch1mneyyy/dsh-Go` (v1.7.0, AGPL-3.0)
- * and `liguobao/ds-harness-remote` (0.6.9, MIT).
+ * Remote compatibility helpers for upstream `ccch1mneyyy/dsh-Go` (v1.7.0)
+ * and `liguobao/ds-harness-remote` (0.6.9).
  *
  * ZERO new wire protocol is created here:
  *   - A `dsh-Go`-style client connects to DSH Web (`dsh web`) over SSH tunnel OR
@@ -19,7 +19,6 @@
 export const UPSTREAM_DSH_GO = Object.freeze({
   repo: 'https://github.com/ccch1mneyyy/dsh-Go',
   verifiedRelease: 'v1.7.0',
-  license: 'AGPL-3.0',
   remoteClientPackage: 'packages/dsh_client + packages/dsh_remote',
   hostRelayPlugin: {
     name: 'ds-harness-remote',

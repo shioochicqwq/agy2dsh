@@ -14,13 +14,25 @@
 
    如果自定义了安装位置，请将引号内的路径替换为 `agy.exe` 的实际绝对路径。
 
-2. 在 DSH **插件** 页添加收到的 `agy2dsh` 组合包并启用，按宿主提示完成加载。若使用 Web CLI，可直接安装收到的包，路径换为包在宿主上的实际位置。
+2. 从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`（例如 `agy2dsh-0.3.2.tgz`），并在 DSH 中安装启用：
 
-```sh
-dsh plugin --profile web add "/absolute/path/agy2dsh.tgz"
-```
+   - **DSH Web / CLI**：
 
-在官方 Desktop 中，可从 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径，安装完成后点击 **立即启用**。本地目录会以链接方式被宿主引用，请把它保留在固定位置；如果收到的是 `agy2dsh.tgz`，先解压到目标目录。上面的 Web CLI 命令也可以直接安装 `tgz` 文件。
+     ```sh
+     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.3.2/agy2dsh-0.3.2.tgz
+     dsh plugin --profile web add ./agy2dsh-0.3.2.tgz
+     ```
+
+   - **DSH Desktop**：将 `agy2dsh-0.3.2.tgz` 解压到固定目录（如 `tar -xzf agy2dsh-0.3.2.tgz` 得到 `package/`），在 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径并点击 **立即启用**。本地目录会以链接方式被宿主引用，请保留在固定位置。
+
+   - **开发 / 调试时使用**：
+
+     ```sh
+     git clone https://github.com/shioochicqwq/agy2dsh.git
+     cd agy2dsh
+     npm install
+     dsh plugin --profile web add "$(pwd)"
+     ```
 
 3. 打开 **插件 → 已安装 → AGY2DSH**。兼容运行环境准备完成后，「宿主 CLI」会显示 `1.5.28 (agy2dsh)`。首次发现已安装的版本不匹配时，宿主会从 Google 自动下载对应历史包并校验。无需降级日常使用的 AGY，也无需配置可执行文件、摘要模型、MCP 服务或全局钩子。
 
