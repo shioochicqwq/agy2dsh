@@ -21,6 +21,7 @@ window.__ModuleLoader__.load({
     const en = {
       sectionAdapter: 'Adapter',
       sectionCompactor: 'Compactor',
+      sectionImport: 'Import native AGY sessions',
       sectionHost: 'Host CLI',
       mode: 'Adapter fallback preset',
       modeHelp: 'Fallback preset used when a session does not explicitly select one.',
@@ -111,11 +112,26 @@ window.__ModuleLoader__.load({
       'auth.expired': 'Expired',
       'auth.invalid': 'Unavailable',
       'auth.unknown': 'Unknown',
+      importHelp: 'Reads local Antigravity CLI conversations read-only and adopts an isolated SQLite copy into a new DSH session without modifying the original database.',
+      importPreset: 'Target preset',
+      importPresetHelp: 'AGY Native preserves the native SQLite context and resumes via session/load. DSH modes project readable conversation and tool summaries for DSH prompts and MCP tools.',
+      importScan: 'Scan sessions',
+      importScanning: 'Scanning…',
+      importHint: 'Click Scan sessions to discover native AGY conversations on this host.',
+      importEmpty: 'No importable native AGY conversations found.',
+      importButton: 'Import',
+      importImporting: 'Importing…',
+      importImported: 'Imported',
+      importSteps: 'steps',
+      importCheckpoint: 'checkpoint',
+      importSuccess: 'Imported into DSH session',
+      importError: 'Native session import failed',
     }
 
     const zh = {
       sectionAdapter: '适配器',
       sectionCompactor: '压缩器',
+      sectionImport: '导入原生 AGY 会话',
       sectionHost: '宿主 CLI',
       mode: '适配器回退模式',
       modeHelp: '会话未显式指定预设时使用的默认回退模式。',
@@ -206,6 +222,20 @@ window.__ModuleLoader__.load({
       'auth.expired': '已过期',
       'auth.invalid': '不可用',
       'auth.unknown': '未知',
+      importHelp: '只读扫描本机原生 Antigravity CLI 旧会话，并通过隔离的 SQLite 副本安全接管到新建的 DSH 会话中，绝不修改原 AGY 数据库。',
+      importPreset: '导入目标预设',
+      importPresetHelp: 'AGY Native 无损保留派生 SQLite 副本并通过 session/load 直接续跑；DSH 桥接模式会投影可读对话与工具摘要，以切换至 DSH 提示词与 MCP 工具集继续。',
+      importScan: '扫描会话',
+      importScanning: '扫描中…',
+      importHint: '点击「扫描会话」发现本机可导入的原生 AGY 旧会话。',
+      importEmpty: '未发现可导入的原生 AGY 旧会话。',
+      importButton: '导入',
+      importImporting: '导入中…',
+      importImported: '已导入',
+      importSteps: '步',
+      importCheckpoint: '含检查点',
+      importSuccess: '已导入为 DSH 会话',
+      importError: '导入原生会话失败',
     }
 
     const HAIRLINE = '0.5px solid var(--dsw-alias-border-l2)'
@@ -401,6 +431,67 @@ window.__ModuleLoader__.load({
         fontSize: 12,
         lineHeight: 1.5,
         color: 'var(--dsw-alias-state-error-primary)',
+      },
+      importList: {
+        display: 'flex',
+        flexDirection: 'column',
+        marginTop: 4,
+        borderTop: HAIRLINE,
+      },
+      importItem: (divider) => ({
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        padding: '10px 0',
+        borderTop: divider ? HAIRLINE : undefined,
+      }),
+      importMain: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 2,
+        minWidth: 0,
+        flex: '1 1 auto',
+      },
+      importTitle: {
+        fontSize: 13,
+        fontWeight: 500,
+        color: 'var(--dsw-alias-label-primary)',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      importMeta: {
+        fontSize: 11,
+        lineHeight: 1.4,
+        color: 'var(--dsw-alias-label-tertiary)',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      importBadge: {
+        fontSize: 11,
+        color: 'var(--dsw-alias-label-secondary)',
+        padding: '2px 8px',
+        borderRadius: 6,
+        background: 'var(--dsw-alias-fill-primary-hover)',
+        flexShrink: 0,
+      },
+      importBanner: {
+        marginTop: 8,
+        padding: '8px 10px',
+        borderRadius: 'var(--dsw-radius-md)',
+        border: HAIRLINE,
+        fontSize: 12,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-primary)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+      },
+      importEmpty: {
+        marginTop: 8,
+        fontSize: 12,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-tertiary)',
       },
     }
 
@@ -633,6 +724,187 @@ window.__ModuleLoader__.load({
           : null,
         running ? h('p', { role: 'status', style: styles.statusText }, t('running')) : null,
         error ? h('p', { role: 'alert', style: styles.errorText }, t('hostError') + ': ' + error) : null,
+      )
+    }
+
+    function formatImportTimestamp(iso) {
+      if (typeof iso !== 'string' || !iso) return ''
+      try {
+        return new Date(iso).toLocaleString()
+      } catch {
+        return iso
+      }
+    }
+
+    function formatTokenBrief(item) {
+      const used = item?.usage?.total ?? item?.estimatedTokensUsed
+      const max = item?.maxContextTokens
+      if (!used && !max) return ''
+      const fmt = (n) => (n >= 1000 ? `${Math.round(n / 100) / 10}k` : String(n))
+      if (used && max) return `${fmt(used)}/${fmt(max)} tok`
+      return used ? `${fmt(used)} tok` : `${fmt(max)} max`
+    }
+
+    function NativeImportSection({ id, call, disabled, t }) {
+      const [presetId, setPresetId] = R.useState('agy-native')
+      const [scanState, setScanState] = R.useState({ scanned: false, sessions: [] })
+      const [scanning, setScanning] = R.useState(false)
+      const [importingId, setImportingId] = R.useState(null)
+      const [lastImported, setLastImported] = R.useState(null)
+      const [error, setError] = R.useState(null)
+
+      const presetOptions = [
+        { id: 'agy-native', label: 'AGY Native' },
+        { id: 'standard', label: 'DSH Standard' },
+        { id: 'ptc', label: 'PTC' },
+        { id: 'minimal', label: 'Minimal' },
+        { id: 'cordis', label: 'Creator' },
+      ]
+      const presetSelectId = id + '-preset'
+
+      const scan = async () => {
+        if (scanning) return
+        setScanning(true)
+        setError(null)
+        try {
+          const res = await call('list-native-sessions')
+          if (res?.ok && Array.isArray(res.sessions)) {
+            setScanState({ scanned: true, sessions: res.sessions })
+          } else {
+            setScanState({ scanned: true, sessions: [] })
+            setError(res?.code ?? 'unavailable')
+          }
+        } catch {
+          setScanState({ scanned: true, sessions: [] })
+          setError('unavailable')
+        } finally {
+          setScanning(false)
+        }
+      }
+
+      const adopt = async (nativeId) => {
+        if (disabled || importingId) return
+        setImportingId(nativeId)
+        setError(null)
+        setLastImported(null)
+        try {
+          const res = await call('import-native-session', { nativeId, presetId })
+          if (res?.ok && res.session) {
+            setLastImported(res.session)
+            const listed = await call('list-native-sessions').catch(() => null)
+            if (listed?.ok && Array.isArray(listed.sessions)) {
+              setScanState({ scanned: true, sessions: listed.sessions })
+            } else {
+              setScanState((prev) => ({
+                scanned: true,
+                sessions: prev.sessions.map((item) =>
+                  item.nativeId === nativeId
+                    ? { ...item, imported: { dshSessionId: res.session.sessionId, presetId: res.session.presetId } }
+                    : item,
+                ),
+              }))
+            }
+          } else {
+            setError(res?.code ?? 'import-failed')
+          }
+        } catch {
+          setError('import-failed')
+        } finally {
+          setImportingId(null)
+        }
+      }
+
+      return h(
+        Section,
+        {
+          id,
+          title: t('sectionImport'),
+          help: t('importHelp'),
+          first: false,
+          action: h(
+            Button,
+            {
+              type: 'button',
+              variant: 'ghost',
+              size: 'sm',
+              disabled: scanning || importingId !== null,
+              icon: h(IconRefreshOutlineRegular, { size: 12 }),
+              onClick: scan,
+            },
+            scanning ? t('importScanning') : scanState.scanned ? t('refresh') : t('importScan'),
+          ),
+        },
+        h(SettingRow, {
+          label: t('importPreset'),
+          labelId: presetSelectId + '-label',
+          htmlFor: presetSelectId,
+          help: t('importPresetHelp'),
+          divider: false,
+          control: h(Picker, {
+            id: presetSelectId,
+            labelId: presetSelectId + '-label',
+            label: t('importPreset'),
+            value: presetId,
+            options: presetOptions,
+            disabled: disabled || importingId !== null,
+            pick: (next) => setPresetId(next),
+          }),
+        }),
+        lastImported
+          ? h(
+              'div',
+              { role: 'status', style: styles.importBanner },
+              `${t('importSuccess')}: ${lastImported.sessionId} (${lastImported.presetId}) · ${lastImported.title}`,
+            )
+          : null,
+        error
+          ? h('div', { role: 'alert', style: styles.errorText }, `${t('importError')}: ${error}`)
+          : null,
+        !scanState.scanned
+          ? h('div', { style: styles.importEmpty }, t('importHint'))
+          : scanState.sessions.length === 0
+            ? h('div', { style: styles.importEmpty }, t('importEmpty'))
+            : h(
+                'div',
+                { style: styles.importList },
+                ...scanState.sessions.map((item, idx) => {
+                  const metaParts = [
+                    item.cwdLabel,
+                    `${item.steps} ${t('importSteps')}`,
+                    formatTokenBrief(item),
+                    item.hasCheckpoint ? t('importCheckpoint') : '',
+                    formatImportTimestamp(item.updatedAt),
+                  ].filter(Boolean)
+                  const isBusy = importingId === item.nativeId
+                  return h(
+                    'div',
+                    { key: item.nativeId, style: styles.importItem(idx > 0) },
+                    h(
+                      'div',
+                      { style: styles.importMain },
+                      h('span', { style: styles.importTitle, title: item.preview || item.title }, item.title || item.nativeId),
+                      h('span', { style: styles.importMeta }, metaParts.join(' · ')),
+                    ),
+                    item.imported
+                      ? h(
+                          'span',
+                          { style: styles.importBadge },
+                          `${t('importImported')} · ${item.imported.dshSessionId}`,
+                        )
+                      : h(
+                          Button,
+                          {
+                            type: 'button',
+                            variant: 'outline',
+                            size: 'sm',
+                            disabled: disabled || importingId !== null,
+                            onClick: () => adopt(item.nativeId),
+                          },
+                          isBusy ? t('importImporting') : t('importButton'),
+                        ),
+                  )
+                }),
+              ),
       )
     }
 
@@ -955,6 +1227,7 @@ window.__ModuleLoader__.load({
             }),
           }),
         ),
+        h(NativeImportSection, { id: baseId + '-import', call: hostAction, disabled, t }),
         h(HostSection, { id: baseId + '-host', call: hostAction, openDocument, groups, reloadCatalog: () => setCatalogTick(n => n + 1), t }),
       )
     }
@@ -963,12 +1236,12 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale', 'configForms', 'remote', 'remote.models', 'remote.settings'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(ns, { en, zh }), 'agy2dsh dictionaries')
-        const hostAction = async (action) => {
+        const hostAction = async (action, payload) => {
           const result = await window.fetch('/api/agy2dsh.host-actions', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1' },
-            body: JSON.stringify({ action }),
+            body: JSON.stringify(payload && typeof payload === 'object' ? { action, ...payload } : { action }),
           })
           return await result.json()
         }

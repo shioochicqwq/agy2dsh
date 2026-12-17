@@ -26,6 +26,7 @@ import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
 import { inspectAgyAuth, runNativeAgyLogin, formatLoginGuidance } from './acp/agy-auth.mjs'
 import { inspectDshGoCompatibility, UPSTREAM_DSH_GO } from './dsh-plugin/remote-compat.mjs'
 import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from './dsh-plugin/model-catalog.mjs'
+import { importNativeSession, scanNativeSessions } from './acp/native-import.mjs'
 
 export const name = 'agy2dsh'
 export const inject = []
@@ -280,6 +281,17 @@ export function apply(ctx, rawConfig = {}) {
     remoteCompatibility: () => inspectDshGoCompatibility(ctx),
     inspectBinary: () => inspectAgyBinary({ executable: current().acp.executable }),
     inspectAuth: () => { const { geminiDir, appDataDir } = current().acp; return inspectAgyAuth({ geminiDir, appDataDir }) },
+    listNativeSessions: () => {
+      const { geminiDir, appDataDir } = current().acp
+      return scanNativeSessions({ geminiDir, appDataDir, stateStore })
+    },
+    importNativeSession: ({ nativeId, presetId } = {}) => importNativeSession({
+      ctx,
+      config: current(),
+      stateStore,
+      sourceNativeId: nativeId,
+      presetId,
+    }),
     status() {
       const config = current()
       return {
@@ -328,6 +340,15 @@ export function apply(ctx, rawConfig = {}) {
       const handle = createHostActionHandler(current, {
         catalogStatus: api.catalogStatus,
         refreshModels,
+        listNativeSessions: api.listNativeSessions,
+        importNativeSession: api.importNativeSession,
+        isWritable: () => {
+          try {
+            const described = ctx.get?.('settingsController')?.describe?.()
+            if (described && typeof described.writable === 'boolean') return described.writable
+          } catch { /* ignore */ }
+          return true
+        },
         runtimeStatus: () => {
           const intercept = current().compactor.interceptNativeAutoCheckpoint
           if (runtime.intercept !== intercept || runtime.state === 'missing' || runtime.state === 'error') {
@@ -362,6 +383,7 @@ export {
   UPSTREAM_DSH_GO,
   defaultStateFile,
   formatLoginGuidance,
+  importNativeSession,
   inspectAgyAuth,
   inspectAgyBinary,
   inspectDshGoCompatibility,
@@ -371,5 +393,6 @@ export {
   resolveAgyBinary,
   resolveEffectiveSessionPolicy,
   runNativeAgyLogin,
+  scanNativeSessions,
   updateAgyBinary,
 }
