@@ -71,6 +71,17 @@ test('partitionMcpTools deterministically sorts tools by name and canonicalizes 
   assert.equal(stableStringify(partA), stableStringify(partB))
 })
 
+test('partitionMcpTools preserves a property literally named __proto__ when canonicalizing schemas', () => {
+  const schema = JSON.parse('{"properties":{"__proto__":{"type":"string"},"z":{"type":"number"}},"type":"object"}')
+  const part = partitionMcpTools([
+    { name: 'proto_tool', description: 'Proto', parameters: schema },
+  ], { progressiveDisclosure: 'native' })
+  const properties = part.eagerTools[0].inputSchema.properties
+  assert.ok(Object.hasOwn(properties, '__proto__'))
+  assert.deepEqual(Object.getOwnPropertyDescriptor(properties, '__proto__').value, { type: 'string' })
+  assert.match(JSON.stringify(part.eagerTools[0].inputSchema), /"__proto__"/)
+})
+
 test('McpBridge.updateTools skips notifications/tools/list_changed when canonical catalog is unchanged', async () => {
   const initialTools = [
     { name: 'bash', description: 'Run shell', inputSchema: { properties: {}, type: 'object' } },
@@ -106,7 +117,7 @@ test('McpBridge.updateTools skips notifications/tools/list_changed when canonica
   try {
     // Unchanged update must be a no-op and emit zero list_changed frames.
     const noOp = await bridge.updateTools([
-      { name: 'bash', description: 'Run shell', inputSchema: { properties: {}, type: 'object' } },
+      { inputSchema: { type: 'object', properties: {} }, description: 'Run shell', name: 'bash' },
     ], { waitForRefreshMs: 500 })
     assert.equal(noOp.refreshed, true)
     assert.equal(noOp.unchanged, true)
@@ -198,7 +209,7 @@ test('AgyBridgeHost skips spurious list_changed on reordered tools and avoids do
                 currentBoundary = {
                   generation: 1,
                   maxContextTokens: 262_144,
-                  usage: { input: 500, output: 80, cacheRead: 21_500, total: 22_080 },
+                  usage: { input: 500, output: 80, cacheRead: 21_500, cacheWrite: 10, reasoning: 30, total: 22_090 },
                 }
                 onUpdateRef({
                   sessionId,
@@ -255,9 +266,84 @@ test('AgyBridgeHost skips spurious list_changed on reordered tools and avoids do
     const a2 = { role: 'assistant', content: [call2], source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-neon', replayState: s2.at(-1).replayState } }
     const tr2 = { role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'r2' }] }
     const s3 = await collect(host.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, tr1, a2, tr2], tools: toolsOrder1 }))
-    assert.deepEqual(s3.find((c) => c.type === 'usage')?.usage, { inputTokens: 500, outputTokens: 80, cacheReadTokens: 21_500, totalTokens: 22_080 })
+    assert.deepEqual(s3.find((c) => c.type === 'usage')?.usage, {
+      inputTokens: 500,
+      outputTokens: 80,
+      cacheReadTokens: 21_500,
+      cacheWriteTokens: 10,
+      reasoningTokens: 30,
+      totalTokens: 22_090,
+    })
     assert.equal(host.processStarts, 1)
     assert.equal(updateCalls, 0)
+  } finally {
+    await host.dispose({ deleteOwned: true })
+  }
+})
+
+test('AgyBridgeHost maps canonical DSH TokenUsage field names on single-step final responses', async () => {
+  const host = new AgyBridgeHost({
+    readBoundary: () => ({ generation: null, maxContextTokens: 262_144 }),
+    readCheckpoint: () => ({ steps: 1, generations: 1, executions: 1, digest: 'd', fingerprint: 'v2:abc' }),
+    startTransport: async ({ onUpdate }) => {
+      let resolveExit
+      const exited = new Promise((r) => { resolveExit = r })
+      const configOptions = [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }]
+      return {
+        pid: 4243,
+        exited,
+        mcpChannelMode: 'unified',
+        hasEagerBridge: false,
+        hasLazyBridge: false,
+        close: async () => { resolveExit?.({ code: 0, signal: null }) },
+        connection: {
+          initialize: async () => ({ agentCapabilities: { loadSession: true } }),
+          newSession: async () => ({
+            sessionId: '22222222-2222-4222-8222-222222222222',
+            configOptions,
+          }),
+          closeSession: async () => ({}),
+          loadSession: async ({ sessionId }) => ({ sessionId, configOptions }),
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async () => ({}),
+          prompt: ({ sessionId }) => new Promise((resolve) => {
+            queueMicrotask(() => {
+              onUpdate({
+                sessionId,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+              })
+              resolve({
+                stopReason: 'end_turn',
+                usage: {
+                  inputTokens: 100,
+                  outputTokens: 40,
+                  cacheReadTokens: 60,
+                  cacheWriteTokens: 5,
+                  reasoningTokens: 15,
+                  totalTokens: 205,
+                },
+              })
+            })
+          }),
+        },
+      }
+    },
+  })
+
+  try {
+    const chunks = await collect(host.stream({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }))
+    assert.deepEqual(chunks.find((c) => c.type === 'usage')?.usage, {
+      inputTokens: 100,
+      outputTokens: 40,
+      totalTokens: 205,
+      cacheReadTokens: 60,
+      cacheWriteTokens: 5,
+      reasoningTokens: 15,
+    })
   } finally {
     await host.dispose({ deleteOwned: true })
   }

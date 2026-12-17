@@ -96,7 +96,7 @@ test('AgyBridgeHost reports per-generation single-step SQLite usage and never re
   assert.deepEqual(usage2, { inputTokens: 400, outputTokens: 200, cacheReadTokens: 9500, totalTokens: 10100 })
 })
 
-test('AgyBridgeHost falls back to usage_update.used (not cumulative response.usage) on multi-step tool turn when SQLite boundary is unreadable', async (t) => {
+test('AgyBridgeHost never fabricates inputTokens from usage_update.used when SQLite boundary is unreadable', async (t) => {
   const f = fixture(t)
   const host = new AgyBridgeHost({
     geminiDir: f.cwd,
@@ -139,7 +139,8 @@ test('AgyBridgeHost falls back to usage_update.used (not cumulative response.usa
   const tr1 = { role: 'tool', toolCallId: tc.id, toolName: 'read', content: [{ type: 'text', text: 'ok' }] }
   const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1], tools }, { cwd: f.cwd }))
   const usage2 = s2.find(c => c.type === 'usage')?.usage
-  assert.deepEqual(usage2, { inputTokens: 15_000, outputTokens: 0, totalTokens: 15_000 })
+  assert.equal(usage2, undefined, 'context occupancy must not be reported as incremental inputTokens')
+  assert.equal(s1.find(c => c.type === 'usage'), undefined)
 })
 
 // ── Item 1: Dynamic SQLite maxContextTokens + CONTEXT_WINDOW_EXCEEDED + Pure AGY-only chunked /compact ──
@@ -1192,9 +1193,9 @@ test('dynamic SQLite localMaxContextTokens stays model-scoped, >108KB compaction
   assert.equal(shrinkCalls.length, 1, 'must fail explicitly after ONE attempt when all tool outputs were shrunk and window still overflows')
 })
 
-// ── Follow-up #5: post-rebuild usage non-zero flicker guard & real DSH pi-edit scope execution ──
+// ── Follow-up #5: no fabricated usage after rebuild & real DSH pi-edit scope execution ──
 
-test('AgyBridgeHost preserves non-zero estimated inputTokens immediately after SQLite rebuild when boundary usage is not yet readable', async (t) => {
+test('AgyBridgeHost does not fabricate non-zero inputTokens immediately after SQLite rebuild while boundary generation is unreadable', async (t) => {
   const f = fixture(t)
   let promptCount = 0
   const host = new AgyBridgeHost({
@@ -1245,8 +1246,7 @@ test('AgyBridgeHost preserves non-zero estimated inputTokens immediately after S
   const s2 = await Array.fromAsync(host.stream({ ...primary, messages: [u1, a1, tr1], tools }, { cwd: f.cwd }))
   assert.equal(s2.at(-1).reason.kind, 'stop')
   const usageChunks = s2.filter(c => c.type === 'usage')
-  assert.ok(usageChunks.length >= 1, 'should emit usage after rebuild')
-  assert.ok(usageChunks.at(-1).usage.inputTokens > 0, 'post-rebuild inputTokens must not flicker to 0')
+  assert.equal(usageChunks.length, 0, 'unreadable/empty boundary must not fabricate usage from context estimates')
 })
 
 test('DSH stock read tool reads private tmpdir spill files and bundle never registers edit overlays', async (t) => {

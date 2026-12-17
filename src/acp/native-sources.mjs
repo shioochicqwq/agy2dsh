@@ -30,9 +30,16 @@ function usageOf(header) {
   const data = optional(optional(header, 17), 2)
   if (!data.length) return
   const input = number(data, 2), output = number(data, 3), cacheRead = number(data, 5)
-  const total = input + output + cacheRead
+  const cacheWrite = number(data, 4), reasoning = number(data, 9)
+  // ModelUsageStats: input_tokens excludes cache traffic, output_tokens already
+  // includes thinking_output_tokens (reasoning is an informational subset).
+  const total = input + output + cacheRead + cacheWrite
   if (!Number.isSafeInteger(total)) throw new Error('Invalid AGY source usage')
-  return { input, output, cacheRead, total }
+  return {
+    input, output, cacheRead, total,
+    ...(cacheWrite > 0 ? { cacheWrite } : {}),
+    ...(reasoning > 0 ? { reasoning } : {}),
+  }
 }
 
 function tokenBreakdown(window) {

@@ -18,6 +18,7 @@
 import net from 'node:net'
 import { StringDecoder } from 'node:string_decoder'
 import { AGY2DSH_VERSION } from '../version.mjs'
+import { stableStringify } from './reconcile.mjs'
 
 const PROTOCOL_VERSION = '2025-06-18'
 const MAX_FRAME_BYTES = 32 * 1024 * 1024
@@ -167,9 +168,9 @@ export class McpBridge {
    * or `{ refreshed: false }` if no client is connected or the refresh times out.
    */
   async updateTools(nextTools, { waitForRefreshMs = DEFAULT_REFRESH_TIMEOUT_MS } = {}) {
-    const prevSnapshot = JSON.stringify(this.#tools)
+    const prevSnapshot = stableStringify(this.#tools)
     const catalog = buildToolCatalog(nextTools)
-    const nextSnapshot = JSON.stringify(catalog.list)
+    const nextSnapshot = stableStringify(catalog.list)
     this.#tools = catalog.list
     this.#byName = catalog.byName
 

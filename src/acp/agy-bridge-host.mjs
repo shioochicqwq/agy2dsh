@@ -186,7 +186,14 @@ function canonicalizeJson(value) {
   const sorted = {}
   for (const key of Object.keys(value).sort()) {
     const v = value[key]
-    if (v !== undefined) sorted[key] = canonicalizeJson(v)
+    if (v !== undefined) {
+      Object.defineProperty(sorted, key, {
+        value: canonicalizeJson(v),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    }
   }
   return sorted
 }
@@ -782,43 +789,56 @@ class DshStepEmitter {
     this.queue.push({ type: 'block-end', index, block })
   }
 
-  usage(contextTokens, turnUsage) {
-    if (this.finished) return
-    if (turnUsage) {
-      const rawInput = Number(turnUsage.inputTokens ?? turnUsage.input_tokens ?? 0) || 0
-      const outputTokens = Number(turnUsage.outputTokens ?? turnUsage.output_tokens ?? 0) || 0
-      const cacheReadTokens = Number(turnUsage.cachedReadTokens ?? turnUsage.cached_read_tokens ?? 0) || 0
-      const cacheWriteTokens = Number(turnUsage.cachedWriteTokens ?? turnUsage.cached_write_tokens ?? 0) || 0
-      const reasoningTokens = Number(turnUsage.thoughtTokens ?? turnUsage.thought_tokens ?? 0) || 0
-      const reportedTotal = Number(turnUsage.totalTokens ?? turnUsage.total_tokens ?? 0) || 0
-      let inputTokens = rawInput
-      if (
-        !turnUsage.preSplit &&
-        cacheReadTokens > 0 &&
-        rawInput >= cacheReadTokens &&
-        reportedTotal > 0 &&
-        Math.abs(reportedTotal - (rawInput + outputTokens + reasoningTokens)) <=
-          Math.abs(reportedTotal - (rawInput + cacheReadTokens + outputTokens + reasoningTokens))
-      ) {
-        inputTokens = Math.max(0, rawInput - cacheReadTokens - cacheWriteTokens)
+  usage(turnUsage) {
+    if (this.finished || !turnUsage) return
+    const count = (...values) => {
+      for (const value of values) {
+        if (value === undefined || value === null) continue
+        const n = Number(value)
+        return Number.isFinite(n) && n >= 0 ? n : 0
       }
-      const totalTokens = reportedTotal > 0
-        ? reportedTotal
-        : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
-      this.usageData = {
-        inputTokens,
-        outputTokens,
-        totalTokens,
-        ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
-        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-        ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
-      }
-    } else if (Number.isFinite(contextTokens) && contextTokens > 0) {
-      this.usageData = {
-        inputTokens: contextTokens,
-        outputTokens: 0,
-        totalTokens: contextTokens,
-      }
+      return 0
+    }
+    const rawInput = count(turnUsage.inputTokens, turnUsage.input_tokens)
+    const outputTokens = count(turnUsage.outputTokens, turnUsage.output_tokens)
+    const cacheReadTokens = count(
+      turnUsage.cachedReadTokens, turnUsage.cacheReadTokens,
+      turnUsage.cached_read_tokens, turnUsage.cache_read_tokens,
+    )
+    const cacheWriteTokens = count(
+      turnUsage.cachedWriteTokens, turnUsage.cacheWriteTokens,
+      turnUsage.cached_write_tokens, turnUsage.cache_write_tokens,
+    )
+    const reasoningTokens = count(
+      turnUsage.thoughtTokens, turnUsage.reasoningTokens,
+      turnUsage.thought_tokens, turnUsage.reasoning_tokens,
+    )
+    const reportedTotal = count(turnUsage.totalTokens, turnUsage.total_tokens)
+    let inputTokens = rawInput
+    if (
+      !turnUsage.preSplit &&
+      cacheReadTokens > 0 &&
+      rawInput >= cacheReadTokens &&
+      reportedTotal > 0 &&
+      Math.abs(reportedTotal - (rawInput + outputTokens + reasoningTokens)) <=
+        Math.abs(reportedTotal - (rawInput + cacheReadTokens + outputTokens + reasoningTokens))
+    ) {
+      inputTokens = Math.max(0, rawInput - cacheReadTokens - cacheWriteTokens)
+    }
+    const totalTokens = reportedTotal > 0
+      ? reportedTotal
+      : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+    if (
+      inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 &&
+      cacheWriteTokens === 0 && reasoningTokens === 0 && totalTokens === 0
+    ) return
+    this.usageData = {
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+      ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+      ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
     }
   }
 
@@ -1169,14 +1189,14 @@ export class AgyBridgeHost {
     const prevGen = this.#conversation?.id === conversationId
       ? (this.#conversation.lastGeneration ?? -1)
       : -1
-    if (!boundary || !(Number.isSafeInteger(boundary.generation) && boundary.generation > prevGen && boundary.usage)) {
+    const hasFreshUsage = (candidate) =>
+      Boolean(candidate && Number.isSafeInteger(candidate.generation) && candidate.generation > prevGen && candidate.usage)
+    if (!hasFreshUsage(boundary)) {
       // Brief synchronous re-read in case SQLite WAL just flushed the completed generation.
       const retryBoundary = this.#inspectBoundary(conversationId, this.#conversation?.model)
-      if (retryBoundary && Number.isSafeInteger(retryBoundary.generation) && retryBoundary.generation > prevGen && retryBoundary.usage) {
-        boundary = retryBoundary
-      }
+      if (hasFreshUsage(retryBoundary)) boundary = retryBoundary
     }
-    if (boundary && Number.isSafeInteger(boundary.generation) && boundary.generation > prevGen && boundary.usage) {
+    if (hasFreshUsage(boundary)) {
       if (this.#conversation?.id === conversationId) {
         this.#conversation.lastGeneration = boundary.generation
         this.#conversation.rebuilt = false
@@ -1184,41 +1204,29 @@ export class AgyBridgeHost {
       }
       return {
         boundary,
-        contextTokens: this.#contextTokens,
         turnUsage: {
           preSplit: true,
           inputTokens: boundary.usage.input,
           outputTokens: boundary.usage.output,
-          cachedReadTokens: boundary.usage.cacheRead,
-          ...(boundary.usage.cacheWrite > 0 ? { cachedWriteTokens: boundary.usage.cacheWrite } : {}),
-          ...(boundary.usage.reasoning > 0 ? { thoughtTokens: boundary.usage.reasoning } : {}),
+          cacheReadTokens: boundary.usage.cacheRead,
+          ...(boundary.usage.cacheWrite > 0 ? { cacheWriteTokens: boundary.usage.cacheWrite } : {}),
+          ...(boundary.usage.reasoning > 0 ? { reasoningTokens: boundary.usage.reasoning } : {}),
           totalTokens: boundary.usage.total,
         },
       }
     }
-    // If SQLite still points at the exact same generation already billed on an
-    // earlier split batch (`#lateBatch`), do NOT re-emit `fallbackContextTokens`
-    // as fake uncached input tokens (which double-counts tokens and zeroes cache hit rate).
-    if (
-      !final &&
-      boundary &&
-      Number.isSafeInteger(boundary.generation) &&
-      prevGen >= 0 &&
-      boundary.generation === prevGen
-    ) {
-      return { boundary, contextTokens: 0, turnUsage: undefined }
+    // Context occupancy is never billed as incremental input tokens. Without a
+    // fresh SQLite generation there is no authoritative per-step usage; only a
+    // final single-step turn (or a turn where no context occupancy was ever
+    // observed) may trust its own ACP response usage. Multi-step tool turns
+    // report cumulative usage there, which would double count.
+    const contextObserved = this.#contextTokens > 0 ||
+      (this.#conversation?.id === conversationId && this.#conversation.rebuilt &&
+        (this.#conversation.estimatedContextTokens ?? 0) > 0)
+    if (final && responseUsage && (!hadToolCalls || !contextObserved)) {
+      return { boundary, turnUsage: responseUsage }
     }
-    // Prevent context usage from flickering to 0 right after a SQLite rebuild
-    // before AGY emits its first `usage_update` or flushes the new generation.
-    const fallbackContextTokens = this.#contextTokens > 0
-      ? this.#contextTokens
-      : (this.#conversation?.id === conversationId && this.#conversation.rebuilt
-          ? (this.#conversation.estimatedContextTokens ?? 0)
-          : 0)
-    if (final && responseUsage && (!hadToolCalls || !(fallbackContextTokens > 0))) {
-      return { boundary, contextTokens: fallbackContextTokens, turnUsage: responseUsage }
-    }
-    return { boundary, contextTokens: fallbackContextTokens, turnUsage: undefined }
+    return { boundary, turnUsage: undefined }
   }
 
   /** Stream one DSH `LlmAdapter.stream(options)` step as canonical `StreamChunk`s. */
@@ -2558,7 +2566,7 @@ export class AgyBridgeHost {
         return
       }
     }
-    step.emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
+    step.emitter.usage(stepUsage.turnUsage)
     const assistantMsg = step.emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
@@ -2721,7 +2729,7 @@ export class AgyBridgeHost {
       const stepUsage = this.#resolveStepUsage(turn.conversationId, {
         responseUsage: response?.usage, hadToolCalls: Boolean(turn.hadToolCalls), final: true,
       })
-      emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
+      emitter.usage(stepUsage.turnUsage)
       this.#fail(apiError)
       return
     }
@@ -2764,7 +2772,7 @@ export class AgyBridgeHost {
         return
       }
     }
-    emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
+    emitter.usage(stepUsage.turnUsage)
     const assistantMsg = emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
