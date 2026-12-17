@@ -180,14 +180,25 @@ function createAsyncQueue() {
   }
 }
 
+function canonicalizeJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeJson)
+  if (!value || typeof value !== 'object') return value
+  const sorted = {}
+  for (const key of Object.keys(value).sort()) {
+    const v = value[key]
+    if (v !== undefined) sorted[key] = canonicalizeJson(v)
+  }
+  return sorted
+}
+
 function normalizeSchemaForMcp(schema) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
-    return { type: 'object', properties: {} }
+    return { properties: {}, type: 'object' }
   }
   const cloned = JSON.parse(JSON.stringify(schema))
   if (!cloned.type) cloned.type = 'object'
   if (cloned.type === 'object' && !cloned.properties) cloned.properties = {}
-  return cloned
+  return canonicalizeJson(cloned)
 }
 
 function toSingleMcpTool(t) {
@@ -224,6 +235,9 @@ export function partitionMcpTools(dshTools, { progressiveDisclosure = 'native' }
       eagerTools.push(toSingleMcpTool(t))
     }
   }
+  const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  eagerTools.sort(byName)
+  lazyTools.sort(byName)
   return {
     eagerTools,
     lazyTools,
@@ -1176,9 +1190,23 @@ export class AgyBridgeHost {
           inputTokens: boundary.usage.input,
           outputTokens: boundary.usage.output,
           cachedReadTokens: boundary.usage.cacheRead,
+          ...(boundary.usage.cacheWrite > 0 ? { cachedWriteTokens: boundary.usage.cacheWrite } : {}),
+          ...(boundary.usage.reasoning > 0 ? { thoughtTokens: boundary.usage.reasoning } : {}),
           totalTokens: boundary.usage.total,
         },
       }
+    }
+    // If SQLite still points at the exact same generation already billed on an
+    // earlier split batch (`#lateBatch`), do NOT re-emit `fallbackContextTokens`
+    // as fake uncached input tokens (which double-counts tokens and zeroes cache hit rate).
+    if (
+      !final &&
+      boundary &&
+      Number.isSafeInteger(boundary.generation) &&
+      prevGen >= 0 &&
+      boundary.generation === prevGen
+    ) {
+      return { boundary, contextTokens: 0, turnUsage: undefined }
     }
     // Prevent context usage from flickering to 0 right after a SQLite rebuild
     // before AGY emits its first `usage_update` or flushes the new generation.
