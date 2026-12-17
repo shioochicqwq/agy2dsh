@@ -9,7 +9,6 @@ import { pathToFileURL } from 'node:url'
 import { AgyBridgeHost, BRIDGE_AGENT_NAME, classifyDshFailure } from '../src/acp/agy-bridge-host.mjs'
 import { planCompactionHandoff, reconcileCompactionMessages, replayPrompt } from '../src/acp/reconcile.mjs'
 import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, normalizeConfig } from '../src/config.mjs'
-import * as productEngine from '../src/dsh-plugin/compaction.mjs'
 import { createAgyLlmAdapter, getCompactionFallbackRoute } from '../src/dsh-plugin/llm-provider.mjs'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
 
@@ -130,7 +129,7 @@ test('rc.2 keeps concurrent custom ranges isolated through developer filtering, 
   cleanup.defer(() => ctx.fiber.dispose())
   await ctx.plugin(LlmRuntime)
   const config = normalizeConfig({ compactor: { fallbackProvider: 'other', fallbackModel: 'backup' } })
-  const session = { id: 'same', seq: 100, header: { agentPreset: 'agy-native' },
+  const session = { id: 'same', seq: 100, header: { agentPreset: 'standard' },
     deriveMessages: () => [prompt('unrelated prefix'), prompt('unselected tail')] }
   const state = { revision: 5 }
   ctx.provide('sessions', { get: () => session })
@@ -197,29 +196,18 @@ test('rc.2 keeps concurrent custom ranges isolated through developer filtering, 
   assert.equal(retries.length, 2)
   await assert.rejects(run('stale'), { code: 'AGY_STATE_CONFLICT' })
   assert.equal(retries.length, 3)
+  // Pure Provider boundary: non-AGY providers (e.g. third-party summarizers) are
+  // never intercepted, gated, or re-routed by agy2dsh.
   const external = { provider: 'other', model: 'backup', sessionId: session.id, purpose: 'compaction',
     messages: [prompt('partial non-prefix selection')] }
   assert.equal((await Array.fromAsync(ctx.llm.stream(external))).at(-1).reason.kind, 'stop')
   assert.deepEqual(retries.at(-1), external.messages)
-  await assert.rejects(Array.fromAsync(ctx.llm.stream({ ...external, messages: [prompt('stale')] })), { code: 'AGY_STATE_CONFLICT' })
-  const selectedTool = text => ({ ...external, messages: [
-    { role: 'tool', toolCallId: 'one', content: [{ type: 'text', text }] }, prompt('summary'),
-  ] })
-  const preview = selectedTool("The tool's output was truncated due to being too long")
-  assert.throws(() => ctx.llm.stream(preview), /history is incomplete/)
-  preview.messages[0].id = 'original'
-  state.nativeReferences = [{ type: 'step', previewOnly: true, messageId: 'original', callId: 'one',
-    previewSha256: createHash('sha256').update(preview.messages[0].content[0].text).digest('hex') }]
-  await Array.fromAsync(ctx.llm.stream(preview))
-  assert.deepEqual(retries.at(-1), preview.messages)
-  assert.throws(() => ctx.llm.stream(selectedTool('Showing binary file of type image/png')), /history is incomplete/)
-  state.historyIncomplete = true
-  assert.throws(() => ctx.llm.stream(external), /history is incomplete/)
+  assert.equal((await Array.fromAsync(ctx.llm.stream({ ...external, messages: [prompt('stale')] }))).at(-1).reason.kind, 'stop')
 })
 
 // Exercise the installed rc.2 waterfall, summarizer, region commit, and JSONL
 // replay. Only the two providers and the idle-agent reservation are scripted.
-for (const preset of ['agy-native', 'standard', 'third-party']) {
+for (const preset of ['standard', 'third-party']) {
   test(`rc.2 persists each successful summary route independently (${preset})`, { timeout: 20_000 }, async t => {
     if (!cli) return t.skip('Pinned DSH runtime unavailable')
     const host = createRequire(join(cli, 'package.json'))
@@ -296,13 +284,7 @@ for (const preset of ['agy-native', 'standard', 'third-party']) {
     }())
 
     const scope = ctx.isolate('compaction')
-    if (preset === 'agy-native') {
-      const entry = process.argv[1]
-      try {
-        process.argv[1] = join(cli, 'lib/bin.js')
-        await scope.plugin(productEngine)
-      } finally { process.argv[1] = entry }
-    } else if (preset === 'standard') {
+    if (preset === 'standard') {
       await scope.plugin(BasicCompactionEngine)
     } else {
       // A third-party summarizer can keep a frozen call and use the receipt.

@@ -9,16 +9,34 @@ import { createStandardFixture, makeStandardProductOverlay, requestedStandardPro
 
 test('Standard probe config reuses the pinned roster and stock compactor', () => {
   const installed = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
-  const dump = '- id: agy2dsh\n  name: agy2dsh\n  config:\n    defaultPreset: agy-native\n' +
-    installed.split('# BEGIN GENERATED NATIVE PRESETS')[1]
+  assert.doesNotMatch(installed, /preset-standard|agy2dsh\/profile-fs|agy2dsh\/compact-command/,
+    'pure Provider cordis.patch.yml must not override stock DSH presets or tools')
+  const dump = [
+    '- id: agy2dsh',
+    '  name: agy2dsh',
+    '  config:',
+    '    remote:',
+    '      dshGoCompat: true',
+    '- id: preset-standard',
+    '  name: "@deepseek-ai/dsh-agent-preset"',
+    '  config:',
+    '    id: standard',
+    '    plugins:',
+    '      - id: tool-fs',
+    "        name: '@deepseek-ai/dsh-tool-fs'",
+    '      - id: compaction-basic',
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    '      - id: command-compact',
+    "        name: '@deepseek-ai/dsh-command-compact'",
+  ].join('\n')
   const overlay = makeStandardProductOverlay(dump, {
     stage: 'full', geminiDir: '/operator/agy-root', credentials: '/operator/native-vault',
   })
   assert.match(overlay, /geminiDir: "\/operator\/agy-root"/)
   assert.match(overlay, /harness-dev-context\n  disabled: true/)
   assert.match(overlay, /summarizationProvider: deepseek-official\n +summarizationModel: deepseek-flash/)
-  assert.match(overlay, /name: 'agy2dsh\/compact-command'/)
-  assert.match(overlay, /name: 'agy2dsh\/profile-fs'/)
+  assert.match(overlay, /name: '@deepseek-ai\/dsh-command-compact'/)
+  assert.match(overlay, /name: '@deepseek-ai\/dsh-tool-fs'/)
   assert.doesNotMatch(overlay, /id: preset-ptc/)
   assert.match(overlay, /path: "\/operator\/native-vault"\n    watch: false/)
   assert.throws(() => requestedStandardProductProbe({ AGY2DSH_STANDARD_PRODUCT_PROBE: 'full' }, {

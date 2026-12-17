@@ -52,8 +52,8 @@ import { readBoundaryFromDb } from './native-sources.mjs'
 import { fields, one } from './protobuf.mjs'
 import { splitSystemAndConversation, transcriptDigest } from './reconcile.mjs'
 
-export const IMPORT_PRESET_IDS = Object.freeze(['agy-native', 'standard', 'ptc', 'minimal', 'cordis'])
-const IMPORT_PRESET_SET = new Set(IMPORT_PRESET_IDS)
+const PRESET_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
+const RETIRED_PRESET_RE = /^(?:agy-native|agy-optimized(?:-.*)?|agy-dsh-.*)$/i
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const UUID_DB_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.db$/i
@@ -97,7 +97,8 @@ export function isValidNativeUuid(value) {
 }
 
 export function isAllowedImportPreset(presetId) {
-  return typeof presetId === 'string' && IMPORT_PRESET_SET.has(presetId)
+  if (presetId === undefined || presetId === null || presetId === '') return true
+  return typeof presetId === 'string' && PRESET_ID_RE.test(presetId) && !RETIRED_PRESET_RE.test(presetId)
 }
 
 function compactText(raw, maxLen) {
@@ -521,7 +522,7 @@ function summarizeToolArgs(argsJson) {
 export function projectNativeStepsToEvents({
   steps = [],
   boundary = null,
-  mode = 'agy-native',
+  mode = 'dsh-bridge',
   provider = AGY_PROVIDER_ID,
   model = 'gemini-4-neon',
 }) {
@@ -903,7 +904,7 @@ async function resolveDefaultAgyModel(ctx) {
 }
 
 function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
-  const request = { agentPreset: presetId }
+  const request = presetId ? { agentPreset: presetId } : {}
   if (typeof cwd === 'string' && cwd && existsSync(cwd)) {
     const resolvedCwd = path.resolve(cwd)
     try {
@@ -930,13 +931,14 @@ export async function importNativeSession({
   config,
   stateStore,
   sourceNativeId,
-  presetId = 'agy-native',
+  presetId,
   createSession,
 }) {
   if (!isValidNativeUuid(sourceNativeId)) {
     throw makeImportError('Invalid native AGY conversation UUID', 'AGY_INVALID_NATIVE_ID')
   }
-  if (!isAllowedImportPreset(presetId)) {
+  const normalizedPresetId = typeof presetId === 'string' ? presetId.trim() : undefined
+  if (!isAllowedImportPreset(normalizedPresetId)) {
     throw makeImportError(`Unsupported import preset "${presetId}"`, 'AGY_INVALID_PRESET')
   }
   if (!stateStore) {
@@ -959,10 +961,9 @@ export async function importNativeSession({
     throw makeImportError('Native AGY conversation is empty, plugin-owned, or incompatible', 'AGY_INCOMPATIBLE_NATIVE_SESSION')
   }
 
-  const isAgyNative = presetId === 'agy-native'
-  const mode = isAgyNative ? 'agy-native' : 'dsh-bridge'
+  const mode = 'dsh-bridge'
   const selectedModel = await resolveDefaultAgyModel(ctx)
-  const { events, turns } = projectNativeStepsToEvents({
+  const { events } = projectNativeStepsToEvents({
     steps: inspected.decodedSteps ?? [],
     boundary: inspected.boundary,
     mode,
@@ -976,18 +977,21 @@ export async function importNativeSession({
   let session
   let agent
   let sessionId
+  let createdPresetId
   if (typeof createSession === 'function') {
-    const created = await createSession({ cwd: inspected.cwd, presetId, title: inspected.title })
+    const created = await createSession({ cwd: inspected.cwd, presetId: normalizedPresetId, title: inspected.title })
     session = created.session
     agent = created.agent
     sessionId = created.sessionId ?? session?.id
+    createdPresetId = created.presetId ?? created.agentPreset
   } else {
     const controller = ctx?.get?.('sessionController')
     if (!controller?.create) {
       throw makeImportError('DSH sessionController is unavailable', 'AGY_IMPORT_UNAVAILABLE')
     }
-    const created = await controller.create(resolveSessionCreateRequest(ctx, { cwd: inspected.cwd, presetId }))
+    const created = await controller.create(resolveSessionCreateRequest(ctx, { cwd: inspected.cwd, presetId: normalizedPresetId }))
     sessionId = created.sessionId
+    createdPresetId = created.agentPreset
     session = ctx.get('sessions')?.get?.(sessionId)
     agent = ctx.get('agents')?.get?.(sessionId)
   }
@@ -1027,85 +1031,34 @@ export async function importNativeSession({
       geminiDir,
       appDataDir,
       sourceNativeId,
-      digest: isAgyNative ? digest : undefined,
+      digest,
     })
 
     if (typeof ctx?.get?.('sessions')?.flush === 'function') {
       await ctx.get('sessions').flush(session)
     }
 
-    if (isAgyNative) {
-      const nativeCheckpoint = {
-        conversationId: cloned.adoptedNativeId,
-        digest,
-        checkpoint: cloned.checkpoint,
-        appDataDir,
-      }
-      if (typeof agent?.adoptImportedNativeSession === 'function') {
-        await agent.adoptImportedNativeSession({
-          nativeId: cloned.adoptedNativeId,
-          nativeCheckpoint,
-          selectedModel,
-          turns,
-          cwd: session.header?.cwd || inspected.cwd,
-        })
-      } else {
-        const existingRecord = stateStore.get(sessionId)
-        stateStore.set(
-          sessionId,
-          {
-            nativeId: cloned.adoptedNativeId,
-            binding: {
-              provider: selectedModel.provider,
-              model: selectedModel.model,
-              ...(selectedModel.reasoningEffort ? { reasoningEffort: selectedModel.reasoningEffort } : {}),
-              identity: false,
-            },
-            presetId: 'agy-native',
-            group: 'agy-native',
-            dshNativeMode: null,
-            experimental: false,
-            appliedCompactionId: null,
-            nativeCheckpoint,
-            acceptedNativeCheckpoint: null,
-            nativeImport: null,
-            nativeReplayPending: false,
-            nativeContextDirty: false,
-            historyIncomplete: false,
-            cwd: session.header?.cwd || inspected.cwd || process.cwd(),
-          },
-          {
-            expectedRevision: existingRecord?.revision ?? 0,
-            resources: [
-              { geminiDir, appDataDir, nativeId: cloned.adoptedNativeId, owned: true, kind: 'current' },
-              { geminiDir, appDataDir, nativeId: cloned.adoptedNativeId, owned: true, kind: 'checkpoint' },
-            ],
-            scope: 'native',
-          },
-        )
-      }
-    } else {
-      // DSH bridge modes keep the isolated VACUUM INTO clone retained under
-      // the DSH session so it is cleaned up automatically when the session is
-      // deleted, while never binding it as an AgyAcpAgent nativeId.
-      stateStore.retain(
-        sessionId,
-        { geminiDir, appDataDir, nativeId: cloned.adoptedNativeId, owned: true, kind: 'imported-snapshot' },
-        { scope: 'import' },
-      )
-    }
+    // Pure Provider import: keep the isolated VACUUM INTO clone retained under
+    // the new DSH session so deleting the session reclaims the clone automatically
+    // while never touching the original native AGY database.
+    stateStore.retain(
+      sessionId,
+      { geminiDir, appDataDir, nativeId: cloned.adoptedNativeId, owned: true, kind: 'imported-snapshot' },
+      { scope: 'import' },
+    )
 
+    const resolvedPresetId = createdPresetId || session.header?.agentPreset || normalizedPresetId || 'default'
     stateStore.markImportedSource({
       sourceNativeId,
       dshSessionId: sessionId,
       adoptedNativeId: cloned.adoptedNativeId,
-      presetId,
+      presetId: resolvedPresetId,
     })
     marked = true
 
     return {
       sessionId,
-      presetId,
+      presetId: resolvedPresetId,
       mode,
       title: inspected.title,
       sourceNativeId,

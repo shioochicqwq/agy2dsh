@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.2 commands,
+ * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.2 checks,
  * official `agy` binary inspection/managed installation, native Google OAuth
- * status/login, and orthogonal profile configuration snippets).
+ * status/login, and pure Provider profile configuration snippets).
  */
 import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
@@ -19,12 +19,11 @@ import {
   runNativeAgyLogin,
 } from '../src/acp/agy-auth.mjs'
 import {
+  AGY_PROVIDER_ID,
   DEFAULT_CONFIG,
   DSH_PINNED_VERSION,
   normalizeConfig,
-  resolveEffectiveSessionPolicy,
 } from '../src/config.mjs'
-import { HARNESS_GROUPS, parsePresetId } from '../src/harness-groups.mjs'
 import { UPSTREAM_DSH_GO } from '../src/dsh-plugin/remote-compat.mjs'
 import { AGY2DSH_VERSION } from '../src/version.mjs'
 
@@ -60,19 +59,6 @@ function parseFlags(argv) {
   return out
 }
 
-function cmdGroups() {
-  for (const g of HARNESS_GROUPS) {
-    console.log(`\n[${g.id}] ${g.name}`)
-    console.log(`  ${g.description}`)
-    for (const p of g.presets) {
-      console.log(`  - ${p.presetId}  (${p.name})`)
-    }
-  }
-  console.log('\n[third-party / stock DSH presets]')
-  console.log('  Any installed DSH preset can select an `antigravity-acp` model directly')
-  console.log('  and run on stock DSH ReactLoopAgent with full third-party tool/compactor support.')
-}
-
 async function cmdCheck(flags) {
   const dshBin = flags['dsh-bin'] || 'dsh'
   const dshVer = runVersion(dshBin)
@@ -81,6 +67,8 @@ async function cmdCheck(flags) {
   const bwrap = resolveBwrap()
   const ncPath = findOnPath('nc')
   const report = {
+    providerId: AGY_PROVIDER_ID,
+    architecture: 'pure-provider',
     pinnedDshVersion: DSH_PINNED_VERSION,
     platform: process.platform,
     arch: process.arch,
@@ -141,26 +129,22 @@ async function cmdAuth(subAction, flags) {
 }
 
 function cmdPatchSnippet(flags) {
-  const preset = parsePresetId(flags.preset || 'agy-native')
   const permissionPreset = flags.permission || 'workspace-write'
   const sandboxEnabled = flags.sandbox === true || flags.sandbox === 'true'
-  const summarizationProvider = flags['summary-provider'] || ''
-  const summarizationModel = flags['summary-model'] || ''
+  const fallbackProvider = flags['fallback-provider'] || ''
+  const fallbackModel = flags['fallback-model'] || ''
   const executable = flags['agy-bin'] || DEFAULT_CONFIG.acp.executable
   const autoInstall = flags['auto-install'] === true || flags['auto-install'] === 'true'
 
   const cfg = normalizeConfig({
-    defaultPreset: preset.presetId,
     acp: { executable, autoInstall },
     permission: { defaultPreset: permissionPreset, sandbox: { enabled: sandboxEnabled } },
-    compactor: { summarizationProvider, summarizationModel },
+    compactor: { fallbackProvider, fallbackModel },
   })
-
 
   console.log(`# Append to ~/.dsh/profiles/web/cordis.patch.yml (after installing agy2dsh)`)
   console.log(`- id: agy2dsh
   config:
-    defaultPreset: ${cfg.defaultPreset}
     acp:${cfg.acp.executable ? `\n      executable: ${JSON.stringify(cfg.acp.executable)}` : ''}
       autoInstall: ${cfg.acp.autoInstall}
     permission:
@@ -168,8 +152,9 @@ function cmdPatchSnippet(flags) {
       sandbox:
         enabled: ${cfg.permission.sandbox.enabled}
     compactor:
-      summarizationProvider: ${JSON.stringify(cfg.compactor.summarizationProvider)}
-      summarizationModel: ${JSON.stringify(cfg.compactor.summarizationModel)}
+      fallbackEnabled: ${cfg.compactor.fallbackEnabled}
+      fallbackProvider: ${JSON.stringify(cfg.compactor.fallbackProvider)}
+      fallbackModel: ${JSON.stringify(cfg.compactor.fallbackModel)}
 `)
 }
 
@@ -191,19 +176,17 @@ Option B — DSH Remote (Noise_IK E2EE Relay / WebRTC via ds-harness-remote):
 }
 
 function cmdHelp() {
-  console.log(`agy2dsh v${AGY2DSH_VERSION} (pinned to DSH ${DSH_PINNED_VERSION})
+  console.log(`agy2dsh v${AGY2DSH_VERSION} — Pure Antigravity ACP Provider (pinned to DSH ${DSH_PINNED_VERSION})
 
 Usage:
-  agy2dsh groups                        List the 3 Harness Groups, 6 selectable presets, and third-party preset support
   agy2dsh check [--dsh-bin ...]         Check DSH 0.3.0-rc.2 pin, agy CLI, Google auth status, nc, and bubblewrap
   agy2dsh install-agy [--dir ...]       Install official SHA-512-verified agy binary into isolated managed directory
   agy2dsh auth status|login|logout      Inspect native AGY auth metadata or launch official \`agy acp --login\`
-  agy2dsh patch-snippet [options]       Print orthogonal cordis.patch.yml override snippet
-      --preset <id>                       agy-native | standard | ptc | minimal | cordis | agy-optimized-preview
+  agy2dsh patch-snippet [options]       Print pure Provider cordis.patch.yml override snippet
       --permission <mode>                 workspace-write | danger-full-access | read-only
-      --sandbox                           Enable optional bubblewrap OS confinement
-      --summary-provider <id>             DSH summary provider for AGY product presets
-      --summary-model <id>                DSH summary model for AGY product presets
+      --sandbox                           Enable optional bubblewrap OS confinement (Linux)
+      --fallback-provider <id>            Optional non-AGY compaction fallback provider
+      --fallback-model <id>               Optional non-AGY compaction fallback model
       --agy-bin <path>                    Explicit path to official agy binary
       --auto-install                      Opt into automatic managed agy install if absent
   agy2dsh remote-guide                  Print unmodified ccch1mneyyy/dsh-Go connection steps
@@ -212,8 +195,7 @@ Usage:
 
 const [sub, second, ...rest] = process.argv.slice(2)
 const flags = parseFlags(sub === 'auth' && second && !second.startsWith('--') ? rest : [second, ...rest].filter(Boolean))
-if (sub === 'groups') cmdGroups()
-else if (sub === 'check') await cmdCheck(flags)
+if (sub === 'check') await cmdCheck(flags)
 else if (sub === 'install-agy') await cmdInstallAgy(flags)
 else if (sub === 'auth') await cmdAuth(second && !second.startsWith('--') ? second : 'status', flags)
 else if (sub === 'patch-snippet') cmdPatchSnippet(flags)

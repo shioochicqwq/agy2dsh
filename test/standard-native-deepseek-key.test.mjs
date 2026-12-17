@@ -107,8 +107,22 @@ test('fixture refuses inherited credentials from a DSH tool subprocess without p
 })
 
 test('in-memory Standard overlay uses the private configured route and never points the service at the source vault', () => {
-  const dump = '- id: agy2dsh\n  name: agy2dsh\n  config:\n    defaultPreset: agy-native\n' +
-    readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8').split('# BEGIN GENERATED NATIVE PRESETS')[1]
+  const dump = [
+    '- id: agy2dsh',
+    '  name: agy2dsh',
+    '  config:',
+    '    remote:',
+    '      dshGoCompat: true',
+    '- id: preset-standard',
+    '  name: "@deepseek-ai/dsh-agent-preset"',
+    '  config:',
+    '    id: standard',
+    '    plugins:',
+    '      - id: compaction-basic',
+    "        name: '@deepseek-ai/dsh-compaction-basic'",
+    '      - id: command-compact',
+    "        name: '@deepseek-ai/dsh-command-compact'",
+  ].join('\n')
   const overlay = makeStandardProductOverlay(dump, { stage: 'full', geminiDir: '/agy-root',
     credentials: '/private-native-vault', credentialsInMemory: true })
   assert.match(overlay, /baseURL: !!js process\.env\.AGY2DSH_STANDARD_PRIVATE_ROUTE_KEY\n    apiKeyEnv: DEEPSEEK_API_KEY/)

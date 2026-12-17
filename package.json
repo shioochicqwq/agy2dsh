@@ -1,7 +1,7 @@
 {
   "name": "agy2dsh",
   "version": "0.3.3",
-  "description": "Antigravity ACP for AGY Native, DSH Native and third-party presets on DSH 0.3.0-rc.2 with structured history and DSH compaction.",
+  "description": "Pure Antigravity ACP LLM Provider plugin for DeepSeek Harness 0.3.0-rc.2 with structured SQLite history, MCP tool bridging, and full third-party plugin compatibility.",
   "type": "module",
   "main": "./src/index.mjs",
   "bin": {
@@ -9,17 +9,11 @@
   },
   "exports": {
     ".": "./src/index.mjs",
-    "./agent-factory": "./src/dsh-plugin/agent-factory.mjs",
-    "./compaction": "./src/dsh-plugin/compaction.mjs",
-    "./compact-command": "./src/dsh-plugin/compact-command.mjs",
     "./llm-provider": "./src/dsh-plugin/llm-provider.mjs",
     "./bridge-host": "./src/acp/agy-bridge-host.mjs",
     "./binary": "./src/acp/agy-binary.mjs",
     "./auth": "./src/acp/agy-auth.mjs",
-    "./profile-fs": "./src/dsh-native/profile-fs.mjs",
-    "./pi-edit": "./src/dsh-native/pi-edit-tool.mjs",
     "./prompt-compat": "./src/dsh-native/prompt-compat.mjs",
-    "./progressive-tools": "./src/dsh-native/progressive-tools.mjs",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json",

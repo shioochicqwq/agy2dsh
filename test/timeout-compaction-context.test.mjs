@@ -10,7 +10,6 @@ import { AgyBridgeHost } from '../src/acp/agy-bridge-host.mjs'
 import { NATIVE_COMPACT_MAX_OVERRIDE } from '../src/acp/agy-pressure-hint.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { DEFAULT_CONFIG, normalizeConfig } from '../src/config.mjs'
-import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { createAgyLlmAdapter, getCompactionFallbackRoute } from '../src/dsh-plugin/llm-provider.mjs'
 import { nodeRuntimeEnv } from '../src/node-runtime.mjs'
 
@@ -129,46 +128,6 @@ test('Desktop Electron runs MCP helper scripts as Node instead of opening anothe
   assert.deepEqual(nodeRuntimeEnv({}), [])
   assert.deepEqual(nodeRuntimeEnv({ electron: '41.0.0', node: '24.22.3' }),
     [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }])
-})
-
-test('AGY Native gets the best-effort internal compaction hint; E2 stays frozen', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'agy-compact-hint-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  for (const [presetId, expected] of [['agy-native', { AGY_CLI_AUTO_COMPACT_OVERRIDE: '100%' }], ['agy-optimized-e2', undefined]]) {
-    const events = []
-    const session = {
-      id: presetId, header: { cwd: root }, snapshotEvents: () => events,
-      append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event },
-    }
-    let extraEnv
-    const agent = new AgyAcpAgent({
-      ctx: { get: () => undefined }, session, presetId,
-      config: normalizeConfig({ acp: { geminiDir: root, executable: '/nonexistent' } }),
-      stateStore: new AgyStateStore(join(root, 'state')),
-      connect(opts) {
-        extraEnv = opts.extraEnv
-        return {
-          async request(method, params, timeout) {
-            if (method === 'initialize') return { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' } }
-            if (method === 'session/new') return { sessionId: 'native-id' }
-            if (method === 'session/prompt') {
-              assert.equal(timeout, null)
-              opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 } })
-              return { stopReason: 'end_turn' }
-            }
-          },
-          async shutdown() {},
-          notify() {},
-        }
-      },
-    })
-    agent.send('Hello')
-    await agent.whenIdle()
-    assert.deepEqual(extraEnv, expected)
-    assert.equal(agent.nativeStatus.usedTokens, 12000)
-    assert.equal(events.findLast((e) => e.type === 'request/context')?.data.contextWindow, 1048576)
-    await agent.dispose()
-  }
 })
 
 test('AgyBridgeHost & LlmAdapter: tracks real per-model contextWindow from usage_update.size without double-counting cached tokens', async () => {

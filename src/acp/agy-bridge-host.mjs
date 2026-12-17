@@ -31,6 +31,7 @@ import { tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openAgyAcp } from './agy-acp.mjs'
+import { openInvocationHooks } from './invocation-hooks.mjs'
 import { AgyApiError, currentAgyModel, finalApiError, trailingWarningIndex } from './agy-protocol-adapter.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
 import {
@@ -467,6 +468,9 @@ export async function startDefaultBridgeTransport({
   turnTimeoutMs = 0,
   nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
   nativeCheckpointCopy,
+  permissionPreset = 'danger-full-access',
+  sandbox,
+  nativeInvocationHooks = false,
   prepareWorker,
   signal,
   onCall,
@@ -480,6 +484,17 @@ export async function startDefaultBridgeTransport({
   const effectiveGeminiDir = geminiDir || defaultGeminiDir()
   await ensureBridgeAgentDefinition(effectiveGeminiDir)
   signal?.throwIfAborted()
+
+  const useSandbox = Boolean(sandbox?.enabled === true && permissionPreset && permissionPreset !== 'danger-full-access')
+  const effectivePermissionPreset = useSandbox ? permissionPreset : 'danger-full-access'
+  let hooks = null
+  if (nativeInvocationHooks === true && !useSandbox) {
+    hooks = await openInvocationHooks({ geminiDir: effectiveGeminiDir })
+    if (signal?.aborted) {
+      await hooks.close().catch(() => {})
+      signal.throwIfAborted()
+    }
+  }
 
   const initialEager = Array.isArray(eagerTools) ? eagerTools : tools
   const initialLazy = progressiveDisclosure === 'native' && Array.isArray(lazyTools) ? lazyTools : []
@@ -572,16 +587,20 @@ export async function startDefaultBridgeTransport({
       executable: bin,
       guardPrefix: Boolean(nativeCheckpointCopy || runtime?.interceptNativeAutoCheckpoint),
       cwd,
-      geminiDir: effectiveGeminiDir,
+      geminiDir: hooks?.geminiDir || effectiveGeminiDir,
       ...(appDataDir && appDataDir !== DEFAULT_APP_DATA_DIR ? { appDataDir } : {}),
       agent: BRIDGE_AGENT_NAME,
       // Bridge agent has `tools: []` so AGY itself executes ZERO local tools;
       // all tools execute in DSH under DSH's own permission & approval policies.
-      permissionPreset: 'danger-full-access',
+      // When Linux bubblewrap confinement is explicitly enabled in host config,
+      // honor the configured non-full permissionPreset and sandbox mount bounds.
+      permissionPreset: effectivePermissionPreset,
+      ...(useSandbox ? { sandbox } : {}),
       ideMcpPort: eagerBridge ? eagerBridge.port : undefined,
       extraEnv: {
         AGY_CLI_DISABLE_AUTO_UPDATE: '1',
         ...(nativeAutoCompactOverride ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: nativeAutoCompactOverride } : {}),
+        ...(hooks?.path ? { AGY2DSH_INVOCATION: hooks.path } : {}),
       },
       onUpdate: (params) => onUpdate({ sessionId: params?.sessionId, update: params?.update }),
       onRequest: (msg) => {
@@ -597,6 +616,7 @@ export async function startDefaultBridgeTransport({
     unifiedBridge?.close()
     eagerBridge?.close()
     lazyBridge?.close()
+    await hooks?.close().catch(() => {})
     throw err
   }
 
@@ -607,6 +627,7 @@ export async function startDefaultBridgeTransport({
     unifiedBridge?.close()
     eagerBridge?.close()
     lazyBridge?.close()
+    void hooks?.close().catch(() => {})
     conn.close()
   }
   closeConn = close
@@ -896,6 +917,9 @@ export class AgyBridgeHost {
     nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
     nativeCheckpointCopy,
     interceptNativeAutoCheckpoint = false,
+    permissionPreset = 'danger-full-access',
+    sandbox,
+    nativeInvocationHooks = false,
     prepareWorker,
     onModelContextWindow,
     onLocalMaxContextTokens,
@@ -931,6 +955,9 @@ export class AgyBridgeHost {
       nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
       nativeCheckpointCopy,
       interceptNativeAutoCheckpoint: interceptNativeAutoCheckpoint === true,
+      permissionPreset,
+      sandbox,
+      nativeInvocationHooks: nativeInvocationHooks === true,
       prepareWorker,
       stateStore,
       onModelContextWindow: typeof onModelContextWindow === 'function' ? onModelContextWindow : undefined,
@@ -1936,6 +1963,9 @@ export class AgyBridgeHost {
       turnTimeoutMs: this.#options.turnTimeoutMs,
       nativeAutoCompactOverride: this.#options.nativeAutoCompactOverride,
       nativeCheckpointCopy: this.#options.nativeCheckpointCopy,
+      permissionPreset: this.#options.permissionPreset,
+      sandbox: this.#options.sandbox,
+      nativeInvocationHooks: this.#options.nativeInvocationHooks,
       prepareWorker: this.#options.prepareWorker,
       signal: step.controller.signal,
       onCall: async (name, args, id) => {

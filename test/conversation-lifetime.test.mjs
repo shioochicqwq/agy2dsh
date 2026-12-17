@@ -9,7 +9,6 @@ import { AgyBridgeHost, BRIDGE_AGENT_NAME } from '../src/acp/agy-bridge-host.mjs
 import { collectConversations } from '../src/acp/conversation-lifetime.mjs'
 import { deleteConversation } from '../src/acp/conversation-store.mjs'
 import { transcriptDigest } from '../src/acp/reconcile.mjs'
-import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
 import { normalizeConfig } from '../src/config.mjs'
 
@@ -43,19 +42,6 @@ async function retireBindings(f, id) {
   await collectConversations(f.store)
 }
 
-function native(f, { id = 'main', header, create = () => f.seed(), load, close } = {}) {
-  const session = { id, header: { cwd: f.cwd, ...header }, snapshotEvents: () => [], deriveMessages: () => history, append() {} }
-  return new AgyAcpAgent({ ctx: f.ctx, session, presetId: 'agy-native', stateStore: f.store, config: f.config,
-    connect: () => ({ close() {}, shutdown() {}, async request(method, params) {
-      if (method === 'initialize') return { ...hello, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, fork: {} } } }
-      if (method === 'session/new' || method === 'session/fork') return { sessionId: create(), configOptions }
-      if (method === 'session/load') return load ? load(params.sessionId) : { sessionId: params.sessionId, configOptions }
-      if (method === 'session/close') return close?.(params.sessionId)
-      return {}
-    } }),
-  })
-}
-
 function bridge(f, { exit, configure, forkStore, beforeReply, newSession, deleteStore } = {}) {
   return new AgyBridgeHost({ stateStore: f.store, geminiDir: f.cwd, forkStore, deleteStore,
     readCheckpoint: () => ({ steps: 1, generations: 1, executions: 1 }),
@@ -76,102 +62,6 @@ function bridge(f, { exit, configure, forkStore, beforeReply, newSession, delete
     },
   })
 }
-
-test('Native keeps per-instance revisions and releases the last active lease only after worker close', async t => {
-  const f = runtime(t)
-  const old = native(f)
-  await old._ensureConnected()
-  const current = native(f)
-  await current._ensureConnected()
-  const path = f.file(current.nativeId)
-  assert.ok(f.store.listResources('main').some(ref => ref.kind === 'current' && ref.owned))
-  current.generation++
-  current._persistState()
-  assert.throws(() => old._persistState(), { code: 'AGY_STATE_CONFLICT' })
-  assert.equal(f.store.get('main').generation, 2)
-  f.store.delete('main')
-  await old.dispose()
-  assert.ok(existsSync(path))
-  assert.throws(() => current._persistState(), { code: 'AGY_STATE_CONFLICT' })
-  await current.dispose()
-  assert.equal(existsSync(path), false)
-})
-
-test('Native rejects a stale rebind and collects the failed copy without deleting its referenced history', async t => {
-  const f = runtime(t)
-  const rival = new AgyStateStore(f.config.stateFile)
-  t.after(() => rival.close())
-  let candidate
-  const agent = native(f, { load(sessionId) {
-    candidate = sessionId
-    rival.set('main', { generation: 4 }, { expectedRevision: rival.get('main').revision })
-    return { sessionId, configOptions }
-  } })
-  const conn = await agent._ensureConnected()
-  const original = agent.nativeId
-  agent.nativeContextDirty = true
-  await assert.rejects(agent._rebindCompactedSession(conn, new AbortController().signal), { code: 'AGY_STATE_CONFLICT' })
-  assert.ok(candidate && candidate !== original)
-  assert.equal(agent.nativeId, original)
-  assert.equal(f.store.get('main').generation, 4)
-  assert.equal(existsSync(f.file(candidate)), false)
-  await agent.dispose()
-  assert.ok(existsSync(f.file(original)))
-})
-
-test('A worker cannot substitute a user-owned empty seed for a fresh import, and rejected new seeds are reclaimed', async t => {
-  const f = runtime(t)
-  const existing = f.seed()
-  const original = f.seed()
-  let rejected
-  const seeds = [original, existing]
-  const agent = native(f, { create: () => seeds.shift() ?? (rejected = f.seed('unexpected-agent')) })
-  const conn = await agent._ensureConnected()
-  agent.nativeContextDirty = true
-  const rebind = () => agent._rebindCompactedSession(conn, new AbortController().signal)
-  await assert.rejects(rebind(), /distinct AGY seed/)
-  assert.ok(existsSync(f.file(existing)))
-  await assert.rejects(rebind(), /agent mismatch/)
-  assert.equal(existsSync(f.file(rejected)), false)
-  assert.equal(f.store.get('main').nativeId, original)
-  await agent.dispose()
-  assert.ok(existsSync(f.file(original)))
-})
-
-test('Native preserves pre-existing user history and pins the whole committed rotation and fork lineage', async t => {
-  const f = runtime(t)
-  const user = f.seed()
-  const other = native(f, { id: 'user', create: () => user })
-  await other._ensureConnected()
-  await other.dispose()
-  assert.equal(f.store.listResources('user')[0].owned, false)
-  await retireBindings(f, 'user')
-  assert.ok(existsSync(f.file(user)))
-
-  const parent = native(f)
-  const conn = await parent._ensureConnected()
-  const old = parent.nativeId
-  parent.nativeContextDirty = true
-  await parent._rebindCompactedSession(conn, new AbortController().signal)
-  const active = parent.nativeId
-  parent.nativeCheckpoint = { conversationId: active, digest: transcriptDigest(history) }
-  parent._persistState()
-  await parent.dispose()
-  assert.ok(f.store.listResources('main').some(r => r.kind === 'history' && r.nativeId === old))
-  const child = native(f, { id: 'child', header: { parentSession: 'main', isSeeded: true } })
-  await child._ensureConnected()
-  await child.dispose()
-  assert.ok(f.store.listResources('child').some(r => r.kind === 'fork' && r.nativeId === active))
-  f.listeners.get('session/created')({ id: 'rewind', header: { parentSession: 'main', isSeeded: true } })
-  await retireBindings(f, 'main')
-  assert.equal(existsSync(f.file(old)), false)
-  assert.ok(existsSync(f.file(active)))
-  await retireBindings(f, 'child')
-  assert.equal(existsSync(f.file(child.nativeId)), false)
-  assert.ok(existsSync(f.file(active)))
-  await retireBindings(f, 'rewind')
-  assert.equal(existsSync(f.file(active)), false)
-})
 
 test('seeded tool material survives parent deletion without adopting other sources or arbitrary paths', async t => {
   const f = runtime(t)

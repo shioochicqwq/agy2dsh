@@ -1,25 +1,19 @@
 /**
  * First-class DSH 0.3.0-rc.2 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
  *
- * Powers:
- *   - All 4 DSH Native presets (`agy-dsh-standard`, `agy-dsh-ptc`, `agy-dsh-minimal`, `agy-dsh-cordis`)
- *   - All stock DSH presets (`standard`, `ptc`, `minimal`, `cordis`) when selecting an AGY model
- *   - ANY third-party DSH preset/harness, third-party tool, and third-party compactor
- *     running on stock `@deepseek-ai/dsh-agent-loop` (`ReactLoopAgent`)!
+ * Pure LLM Provider powering ANY built-in or third-party DSH preset, agent loop,
+ * tool plugin, and compactor whenever an `antigravity-acp` model is selected.
  *
  * Also handles dynamic model & thinking-level discovery from real `agy acp`,
  * registers `antigravity-acp` in DSH's configurable-provider & model-discovery
  * directories, and bridges DSH `AttachmentStore` images + `replayState` checkpoints.
  */
-import { defaultStandardDeferred } from '../dsh-native/standard-tool-origins.mjs'
-import { getPresetDescriptor } from '../harness-groups.mjs'
 import { tmpdir } from 'node:os'
 import { openAgyAcp } from '../acp/agy-acp.mjs'
 import { defaultGeminiDir, resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { beforeSessionCreation } from '../acp/conversation-store.mjs'
 import { collectConversations } from '../acp/conversation-lifetime.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
-import { hasNativeGaps } from '../acp/native-sources.mjs'
 import { prepareRuntime } from '../acp/compatible-runtime.mjs'
 import {
   REPLAY_TEXT_LIMIT,
@@ -34,11 +28,6 @@ import {
   isCompatibleAgyAgent,
   normalizeConfigOptions,
 } from '../acp/agy-protocol-adapter.mjs'
-import {
-  applyProgressiveDisclosure,
-  clearStandardActivatedTools,
-  getStandardActivatedTools,
-} from '../dsh-native/progressive-tools.mjs'
 import { AGY_PROVIDER_ID, nativeCheckpointBinary, resolveSharedConfig } from '../config.mjs'
 import { collectFallbackSummary, currentCompactionSelection, trackCompactionRoute } from './compaction-route.mjs'
 export { getCompactionFallbackRoute } from './compaction-route.mjs'
@@ -407,7 +396,6 @@ export function createAgyLlmAdapter(
   const auxiliaryWaiters = []
   let activeAuxiliary = 0
   let stopped = false
-  const scopedCompactionRequests = new WeakSet()
 
   async function acquireAuxiliarySlot(signal) {
     signal?.throwIfAborted()
@@ -541,18 +529,12 @@ export function createAgyLlmAdapter(
 
   function captureSelection(options) {
     if (options.purpose !== 'compaction') return
+    if (options.provider !== AGY_PROVIDER_ID) return
     const id = options.sessionId
     const owner = () => id ? getService('sessions')?.get?.(id) : undefined
     const session = owner()
-    const native = session?.header?.agentPreset === 'agy-native'
-    if (!native && options.provider !== AGY_PROVIDER_ID) return
     const state = () => id ? getService('agy2dsh')?.stateStore?.get?.(id) : undefined
     const nativeState = state()
-    // The Native agent repairs its authoritative surface before invoking the
-    // preset. A compressor may legitimately select a partial, non-prefix span.
-    if (native && (nativeState?.historyIncomplete || hasNativeGaps({ messages: options.messages, selection: true, previousReferences: nativeState?.nativeReferences }))) {
-      throw new Error('AGY history is incomplete. Repair the mirror before summarizing.')
-    }
     return planCompactionHandoff(options, session, nativeState, () => ({ session: owner(), nativeState: state() }))
   }
 
@@ -704,16 +686,7 @@ export function createAgyLlmAdapter(
     return process.cwd()
   }
 
-  function resolveSessionPreset(sessionId) {
-    if (!sessionId) return undefined
-    const sessions = getService('sessions')
-    const session = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
-    if (!session) return undefined
-    const fromRegistry = getService('agentPresets')?.presetForSession?.(session)
-    return fromRegistry ?? session.header?.agentPreset ?? undefined
-  }
-
-  function resolveDeferredToolNamesFromRegistry(sessionId, standardDefaults) {
+  function resolveDeferredToolNamesFromRegistry(sessionId) {
     const deferred = new Set()
     const tools = getService('tools')
     if (!tools) return deferred
@@ -728,8 +701,7 @@ export function createAgyLlmAdapter(
         ? tools.getAll(scopeKey)
         : (typeof tools.getSchemas === 'function' ? tools.getSchemas(scopeKey) : [])
       for (const tool of schemas ?? []) {
-        if (typeof tool?.name === 'string' && (tool.deferLoading === true ||
-          (standardDefaults && tool.deferLoading !== false && defaultStandardDeferred(tool)))) {
+        if (typeof tool?.name === 'string' && tool.deferLoading === true) {
           deferred.add(tool.name)
         }
       }
@@ -746,14 +718,8 @@ export function createAgyLlmAdapter(
     // invoking adapters whose `model.toolUpdate` is undefined (so active tool lists
     // reflect removals immediately). Rehydrate any explicit `deferLoading: true`
     // declared on registered DSH / third-party tools so AGY's native lazy MCP
-    // channel honors every plugin's own deferral choice across ALL presets!
-    const listed = resolveSessionPreset(options.sessionId)
-    const presetId = typeof listed === 'string' ? listed : listed?.id
-    const customMode = config.enhancements.useStockDshMode === false
-    const standard = customMode && getPresetDescriptor(presetId)?.optimizations?.progressiveToolDisclosure === true
-    const registryDeferred = resolveDeferredToolNamesFromRegistry(
-      options.sessionId, standard && config.acp.standardAutoDefer,
-    )
+    // channel honors every plugin's own deferral choice across all presets.
+    const registryDeferred = resolveDeferredToolNamesFromRegistry(options.sessionId)
     const rehydrated = registryDeferred.size > 0
       ? options.tools.map((tool) => (
           tool?.deferLoading === true || (tool && tool.deferLoading !== false && registryDeferred.has(tool.name))
@@ -763,25 +729,12 @@ export function createAgyLlmAdapter(
       : options.tools
 
     if (config.acp.progressiveDisclosure === 'fallback' &&
-        (!standard || !rehydrated.some((tool) => tool.name === 'discover_tools'))) {
+        !rehydrated.some((tool) => tool.name === 'discover_tools')) {
       // No discovery surface in this scope; do not hide any tool permanently.
       const eager = rehydrated.map(({ deferLoading: _deferLoading, ...tool }) => tool)
       return { ...options, tools: eager }
     }
-    if (!standard) {
-      return rehydrated === options.tools ? options : { ...options, tools: rehydrated }
-    }
-    const activated = config.acp.progressiveDisclosure === 'fallback'
-      ? getStandardActivatedTools(options.sessionId)
-      : new Set()
-    const projected = applyProgressiveDisclosure('standard', rehydrated, activated, {
-      onlyKnownBuiltins: true,
-      preserveExplicitDefer: true,
-      // Defaults have already been projected from known stock registrations.
-      // Never infer a registration's origin from a schema name here.
-      defaultDefer: false,
-    })
-    return { ...options, tools: projected }
+    return rehydrated === options.tools ? options : { ...options, tools: rehydrated }
   }
 
   function makeImageResolver(provider, model, signal) {
@@ -809,7 +762,7 @@ export function createAgyLlmAdapter(
     }
   }
 
-  function buildHost({ primary = false, frozen = false } = {}) {
+  function buildHost({ primary = false } = {}) {
     const config = readConfig()
     if (typeof createHost === 'function') return createHost()
     const pin = primary ? nativeCheckpointBinary(config) : undefined
@@ -823,12 +776,15 @@ export function createAgyLlmAdapter(
       nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
       nativeCheckpointCopy: pin,
       interceptNativeAutoCheckpoint: config.compactor.interceptNativeAutoCheckpoint,
+      permissionPreset: config.permission.defaultPreset,
+      sandbox: config.permission.sandbox,
+      nativeInvocationHooks: config.acp.nativeInvocationHooks,
       // Independent auxiliary imports share leases but never write bridgeImport.
       stateStore: getService('agy2dsh')?.stateStore,
       onModelContextWindow: catalog.observe,
       onLocalMaxContextTokens: catalog.observeLocalMax,
       resolveLocalMaxContextTokens: (modelId) => catalog.localMaxFor(modelId),
-      onNativeCheckpoint: primary && !frozen
+      onNativeCheckpoint: primary
         ? ({ sessionId, boundary, signal }) => {
             const currentConfig = readConfig()
             const session = sessionId ? getService('sessions')?.get?.(sessionId) : undefined
@@ -847,7 +803,7 @@ export function createAgyLlmAdapter(
       onWarn: reportWarning,
       progressiveDisclosure: config.acp.progressiveDisclosure,
       mcpChannelMode: config.acp.mcpChannelMode,
-      prepareWorker: frozen ? undefined : signal => prepareRuntime({ executable: config.acp.executable,
+      prepareWorker: signal => prepareRuntime({ executable: config.acp.executable,
         intercept: config.compactor.interceptNativeAutoCheckpoint, signal }),
       ...(startTransport ? { startTransport } : {}),
       ...hostOptions,
@@ -1031,9 +987,7 @@ export function createAgyLlmAdapter(
       const key = String(effectiveOptions.sessionId)
       let host = sessionHosts.get(key)?.host
       if (!host) {
-        const preset = resolveSessionPreset(key)
-        const frozen = getPresetDescriptor(typeof preset === 'string' ? preset : preset?.id)?.frozenArm === 'e2'
-        host = buildHost({ primary: !frozen, frozen })
+        host = buildHost({ primary: true })
         sessionHosts.set(key, { host, session: getService('sessions')?.get?.(key), agent: getService('agents')?.get?.(key) })
       }
       for await (const chunk of host.stream(effectiveOptions, { cwd, resolveImage })) {
@@ -1050,7 +1004,6 @@ export function createAgyLlmAdapter(
       const host = sessionHosts.get(key)?.host
       if (!host) return
       sessionHosts.delete(key)
-      clearStandardActivatedTools(key)
       await disposeHost(host, deleteOwned)
     },
     async disposeAll() {
@@ -1081,51 +1034,8 @@ export function createAgyLlmAdapter(
     // while the old process exits, without inheriting its cancellation.
     void adapter.disposeSessionHost(session.id)
   }
-  function resolveScopedCompactionTarget(options) {
-    if (options?.purpose !== 'compaction' || !options.sessionId || scopedCompactionRequests.has(options)) return undefined
-    // `summarizationScope: 'all'` applies strictly to AGY sessions (including stock/third-party
-    // presets running on `antigravity-acp`), never hijacking non-AGY providers.
-    if (options.provider !== AGY_PROVIDER_ID) return undefined
-    const config = readConfig()
-    if (config.compactor.summarizationScope !== 'all') return undefined
-    const { summarizationProvider, summarizationModel } = config.compactor
-    if (!summarizationProvider || !summarizationModel) return undefined
-    if (options.provider === summarizationProvider && options.model === summarizationModel) return undefined
-    const listed = resolveSessionPreset(options.sessionId)
-    const presetId = typeof listed === 'string' ? listed : listed?.id
-    if (presetId === 'agy-native' || presetId === 'agy-optimized-preview') return undefined
-    return { provider: summarizationProvider, model: summarizationModel }
-  }
   const listeners = ctx && 'on' in ctx ? [
-    ctx.on?.('llm/stream', (options, next) => {
-      const scoped = resolveScopedCompactionTarget(options)
-      if (scoped) {
-        const crossProvider = scoped.provider !== options.provider
-        if (Object.getOwnPropertyDescriptor(options, 'provider')?.writable &&
-            Object.getOwnPropertyDescriptor(options, 'model')?.writable) {
-          scopedCompactionRequests.add(options)
-          options.provider = scoped.provider
-          options.model = scoped.model
-          if (crossProvider) {
-            if (Object.getOwnPropertyDescriptor(options, 'reasoningEffort')?.configurable) delete options.reasoningEffort
-            else if (Object.getOwnPropertyDescriptor(options, 'reasoningEffort')?.writable) options.reasoningEffort = undefined
-            if (Object.getOwnPropertyDescriptor(options, 'agyIdentity')?.configurable) delete options.agyIdentity
-          }
-        } else {
-          const llm = ctx && 'llm' in ctx ? ctx.llm : getService('llm')
-          if (typeof llm?.stream === 'function') {
-            const redirected = { ...options, provider: scoped.provider, model: scoped.model }
-            if (crossProvider) {
-              delete redirected.reasoningEffort
-              delete redirected.agyIdentity
-            }
-            scopedCompactionRequests.add(redirected)
-            return llm.stream(redirected)
-          }
-        }
-      }
-      return trackCompactionRoute(options, next, captureSelection(options))
-    }),
+    ctx.on?.('llm/stream', (options, next) => trackCompactionRoute(options, next, captureSelection(options))),
     ctx.on?.('session/event', (session, event) => {
       if (event?.type !== 'tool/result' || !session?.id) return
       const message = event.data?.message

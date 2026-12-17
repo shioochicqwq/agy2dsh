@@ -26,8 +26,9 @@ for (const [name, target] of Object.entries(manifest.exports)) {
 }
 for (const required of ['README.md', 'LICENSE', 'NOTICE', 'cordis.patch.yml', 'bin/agy2dsh.mjs', 'src/index.mjs',
   'src/dsh-plugin/legacy-native-source.mjs', 'src/acp/compatible-runtime.mjs', 'src/dsh-plugin/retention.mjs',
-  'scripts/generate-presets.mjs', 'docs/install.md', 'docs/compatibility.md', 'docs/host-actions.md',
-  'locale/en.json', 'locale/zh.json', 'src/vendor/pi/LICENSE']) {
+  'src/acp/native-import.mjs', 'src/acp/invocation-hooks.mjs', 'src/acp/agy-sandbox.mjs',
+  'docs/architecture-scope.md', 'docs/install.md', 'docs/compatibility.md', 'docs/host-actions.md',
+  'locale/en.json', 'locale/zh.json']) {
   const full = join(root, required)
   assert.equal(statSync(full).isFile(), true, `missing ${required}`)
 }
@@ -40,7 +41,10 @@ assert.equal(packed.version, manifest.version)
 const entries = packed.files.map(file => file.path)
 assert.ok(entries.includes('package.json') && entries.includes('src/index.mjs') && entries.includes('bin/agy2dsh.mjs'))
 assert.ok(entries.includes('cordis.patch.yml') && entries.includes('LICENSE') && entries.includes('NOTICE'))
-assert.ok(entries.includes('scripts/generate-presets.mjs') && entries.includes('src/dsh-plugin/legacy-native-source.mjs'))
+assert.ok(entries.includes('docs/architecture-scope.md') && entries.includes('src/dsh-plugin/legacy-native-source.mjs'))
+const patchText = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
+assert.ok(!/agent-loop\b[\s\S]*disabled:\s*true/.test(patchText), 'cordis.patch.yml must not disable stock agent-loop')
+assert.ok(!/agy2dsh-agent-factory|dsh-agent-preset|profile-fs/.test(patchText), 'cordis.patch.yml must not bundle presets or agent-factory')
 for (const entry of entries) {
   assert.ok(!entry.startsWith('/') && !entry.split('/').includes('..'), `unsafe pack entry ${entry}`)
   assert.equal(statSync(join(root, entry)).isFile(), true, `pack entry does not exist: ${entry}`)

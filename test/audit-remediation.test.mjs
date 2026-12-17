@@ -14,7 +14,6 @@ import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, normalizeConfig } from '../src/con
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { sweepOwnedOrphanConversations } from '../src/acp/conversation-lifetime.mjs'
 import { importConversation } from '../src/acp/conversation-store.mjs'
-import { DSH_APP_DATA } from '../src/acp/dsh-generation.mjs'
 import { prepareHistory } from '../src/acp/native-history.mjs'
 import { fields, one } from '../src/acp/protobuf.mjs'
 import { MCP_INLINE_TEXT_BYTES, transcriptDigest } from '../src/acp/reconcile.mjs'
@@ -26,10 +25,9 @@ import {
   stripHarnessDevContextFromText,
 } from '../src/dsh-native/prompt-compat.mjs'
 import { createAgyLlmAdapter, shrinkCompactionToolOutputs } from '../src/dsh-plugin/llm-provider.mjs'
-import { buildEditToolDefinition } from '../src/dsh-native/pi-edit-tool.mjs'
-import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import * as bundleEntry from '../src/index.mjs'
 
+const LEGACY_DSH_APP_DATA = 'agy2dsh/dsh-provider'
 const primary = Object.freeze({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon' })
 const configOptions = [{ id: 'model', currentValue: primary.model, options: [{ value: primary.model }] }]
 const user = (text) => ({ role: 'user', content: [{ type: 'text', text }] })
@@ -719,9 +717,9 @@ test('sweepOwnedOrphanConversations reclaims only provably owned unreferenced ag
   const otherAgentDb = f.seed('e2')
   age(f.file(otherAgentDb))
 
-  // 8. DSH_APP_DATA orphan -> MUST be collected
+  // 8. Legacy DSH_APP_DATA orphan -> MUST be collected
   const dshId = randomUUID()
-  const dshDir = join(f.cwd, DSH_APP_DATA, 'conversations')
+  const dshDir = join(f.cwd, LEGACY_DSH_APP_DATA, 'conversations')
   mkdirSync(dshDir, { recursive: true })
   const dshFile = join(dshDir, `${dshId}.db`)
   copyFileSync(f.file(nativeUserDb), dshFile)
@@ -739,63 +737,6 @@ test('sweepOwnedOrphanConversations reclaims only provably owned unreferenced ag
   assert.equal(existsSync(f.file(nativeUserDb)), true)
   assert.equal(existsSync(f.file(seedForImport)), true)
   assert.equal(existsSync(f.file(otherAgentDb)), true)
-})
-
-test('AgyAcpAgent stops idle ACP worker after idleStopMs and reconnects on next send', async (t) => {
-  const f = fixture(t)
-  const store = new AgyStateStore(join(f.cwd, 'state.json'))
-  const events = []
-  const session = {
-    id: 'idle-test',
-    header: { cwd: f.cwd },
-    snapshotEvents: () => events,
-    append: (type, data) => events.push({ type, data }),
-    deriveMessages: () => events.flatMap(({ type, data }) => type === 'user/message' ? [data] : type === 'assistant/message' ? [data.message] : []),
-  }
-  let connects = 0
-  let closes = 0
-  const agent = new AgyAcpAgent({
-    ctx: { get: (k) => k === 'sessions' ? { flush: async () => {} } : undefined },
-    session,
-    stateStore: store,
-    presetId: 'agy-native',
-    options: primary,
-    config: normalizeConfig({ acp: { executable: '/unused', geminiDir: f.cwd, idleStopMs: 1_000 } }),
-    connect: (opts) => {
-      connects++
-      return {
-        close() { closes++ },
-        async shutdown() { closes++ },
-        notify() {},
-        async request(method, params) {
-          if (method === 'initialize') return hello
-          if (method === 'session/new') return { sessionId: f.seed(), configOptions }
-          if (method === 'session/load') return { sessionId: params.sessionId, configOptions }
-          if (method === 'session/prompt') {
-            opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } } })
-            return { stopReason: 'end_turn' }
-          }
-          return {}
-        },
-      }
-    },
-  })
-  // Override timer duration to 60ms for fast deterministic test
-  agent.config.acp.idleStopMs = 60
-  t.after(async () => { await agent.dispose(); store.close() })
-
-  agent.send('first')
-  await agent.whenIdle()
-  assert.equal(connects, 1)
-  assert.ok(agent.conn, 'worker should be connected right after turn')
-
-  await delay(140)
-  assert.equal(agent.conn, null, 'idle worker should be closed after idleStopMs')
-  assert.ok(closes >= 1)
-
-  agent.send('second')
-  await agent.whenIdle()
-  assert.equal(connects, 2, 'next send should reconnect cleanly')
 })
 
 test('LlmAdapter caps concurrent auxiliary ACP processes via acp.maxConcurrentAuxiliary', async (t) => {
@@ -907,89 +848,12 @@ test('harness-dev-context is stripped unconditionally at the AGY boundary while 
   assert.match(sentPrompt, /Current working directory: "\/repo"\./)
 })
 
-test('Custom Mode overlays Pi edit strictly on AGY standard/ptc/cordis agents and leaves Stock DSH Mode and non-AGY providers untouched', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'agy2dsh-overlay-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  let useStockDshMode = true
-  const rawConfig = {
-    stateFile: join(dir, 'state.json'),
-    enhancements: {
-      useStockDshMode: { get: () => useStockDshMode },
-      fileEditBackend: 'pi',
-    },
-  }
-  const listeners = new Map()
-  const agents = new Map()
-  const effects = []
-  const ctx = {
-    on(event, fn) {
-      if (!listeners.has(event)) listeners.set(event, new Set())
-      listeners.get(event).add(fn)
-      return () => listeners.get(event)?.delete(fn)
-    },
-    get: (k) => k === 'agents' ? agents : undefined,
-    effect: (fn) => { effects.push(fn()) },
-  }
-  const emit = (event, ...args) => { for (const fn of listeners.get(event) ?? []) fn(...args) }
-
-  bundleEntry.apply(ctx, rawConfig)
-  t.after(async () => { for (const stop of effects) await stop?.() })
-
-  function makeAgent(id, preset, provider) {
-    let currentProvider = provider
-    const registered = []
-    const agent = {
-      id,
-      session: { id, header: { agentPreset: preset } },
-      model: { current: () => ({ provider: currentProvider, model: 'm' }) },
-      ctx: {
-        get: (k) => k === 'tools' ? {
-          register(def) {
-            registered.push(def.name)
-            return () => { const i = registered.indexOf(def.name); if (i >= 0) registered.splice(i, 1) }
-          },
-        } : undefined,
-      },
-      registered,
-      setProvider(next) { currentProvider = next; emit('session/event', agent.session, { type: 'model/selection' }) },
-    }
-    agents.set(id, agent)
-    emit('agent/created', { agent })
-    return agent
-  }
-
-  const agyStd = makeAgent('a1', 'standard', AGY_PROVIDER_ID)
-  const nonAgyStd = makeAgent('a2', 'standard', 'deepseek-official')
-  const agyMinimal = makeAgent('a3', 'minimal', AGY_PROVIDER_ID)
-
-  // Default Stock DSH Mode: ZERO Pi edit overlays anywhere
-  assert.deepEqual(agyStd.registered, [])
-  assert.deepEqual(nonAgyStd.registered, [])
-  assert.deepEqual(agyMinimal.registered, [])
-
-  // Turn off Stock DSH Mode -> ONLY AGY Standard gets Pi edit overlay; non-AGY & Minimal stay untouched
-  useStockDshMode = false
-  emit('loader/volatile-update')
-  assert.deepEqual(agyStd.registered, ['edit'])
-  assert.deepEqual(nonAgyStd.registered, [])
-  assert.deepEqual(agyMinimal.registered, [])
-
-  // Switching AGY Standard session to non-AGY provider detaches Pi edit immediately
-  agyStd.setProvider('magpie')
-  assert.deepEqual(agyStd.registered, [])
-  // Switching back to AGY re-attaches Pi edit
-  agyStd.setProvider(AGY_PROVIDER_ID)
-  assert.deepEqual(agyStd.registered, ['edit'])
-})
-
-// ── Item 5: Summary model scope + bare-machine auto-download of AGY 1.5.28 ──
-
-test('compactor.summarizationScope routes only AGY Standard compaction when set to all, strips reasoningEffort cross-provider, and never hijacks non-AGY providers', async (t) => {
+test('pure Provider never hijacks third-party compactor model selection even if legacy summarization keys exist in config', async (t) => {
   const config = normalizeConfig({
     compactor: {
       summarizationProvider: 'deepseek-official',
       summarizationModel: 'deepseek-flash',
-      summarizationScope: 'agy-native',
+      summarizationScope: 'all',
     },
   })
   const sessions = new Map([['std-1', { id: 'std-1', header: { agentPreset: 'standard' } }]])
@@ -1009,16 +873,9 @@ test('compactor.summarizationScope routes only AGY Standard compaction when set 
     }))
   }
 
-  // Scope 'agy-native' (default): Standard compaction on AGY keeps its original provider/model
   await run({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon', reasoningEffort: 'xhigh', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
   assert.deepEqual(seen.at(-1), { provider: AGY_PROVIDER_ID, model: 'gemini-4-neon', reasoningEffort: 'xhigh' })
 
-  // Scope 'all': AGY Standard compaction redirects to configured summary model and strips provider-specific reasoningEffort
-  config.compactor.summarizationScope = 'all'
-  await run({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon', reasoningEffort: 'xhigh', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
-  assert.deepEqual(seen.at(-1), { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: undefined })
-
-  // Scope 'all': Non-AGY providers (magpie / deepseek / openai) are NEVER hijacked
   await run({ provider: 'magpie', model: 'gpt-x', reasoningEffort: 'medium', sessionId: 'std-1', purpose: 'compaction', messages: [user('hi')] })
   assert.deepEqual(seen.at(-1), { provider: 'magpie', model: 'gpt-x', reasoningEffort: 'medium' })
 })
@@ -1392,17 +1249,15 @@ test('AgyBridgeHost preserves non-zero estimated inputTokens immediately after S
   assert.ok(usageChunks.at(-1).usage.inputTokens > 0, 'post-rebuild inputTokens must not flicker to 0')
 })
 
-test('pi-edit tool executes cleanly on real DSH 0.3.0-rc.2 agent scope and bundle logs warning on overlay failure', async (t) => {
+test('DSH stock read tool reads private tmpdir spill files and bundle never registers edit overlays', async (t) => {
   const cli = process.env.AGY2DSH_DSH_DIR
     ? resolve(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh')
     : [join(homedir(), `.local/lib/dsh-runtimes/${DSH_PINNED_VERSION}/app`), join(homedir(), `.cache/agy2dsh-dsh-${DSH_PINNED_VERSION}`)]
         .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh')).find(dir => existsSync(join(dir, 'package.json')))
   if (!cli) return t.skip('Pinned DSH runtime unavailable')
 
-  const workdir = await mkdtemp(join(tmpdir(), 'agy-pi-edit-'))
+  const workdir = await mkdtemp(join(tmpdir(), 'agy-spill-read-'))
   t.after(() => rmSync(workdir, { recursive: true, force: true }))
-  const targetFile = join(workdir, 'hello.txt')
-  writeFileSync(targetFile, 'alpha\nbeta\ngamma\n', 'utf8')
 
   const hostReq = createRequire(join(cli, 'package.json'))
   const load = (name) => import(pathToFileURL(hostReq.resolve(`@deepseek-ai/${name}`)).href)
@@ -1431,30 +1286,12 @@ test('pi-edit tool executes cleanly on real DSH 0.3.0-rc.2 agent scope and bundl
   await ctx.plugin(toolFs)
 
   const agentKeyA = {}
-  const agentKeyB = {}
   const scopeA = createScope(ctx, agentKeyA)
-  const scopeB = createScope(ctx, agentKeyB)
-  t.after(() => { scopeA.dispose(); scopeB.dispose() })
+  t.after(() => { scopeA.dispose() })
 
   const stockEditBefore = scopeA.ctx.get('tools').getAll(agentKeyA).find(tool => tool.name === 'edit')
-  assert.ok(stockEditBefore?.parameters?.properties?.file_path, 'stock edit tool should exist before overlay')
+  assert.ok(stockEditBefore?.parameters?.properties?.file_path, 'stock edit tool remains untouched')
 
-  const disposeOverlay = scopeA.ctx.get('tools').register(buildEditToolDefinition(scopeA.ctx))
-  const piEdit = scopeA.ctx.get('tools').getAll(agentKeyA).find(tool => tool.name === 'edit')
-  assert.ok(piEdit?.parameters?.properties?.edits, 'pi-edit overlay must shadow stock edit on private scope')
-  assert.ok(scopeB.ctx.get('tools').getAll(agentKeyB).find(tool => tool.name === 'edit')?.parameters?.properties?.file_path, 'sibling scope stock edit remains untouched')
-
-  const res = await piEdit.execute(
-    { path: 'hello.txt', edits: [{ oldText: 'beta', newText: 'BETA_EDITED' }] },
-    { agent: { session: { header: { cwd: workdir } } } },
-  )
-  assert.notEqual(res.isError, true)
-  assert.equal(readFileSync(targetFile, 'utf8'), 'alpha\nBETA_EDITED\ngamma\n')
-
-  disposeOverlay()
-  assert.ok(scopeA.ctx.get('tools').getAll(agentKeyA).find(tool => tool.name === 'edit')?.parameters?.properties?.file_path, 'disposing overlay restores stock edit')
-
-  // Also verify DSH stock `read` tool can read a private tmpdir spill file
   const spillDir = await mkdtemp(join(tmpdir(), 'dsh-spill-agy2dsh-'))
   t.after(() => rmSync(spillDir, { recursive: true, force: true }))
   const spillFile = join(spillDir, 'sample-bash.txt')
@@ -1467,12 +1304,10 @@ test('pi-edit tool executes cleanly on real DSH 0.3.0-rc.2 agent scope and bundl
   assert.notEqual(readRes?.isError, true)
   assert.ok(Array.isArray(readRes?.lines) && readRes.lines.some((l) => l.number === 2 && l.text === 'line-2'))
 
-  // Verify bundleEntry logs warning instead of swallowing when overlay registration fails
-  const overlayWarnings = []
+  // Pure Provider entry must NOT subscribe to agent/created to inject edit overlays
   const listeners = new Map()
   const effects = []
   const mockCtx = {
-    logger: { warn: (msg) => overlayWarnings.push(String(msg)) },
     get: () => undefined,
     provide: () => {},
     effect: (fn) => { effects.push(fn()) },
@@ -1484,19 +1319,7 @@ test('pi-edit tool executes cleanly on real DSH 0.3.0-rc.2 agent scope and bundl
     enhancements: { useStockDshMode: false, fileEditBackend: 'pi' },
   })
   t.after(async () => { for (const stop of effects) await stop?.() })
-  const onCreated = listeners.get('agent/created')
-  assert.equal(typeof onCreated, 'function')
-  onCreated({
-    agent: {
-      id: 'warn-agent',
-      session: { id: 'warn-sess', header: { agentPreset: 'standard' } },
-      model: { current: () => ({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon' }) },
-      ctx: {
-        get: (k) => k === 'tools' ? { register: () => { throw new Error('boom-register') } } : undefined,
-      },
-    },
-  })
-  assert.ok(overlayWarnings.some((m) => m.includes('boom-register')), 'overlay failure must emit warn log')
+  assert.equal(listeners.has('agent/created'), false)
 })
 
 // ── Follow-up #6: stripHarnessDevContext residual warning + 165s partial delivery + slow-only detach ──

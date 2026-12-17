@@ -33,7 +33,6 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/check-package.mjs
-          node scripts/generate-presets.mjs "$RUNNER_TEMP/dsh-runtime/node_modules/@deepseek-ai/dsh-web-app" --check
       - name: Run credential-free offline tests
         shell: bash
         run: |

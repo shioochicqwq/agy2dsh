@@ -1,20 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
-import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { AgyBridgeHost, BRIDGE_AGENT_NAME } from '../src/acp/agy-bridge-host.mjs'
-import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
-import { normalizeConfig } from '../src/config.mjs'
 import { one } from '../src/acp/protobuf.mjs'
-import { projectPrompt, promptText } from '../src/acp/prompt-projection.mjs'
-import { transcriptDigest } from '../src/acp/reconcile.mjs'
-import { markGeneration } from '../src/acp/dsh-generation.mjs'
+import { promptText } from '../src/acp/prompt-projection.mjs'
 
 const selection = { model: 'gemini-4-neon', provider: 'antigravity-acp' }
-const configOptions = [{ id: 'model', type: 'select', category: 'model', currentValue: selection.model,
-  options: [{ name: 'Gemini', value: selection.model }] }]
+const configOptions = [{
+  id: 'model', type: 'select', category: 'model', currentValue: selection.model,
+  options: [{ name: 'Gemini', value: selection.model }],
+}]
 const user = content => ({ role: 'user', content })
 const text = 'START ' + 'abcd\n汉🚦'.repeat(36_000) + ' END'
 const update = sessionId => ({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } })
@@ -38,223 +34,42 @@ function verifyParts({ withDb }, { sessionId, prompt }, original) {
   return parts.length
 }
 
-function native(t, prior = []) {
-  const db = fixture(t)
-  const { cwd, seed } = db
-  const events = [], prompts = [], loads = [], compact = []
-  const store = new AgyStateStore(join(cwd, 'state.json'))
-  const session = { id: 'native', header: { cwd }, snapshotEvents: () => events,
-    append: (type, data) => events.push({ type, data }),
-    deriveMessages: () => [...prior, ...events.flatMap(({ type, data }) => type === 'user/message' ? [data]
-      : ['assistant/message','tool/result','developer/message'].includes(type) ? [data.message] : [])] }
-  const control = {}
-  const agent = new AgyAcpAgent({ ctx: { get: key => key === 'sessions' ? { flush: async () => {} } : key === 'compaction' ? {
-    config: { auto: control.auto },
-    compactIfNeeded: async (_, trigger) => { compact.push(trigger) },
-  } : undefined }, session, stateStore: store, presetId: 'agy-native', options: selection,
-  config: normalizeConfig({ acp: { executable: '/unused', geminiDir: cwd } }),
-  connect: opts => ({ close() {}, shutdown() {}, notify() {}, async request(method, params) {
-    if (method === 'initialize') return control.unsupported ? { ...hello, agentInfo: { ...hello.agentInfo, version: '1.5.27' } } : hello
-    if (method === 'session/new') return { sessionId: seed(opts.agent), configOptions }
-    if (method === 'session/load') {
-      loads.push(params.sessionId)
-      if (control.failure === 'load') throw new Error('candidate load failed')
-      if (control.failure === 'cancel') agent.cancel()
-      return { sessionId: params.sessionId, configOptions: control.failure === 'config' ? [] : configOptions }
-    }
-    if (method === 'session/prompt') {
-      prompts.push(params)
-      if (control.tool && prompts.length === 1) return control.tool(opts, params)
-      await control.onPrompt?.()
-      opts.onUpdate(update(params.sessionId))
-      return { stopReason: 'end_turn' }
-    }
-    return {}
-  } }),
-  })
-  t.after(async () => { await agent.dispose(); store.close() })
-  const run = async value => {
-    agent.send(value)
-    await agent.whenIdle()
-    return events.findLast(e => e.type === 'turn/end').data.reason
-  }
-  return { db, agent, control, events, prompts, loads, compact, session, store, run }
-}
-
-for (const mode of ['exact', 'split', 'unconfirmed', 'load', 'cancel', 'mismatch']) {
-  test(`Native current tool boundary without auto compaction: ${mode}`, { timeout: 4_000 }, async t => {
-    const { agent, control, compact, prompts, events, loads, run, store, session } = native(t)
-    const full = '汉'.repeat(16_000) + (mode === 'exact' ? '' : 'x')
-    const old = Promise.withResolvers()
-    const ready = Promise.withResolvers()
-    const tool = { id: 'native-id', name: 'mcp_test_large' }
-    let executions = 0, stops = 0, group
-    control.auto = false
-    control.failure = mode
-    control.tool = (opts, { sessionId }) => {
-      executions++
-      const send = update => opts.onUpdate({ sessionId, update: { toolCallId: tool.id, name: tool.name, ...update } })
-      send({ sessionUpdate: 'tool_call', status: 'in_progress', rawInput: {} })
-      send({ sessionUpdate: 'tool_call_update', status: 'failed', rawOutput: full })
-      ready.resolve({ tools: [mode === 'mismatch' ? { ...tool, id: 'unrelated' } : tool] })
-      return old.promise
-    }
-    agent.stepBarrier = () => ({
-      reached: ready.promise,
-      terminate() { stops++; old.resolve({ stopReason: 'end_turn' }) },
-      retire: () => mode !== 'unconfirmed',
-      release() { old.resolve({ stopReason: 'end_turn' }) },
-    })
-    control.onPrompt = () => { group = store.get(session.id).nativeImport?.projection.groups.find(g => g.callId === tool.id) }
-    const reason = await run('execute once')
-    const failed = ['load', 'unconfirmed', 'cancel'].includes(mode)
-    assert.equal(reason.kind, failed ? mode === 'cancel' ? 'aborted' : 'error' : 'completed')
-    assert.equal(stops, Number(mode !== 'exact' && mode !== 'mismatch'))
-    assert.equal(prompts.length, mode === 'split' ? 2 : 1)
-    if (failed) {
-      assert.equal(agent.nativeContextDirty, true)
-      assert.equal(loads.length, mode === 'unconfirmed' ? 0 : 1)
-      control.failure = undefined
-      agent.stepBarrier = undefined
-      assert.equal((await run('continue')).kind, 'completed')
-    }
-    if (mode === 'split' || failed) {
-      assert.equal(group.partCount, 2)
-      assert.equal(group.sha256, hash(full))
-      assert.equal(group.isError, true)
-    }
-    assert.equal(executions, 1)
-    assert.equal(events.filter(e => e.type === 'tool/call').length, 1)
-    assert.equal(events.filter(e => e.type === 'tool/result').length, 1)
-    assert.deepEqual(compact, [])
-  })
-}
-
-test('an ACP usage update without a size cannot inherit another model’s context window', async t => {
-  const { agent, events, run } = native(t)
-  await run('ok')
-  const usage = data => agent._onAcpUpdate({ sessionId: agent.nativeId, update: { sessionUpdate: 'usage_update', ...data } })
-  const contexts = () => events.filter(e => e.type === 'request/context').map(e => e.data)
-  usage({ size: 128000 })
-  usage({ used: 20 })
-  agent.binding = { ...agent.binding, model: 'another' }
-  usage({ used: 10 })
-  assert.deepEqual(contexts(), [{ ...selection, contextWindow: 128000 }])
-  usage({ used: 11, size: 32000 })
-  assert.deepEqual(contexts().at(-1), { ...selection, model: 'another', contextWindow: 32000 })
-})
-
-test('a single long Native turn imports all prefix steps, dispatches once, and keeps one DSH user event', async t => {
-  const { db, events, loads, prompts, run, session, store, control } = native(t)
-  let receipt
-  control.onPrompt = () => { receipt = store.get(session.id).nativeImport }
-  assert.deepEqual(await run(text), { kind: 'completed' })
-  assert.equal(loads.length, 1)
-  assert.equal(prompts.length, 1)
-  const count = verifyParts(db, prompts[0], text)
-  assert.ok(count > 2)
-  const users = events.filter(e => e.type === 'user/message')
-  assert.equal(users.length, 1)
-  assert.deepEqual(events.find(e => e.type === 'assistant/message').data.message.source, { kind: 'model', ...selection })
-  assert.equal(hash(users[0].data.content[0].text), hash(text))
-  assert.equal(receipt.digest, transcriptDigest([user(text)]))
-  assert.equal(receipt.projection.groups[0].parts.length, count)
-  assert.equal(receipt.projection.groups[0].parts.at(-1).dispatch, true)
-  assert.equal(store.get(session.id).nativeImport, null)
-})
-
-for (const failure of ['load', 'cancel', 'config', 'unsupported']) {
-  test(`rejected long input never poisons the next short Native turn (${failure})`, async t => {
-    const { agent, control, run, session, prompts, compact } = native(t)
-    control.failure = failure
-    control.unsupported = failure === 'unsupported'
-    const reason = await run('x'.repeat(300000))
-    assert.equal(reason.kind, failure === 'cancel' ? 'aborted' : 'error')
-    if (control.unsupported) {
-      assert.equal(reason.error.code, 'AGY_STEP_TOO_LARGE')
-      assert.deepEqual(reason.error.details, { role: 'user', bytes: 300000, limit: 190000 })
-    }
-    assert.equal(prompts.length, 0)
-    assert.equal(session.deriveMessages().length, 0)
-    assert.equal(compact.length, 0)
-    assert.equal(agent.nativeContextDirty, false)
-    control.failure = null
-    assert.deepEqual(await run('ok'), { kind: 'completed' })
-    assert.equal(prompts.length, 1)
-    assert.equal(promptText(prompts[0].prompt), 'ok')
-  })
-}
-
-test('an import receipt binds the entire pending message including images and whitespace blocks', async t => {
-  const { control, run, session, store, prompts } = native(t)
-  const message = user([{ type: 'text', text }, { type: 'text', text: ' \r\n' }, { type: 'image', mediaType: 'image/png', data: 'eA==' }])
-  let receipt
-  control.onPrompt = () => { receipt = store.get(session.id).nativeImport }
-  assert.deepEqual(await run(message), { kind: 'completed' })
-  assert.equal(receipt.digest, transcriptDigest([message]))
-  assert.equal(prompts[0].prompt.filter(b => b.type === 'image').length, 1)
-  assert.ok(promptText(prompts[0].prompt).endsWith(' \r\n'))
-})
-
-test('a malformed image in a long prompt cannot poison a subsequent import', async t => {
-  const { prompts, run, session } = native(t)
-  const reason = await run(user([{ type: 'text', text }, { type: 'image', mediaType: 'image/png', data: 'bad==' }]))
-  assert.equal(reason.kind, 'error')
-  assert.equal(session.deriveMessages().length, 0)
-  assert.equal(prompts.length, 0)
-  assert.deepEqual(await run(user('ok')), { kind: 'completed' })
-  assert.equal(promptText(prompts[0].prompt), 'ok')
-})
-
-test('a live oversized steer waits for the safe boundary and is delivered exactly once', async t => {
-  const { db, agent, control, prompts, events, run } = native(t)
-  control.onPrompt = () => { control.onPrompt = null; agent.steer(text) }
-  assert.deepEqual(await run('first'), { kind: 'completed' })
-  assert.equal(prompts.length, 2)
-  assert.notEqual(prompts[0].sessionId, prompts[1].sessionId)
-  verifyParts(db, prompts[1], text)
-  assert.deepEqual(events.filter(e => e.type === 'user/message').map(e => hash(e.data.content[0].text)), [hash('first'), hash(text)])
-})
-
-test('a private DSH generation marker and attachment travel only with the final physical part', () => {
-  const turn = { external: { marker: 'agy2dsh-turn-' + 'x'.repeat(36) } }
-  const image = { type: 'image', data: 'eA==', mimeType: 'image/png' }
-  const value = 'x'.repeat(189_990)
-  const { promptParts, prompt } = projectPrompt([{ type: 'text', text: value }, image], 'id', Buffer.byteLength(promptText(markGeneration([], turn))))
-  assert.equal(promptParts.length, 2)
-  assert.equal(promptParts.map(p => p.body).join(''), value)
-  assert.equal(prompt[1], image)
-  assert.ok(Buffer.byteLength(promptText(markGeneration(prompt, turn))) <= 190_000)
-  assert.ok(!promptParts[0].text.includes(turn.external.marker))
-})
-
 function bridge(t, { parked = false, unsupported = false } = {}) {
   const db = fixture(t)
   const prompts = [], loads = []
   const calls = [], cancels = [], pending = Promise.withResolvers()
   const tools = parked ? [{ name: 'acme_calc', description: 'Calculate', parameters: { type: 'object', properties: {} } }] : []
-  const host = new AgyBridgeHost({ geminiDir: db.cwd, startTransport: async opts => {
-    const exit = Promise.withResolvers()
-    return { exited: exit.promise, close: () => exit.resolve(0), connection: {
-      initialize: async () => unsupported ? { ...hello, agentCapabilities: {} } : hello,
-      newSession: async () => ({ sessionId: db.seed(BRIDGE_AGENT_NAME), configOptions }),
-      loadSession: async ({ sessionId }) => { loads.push(sessionId); return { sessionId, configOptions } },
-      closeSession: async () => ({}), setSessionConfigOption: async () => ({ configOptions }),
-      cancel: async ({ sessionId }) => { cancels.push(sessionId); pending.resolve({ stopReason: 'cancelled' }) },
-      prompt: async params => {
-        prompts.push(params)
-        if (parked && prompts.length === 1) {
-          queueMicrotask(() => {
-            opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', title: 'mcp_ide-tools_acme_calc' } })
-            calls.push(opts.onCall('acme_calc', {}, params.sessionId))
-          })
-          return pending.promise
-        }
-        opts.onUpdate(update(params.sessionId))
-        return { stopReason: 'end_turn' }
-      },
-    } }
-  }, readCheckpoint: () => ({ steps: 1, generations: 1, executions: 1 }) })
+  const host = new AgyBridgeHost({
+    geminiDir: db.cwd,
+    startTransport: async opts => {
+      const exit = Promise.withResolvers()
+      return {
+        exited: exit.promise,
+        close: () => exit.resolve(0),
+        connection: {
+          initialize: async () => unsupported ? { ...hello, agentCapabilities: {} } : hello,
+          newSession: async () => ({ sessionId: db.seed(BRIDGE_AGENT_NAME), configOptions }),
+          loadSession: async ({ sessionId }) => { loads.push(sessionId); return { sessionId, configOptions } },
+          closeSession: async () => ({}),
+          setSessionConfigOption: async () => ({ configOptions }),
+          cancel: async ({ sessionId }) => { cancels.push(sessionId); pending.resolve({ stopReason: 'cancelled' }) },
+          prompt: async params => {
+            prompts.push(params)
+            if (parked && prompts.length === 1) {
+              queueMicrotask(() => {
+                opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', title: 'mcp_ide-tools_acme_calc' } })
+                calls.push(opts.onCall('acme_calc', {}, params.sessionId))
+              })
+              return pending.promise
+            }
+            opts.onUpdate(update(params.sessionId))
+            return { stopReason: 'end_turn' }
+          },
+        },
+      }
+    },
+    readCheckpoint: () => ({ steps: 1, generations: 1, executions: 1 }),
+  })
   t.after(() => host.dispose())
   const stream = messages => Array.fromAsync(host.stream({ ...selection, messages, tools }, { cwd: db.cwd }))
   const run = async messages => (await stream(messages)).at(-1)
