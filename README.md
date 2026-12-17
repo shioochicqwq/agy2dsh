@@ -1,6 +1,6 @@
 # agy2dsh
 
-面向 DeepSeek Harness（DSH）`0.3.0-rc.2` 的**纯 Antigravity ACP 模型提供商（Pure LLM Provider）插件**：零内置预设、不禁用也不劫持 `agent-loop` / `ctx.agents.setFactory`，合法地将官方 Antigravity CLI（`agy acp`）转化为标准 DSH `LlmAdapter`（`antigravity-acp`），与所有 DSH 原生预设、第三方 Agent Loop、第三方压缩器与第三方工具插件 100% 兼容并可自由替换。
+面向 DeepSeek Harness（DSH）`0.3.0-rc.2` 的 **Antigravity ACP 纯模型提供商（Pure LLM Provider）插件**：以官方兼容的合法方式将 Antigravity CLI（`agy acp`）转化为标准 DSH `LlmAdapter`（`antigravity-acp`），把上下文压缩、前端交互、工具调度、权限模式与系统提示词交由 DSH 及其插件生态自由掌控。
 
 架构边界与历史预设说明见 [架构定位与职责边界](docs/architecture-scope.md)。
 
@@ -47,25 +47,25 @@ dsh plugin --profile web add "$(pwd)"
 
 ## 核心 Provider 能力
 
-### 1. 纯 Provider 零侵入接入与 100% 第三方生态兼容
-- 仅注册 `agy2dsh` 宿主服务与 `agy2dsh-llm-provider`（`antigravity-acp`），**不内置任何预设，不禁用 `agent-loop`，不调用 `ctx.agents.setFactory`，不替换用户的 `edit` 工具**。
-- 与内置预设（Standard、PTC、Minimal、Creator）及任意第三方预设、第三方 Agent Loop、第三方工具插件、第三方压缩器完全兼容；默认绝不抢占第三方压缩器的模型选择。
+### 1. 纯 Provider 零侵入接入与完整生态兼容
+- 仅注册 `agy2dsh` 宿主服务与 `agy2dsh-llm-provider`（`antigravity-acp`），不内置预设、不接管 `agent-loop` / `ctx.agents.setFactory`，与 DSH 内置预设（Standard、PTC、Minimal、Creator）及任意第三方预设、第三方 Agent Loop、第三方压缩器、第三方工具插件和平共存、自由替换。
+- 完整复用 DSH Web / Desktop 前端与 `dsh-Go` 远程客户端，默认不干预第三方压缩器的模型选择。
 
 ### 2. 提示词与身份边界适配
 - 通过官方 `--agent agy2dsh-bridge` 参数加载 `config/agents/agy2dsh-bridge.md`，声明 `tools: []` 与 `excludeDefaultComponents: true`，剥离 AGY 官方提示词与内置工具，由 DSH 完整掌控系统提示词。
 - 仅在 `antigravity-acp` 出站边界按需替换精确匹配的默认身份，并过滤与 AGY 上游路由不兼容的 Web 开发上下文（如 `harness-dev-context`），不影响其他提供商与自定义身份。
 
-### 3. MCP 工具透传、热更新与并发调度
+### 3. MCP 工具透传、缓存稳定与并发调度
 - 通过 ACP `newSession({ mcpServers })` 统一 MCP 通道暴露 DSH 内置与第三方工具（AGY `< 1.5.26` 自动兼容 `--ide-mcp-port` 双通道）。
-- 完整尊重每个工具插件显式声明的 `deferLoading` 并映射为 `_meta["antigravity/alwaysLoad"]`，通过 `notifications/tools/list_changed` 在同一进程内动态热更新工具列表。
+- 尊重工具插件显式声明的 `deferLoading` 并映射为 `_meta["antigravity/alwaysLoad"]`；对工具列表按名称确定性排序、对 JSON Schema 递归键规范化，仅在工具目录发生实际变更时发送 `notifications/tools/list_changed`，避免前缀抖动打断上游提示词缓存。
 - 同轮并发工具调用单批聚合交付 DSH 并行执行（165 秒挂起保护到期时先行交付已完成快工具并独立 detach 慢工具）；超过 10 KiB（10,240 UTF-8 字节）纯文本工具输出自动落盘至私有临时目录并返回头部预览与定位路径（热会话 0 重建），多模态图片工具结果经 SQLite 历史重建无损传递。
 
-### 4. SQLite 快照重建、步级钩子与第三方压缩器协同
-- 使用 Node 24 内置 `node:sqlite`（`DatabaseSync`）只读解析 `gen_metadata` / `steps` / `executor_metadata`，并在 `AgyStateStore` 中按模型持久化实测 `model_limits`。
-- 当任意内置或第三方压缩器产出新的 `messages` 历史（或用户编辑、回退、分叉会话）后，`AgyBridgeHost` 自动通过 SQLite `VACUUM INTO` 独立快照副本重建/分叉并无缝续跑，绝不原地改写活动库。
+### 4. DSH 压缩器协同、精准用量统计与 SQLite 快照重建
+- 使用 Node 24 内置 `node:sqlite`（`DatabaseSync`）只读解析 `gen_metadata` / `steps` / `executor_metadata`，精确提取互不重叠的 `input` / `output` / `cacheRead` / `cacheWrite` / `reasoning`（思考）单步用量（同代拆批不重复计账，也不把上下文占用伪造成未缓存增量 token），并在 `AgyStateStore` 中按模型持久化实测 `model_limits`。
+- 当任意内置或第三方 DSH 压缩器产出新的 `messages` 历史（或用户编辑、回退、分叉会话）后，`AgyBridgeHost` 自动通过 SQLite `VACUUM INTO` 独立快照副本重建/分叉并无缝续跑，绝不原地改写活动库。
 - 当压缩器使用 `antigravity-acp` 模型时，超窗自动按由大到小策略收缩超长纯文本工具输出，并支持配置可选的非 AGY 压缩回退模型。
 - 支持通过 `--gemini-dir` 挂载隔离临时视图注入官方 `PreInvocation` / `PostToolUse` / `Stop` 步级钩子（Unix Socket / Windows Named Pipe），不改写宿主全局钩子配置。
-- 默认采用低风险原版 AGY 1.5.28 优先（保留原始哈希与 Windows 数字签名），偶发触发 AGY 原生自动检查点时经 DSH 原生 `ctx.userQuestions.ask` 审批弹窗决定重新压缩或沿用边界，同时保留可选 `dsh-guarded` 硬阻断开关。
+- 默认采用低风险原版 AGY 1.5.28 优先（保留原始哈希与 Windows 数字签名），偶发触发 AGY 原生自动检查点时经 DSH 原生 `ctx.userQuestions.ask` 审批弹窗决定交由 DSH 重新压缩或沿用边界，同时保留可选 `dsh-guarded` 硬阻断开关。
 
 ### 5. 权限模式映射与进程沙箱
 - 支持将 `read-only` / `workspace-write` 映射到 `--sandbox`、将 `danger-full-access` 映射到 `--dangerously-skip-permissions`。
