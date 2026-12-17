@@ -55,7 +55,7 @@ function tokenBreakdown(window) {
 
 // The live guard reads a single generation, one high water mark and (for
 // nonzero starts) one indexed step. Never enumerate or copy the trajectory.
-function readBoundary(db, nativeId, trajectoryId) {
+export function readBoundaryFromDb(db, nativeId, trajectoryId) {
   const steps = db.prepare('SELECT coalesce(max(idx)+1,0) AS n FROM steps').get().n
   const last = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1').get()
   const base = { nativeId, steps, generation: last?.idx ?? null, startStepIndex: 0, checkpointIndex: -1 }
@@ -90,7 +90,7 @@ function readBoundary(db, nativeId, trajectoryId) {
 }
 
 export function readNativeBoundary(context) {
-  return readConversationRows(context, (db, trajectoryId) => readBoundary(db, context.nativeId, trajectoryId))
+  return readConversationRows(context, (db, trajectoryId) => readBoundaryFromDb(db, context.nativeId, trajectoryId))
 }
 
 function requireSource(condition, code) {
@@ -285,7 +285,7 @@ function sameCall(a, b) {
 export function readNativeSources(ctx) {
   return readConversationRows(ctx, (db, trajectoryId) => {
     const { nativeId } = ctx
-    const boundary = readBoundary(db, nativeId, trajectoryId)
+    const boundary = readBoundaryFromDb(db, nativeId, trajectoryId)
     const references = [], issues = [], steps = [], checkpoints = [], warnings = []
     const calls = new Map(), pending = new Set()
     let expected = 0

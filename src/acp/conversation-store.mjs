@@ -27,7 +27,7 @@ const STORE_SIDECARS = ['-wal', '-shm']
 // from a pristine AGY 1.5.28 session/new. No unknown triggers or tables.
 const IMPORT_DDL = 'fad97cd379dc16d8a5ebb0805b040ab1ef2515789357786a009f016ce1c4c409'
 
-function assertImportSchema(db) {
+export function assertImportSchema(db) {
   const ddl = db.prepare('SELECT sql FROM sqlite_schema ORDER BY name').all()
   if (db.prepare('PRAGMA user_version').get().user_version !== 1 ||
       createHash('sha256').update(JSON.stringify(ddl)).digest('hex') !== IMPORT_DDL) {
@@ -68,7 +68,7 @@ function nextIndex(db, table) {
   return Number(row?.next ?? 0)
 }
 
-function highWaterMarks(db) {
+export function highWaterMarks(db) {
   return {
     steps: nextIndex(db, 'steps'),
     generations: nextIndex(db, 'gen_metadata'),
@@ -76,7 +76,7 @@ function highWaterMarks(db) {
   }
 }
 
-function prefixFingerprint(db, checkpoint) {
+export function prefixFingerprint(db, checkpoint) {
   const hash = createHash('sha256')
   const tables = [
     ['steps', checkpoint.steps],

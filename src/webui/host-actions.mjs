@@ -5,12 +5,60 @@ import {
   defaultManagedBinDir, inspectAgyBinary, parseSemver, supportsNativePerToolMcpEagerness, updateAgyBinary,
 } from '../acp/agy-binary.mjs'
 import { inspectAgyAuth, runNativeAgyLogin } from '../acp/agy-auth.mjs'
+import { formatSafeCwd, isAllowedImportPreset, isValidNativeUuid } from '../acp/native-import.mjs'
 
 export const HOST_ACTION_PATH = '/api/agy2dsh.host-actions'
 const HEADER = 'x-agy2dsh-action'
 const ACTIONS = new Set(['version', 'install', 'update', 'login'])
 const READABLE_STATUS = new Set(['authenticated', 'unauthenticated', 'expired', 'invalid'])
 const MIN_FREE_BYTES = 1024 * 1024 * 1024
+const MAX_REQUEST_BYTES = 512
+const IMPORT_KEYS = new Set(['action', 'nativeId', 'presetId'])
+
+function sanitizeNativeSessionSummary(item) {
+  return {
+    nativeId: item.nativeId,
+    title: typeof item.title === 'string' ? item.title : '',
+    preview: typeof item.preview === 'string' ? item.preview : '',
+    cwdLabel: item.cwdLabel ?? formatSafeCwd(item.cwd),
+    steps: Number.isSafeInteger(item.steps) ? item.steps : 0,
+    updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : null,
+    usage: item.usage && typeof item.usage === 'object' ? {
+      input: item.usage.input ?? 0,
+      output: item.usage.output ?? 0,
+      cacheRead: item.usage.cacheRead ?? 0,
+      total: item.usage.total ?? 0,
+    } : null,
+    maxContextTokens: Number.isSafeInteger(item.maxContextTokens) ? item.maxContextTokens : null,
+    estimatedTokensUsed: Number.isSafeInteger(item.estimatedTokensUsed) ? item.estimatedTokensUsed : null,
+    hasCheckpoint: item.hasCheckpoint === true,
+    imported: item.imported ? {
+      dshSessionId: item.imported.dshSessionId,
+      presetId: item.imported.presetId,
+      importedAt: item.imported.importedAt,
+    } : null,
+  }
+}
+
+function mapImportError(error) {
+  switch (error?.code) {
+    case 'AGY_ALREADY_IMPORTED':
+    case 'AGY_SOURCE_ALREADY_MANAGED':
+      return reply(409, { ok: false, code: 'already-imported' })
+    case 'AGY_NATIVE_SESSION_NOT_FOUND':
+      return reply(404, { ok: false, code: 'native-session-not-found' })
+    case 'AGY_INCOMPATIBLE_NATIVE_SESSION':
+      return reply(422, { ok: false, code: 'incompatible-native-session' })
+    case 'AGY_INVALID_NATIVE_ID':
+      return reply(400, { ok: false, code: 'invalid-native-id' })
+    case 'AGY_INVALID_PRESET':
+      return reply(400, { ok: false, code: 'invalid-preset' })
+    case 'AGY_IMPORT_UNAVAILABLE':
+      return reply(503, { ok: false, code: 'import-unavailable' })
+    default:
+      return reply(500, { ok: false, code: 'import-failed' })
+  }
+}
 
 export function hostActionPolicy(env = process.env) {
   const raw = env.AGY2DSH_WEB_ACTION_ORIGIN
@@ -64,6 +112,9 @@ export function createHostActionHandler(getConfig, {
   runtimeStatus,
   catalogStatus,
   refreshModels,
+  listNativeSessions,
+  importNativeSession,
+  isWritable = () => true,
   inspectAuth = inspectAgyAuth,
   update = updateAgyBinary,
   login = runNativeAgyLogin,
@@ -72,6 +123,7 @@ export function createHostActionHandler(getConfig, {
 } = {}) {
   let busy = false
   let versionSnapshot
+  const importingIds = new Set()
   const authorized = (req, action) => Boolean(policy.origin && req.headers.get('origin') === policy.origin && policy.actions.has(action))
   return async function handle(req) {
     if (req.method !== 'POST' || req.headers.get(HEADER) !== '1' ||
@@ -89,7 +141,7 @@ export function createHostActionHandler(getConfig, {
         const { value, done } = await reader.read()
         if (done) break
         bytes += value.byteLength
-        if (bytes > 128) return reply(413, { ok: false, code: 'oversized-request' })
+        if (bytes > MAX_REQUEST_BYTES) return reply(413, { ok: false, code: 'oversized-request' })
         chunks.push(value)
       }
       const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))
@@ -99,12 +151,20 @@ export function createHostActionHandler(getConfig, {
     } finally {
       reader.releaseLock()
     }
-    if (!input || typeof input !== 'object' || Array.isArray(input) ||
-        Object.keys(input).length !== 1 || typeof input.action !== 'string') {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.action !== 'string') {
       return reply(400, { ok: false, code: 'invalid-request' })
     }
 
     const { action } = input
+    const keys = Object.keys(input)
+    if (action === 'import-native-session') {
+      if (keys.some((k) => !IMPORT_KEYS.has(k))) {
+        return reply(400, { ok: false, code: 'invalid-request' })
+      }
+    } else if (keys.length !== 1) {
+      return reply(400, { ok: false, code: 'invalid-request' })
+    }
+
     const { acp } = getConfig()
     const managedDir = defaultManagedBinDir()
     if (action === 'status') {
@@ -133,6 +193,62 @@ export function createHostActionHandler(getConfig, {
         })
       } catch {
         return reply(503, { ok: false, code: 'diagnostics-unavailable' })
+      }
+    }
+    if (action === 'list-native-sessions') {
+      if (typeof listNativeSessions !== 'function') {
+        return reply(503, { ok: false, code: 'import-unavailable' })
+      }
+      try {
+        const items = await listNativeSessions()
+        return reply(200, {
+          ok: true,
+          writable: isWritable() !== false,
+          sessions: Array.isArray(items) ? items.map(sanitizeNativeSessionSummary) : [],
+        })
+      } catch {
+        return reply(503, { ok: false, code: 'import-unavailable' })
+      }
+    }
+    if (action === 'import-native-session') {
+      if (isWritable() === false) {
+        return reply(403, { ok: false, code: 'read-only-deployment' })
+      }
+      if (typeof importNativeSession !== 'function') {
+        return reply(503, { ok: false, code: 'import-unavailable' })
+      }
+      const { nativeId, presetId = 'agy-native' } = input
+      if (!isValidNativeUuid(nativeId)) {
+        return reply(400, { ok: false, code: 'invalid-native-id' })
+      }
+      if (!isAllowedImportPreset(presetId)) {
+        return reply(400, { ok: false, code: 'invalid-preset' })
+      }
+      if (req.signal.aborted) return reply(409, { ok: false, code: 'cancelled' })
+      const lockKey = nativeId.toLowerCase()
+      if (importingIds.has(lockKey)) {
+        return reply(409, { ok: false, code: 'import-in-progress' })
+      }
+      importingIds.add(lockKey)
+      try {
+        const result = await importNativeSession({ nativeId, presetId })
+        return reply(200, {
+          ok: true,
+          session: {
+            sessionId: result.sessionId,
+            presetId: result.presetId,
+            mode: result.mode,
+            title: result.title,
+            sourceNativeId: result.sourceNativeId,
+            adoptedNativeId: result.adoptedNativeId,
+            projectedMessages: result.projectedMessages,
+            steps: result.steps,
+          },
+        })
+      } catch (error) {
+        return mapImportError(error)
+      } finally {
+        importingIds.delete(lockKey)
       }
     }
     if (!['install','update','login'].includes(action)) return reply(400, { ok: false, code: 'unknown-action' })

@@ -391,6 +391,65 @@ export class AgyAcpAgent {
     return patch
   }
 
+  /**
+   * Adopt a copy-on-import native AGY conversation clone into this live
+   * `agy-native` agent so the very first user turn resumes seamlessly via
+   * `session/load` while staying under DSH compactor and step-hook management.
+   */
+  async adoptImportedNativeSession({ nativeId, nativeCheckpoint, selectedModel, turns = 0, cwd } = {}) {
+    if (!nativeId) throw new Error('agy2dsh: missing adopted native session id')
+    if (selectedModel?.provider && selectedModel?.model) {
+      this._hasExplicitModel = true
+      this._selectedModel = { ...selectedModel }
+    }
+    if (cwd) this.cwd = cwd
+    const persona = await this._persona(this._selectedModel)
+    this.binding = this._bindingFor(this._selectedModel, persona)
+    this.nativeId = nativeId
+    this.nativeFork = null
+    this.nativeCheckpoint = nativeCheckpoint ?? null
+    this.acceptedNativeCheckpoint = null
+    this.nativeImport = null
+    this.nativeReplayPending = false
+    this.nativeContextDirty = false
+    this.historyIncomplete = false
+    this.appliedCompactionId = null
+    this.turnNumber = Math.max(this.turnNumber, Number.isSafeInteger(turns) ? turns : 0)
+    const profile = this._nativeProfile()
+    const patch = {
+      nativeId: this.nativeId,
+      nativeFork: this.nativeFork,
+      binding: this.binding,
+      presetId: this.policy.presetId,
+      group: this.policy.group,
+      dshNativeMode: this.policy.dshNativeMode,
+      experimental: this.policy.experimental,
+      permissionPreset: this.policy.permissionPreset,
+      appliedCompactionId: this.appliedCompactionId,
+      nativeCheckpoint: this.nativeCheckpoint,
+      acceptedNativeCheckpoint: this.acceptedNativeCheckpoint,
+      nativeImport: this.nativeImport,
+      nativeReplayPending: this.nativeReplayPending,
+      nativeContextDirty: this.nativeContextDirty,
+      nativeStatus: this.nativeStatus,
+      generation: this.generation,
+      previousNativeIds: this.previousNativeIds,
+      historyIncomplete: this.historyIncomplete,
+      nativeReferences: this.nativeReferences,
+      cwd: this.cwd,
+    }
+    const resources = [
+      { ...profile, nativeId: this.nativeId, owned: true, kind: 'current' },
+      ...(this.nativeCheckpoint?.conversationId
+        ? [{ ...profile, nativeId: this.nativeCheckpoint.conversationId, owned: true, kind: 'checkpoint' }]
+        : []),
+    ]
+    const saved = this.stateStore.set(this.id, patch, { expectedRevision: this._stateRevision, resources, scope: 'native' })
+    this._stateRevision = saved?.revision ?? this._stateRevision
+    this._persistedNativeId = this.nativeId
+    return saved
+  }
+
   _setStatus(status) {
     if (this.status === status) return
     this.status = status

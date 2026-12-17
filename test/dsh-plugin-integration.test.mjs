@@ -21,8 +21,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import http from 'node:http'
+import { proto } from '../src/acp/protobuf.mjs'
+import { ddl as AGY_1528_DDL } from './fixtures/sqlite-seed.mjs'
 import {verifyWebSettings} from './fixtures/verify-web-settings.mjs'
 import {captureWebSettings} from './fixtures/capture-web-settings.mjs'
 import { requestedProductProbe, runProductModelProbe } from './fixtures/product-model-probe.mjs'
@@ -489,6 +492,71 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       const refusedInstall = await httpRequest(hostPath, { method: 'POST',
         headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"install"}' })
       assert.equal(refusedInstall.status, 403, 'no mutation is allowed without an explicit host opt-in')
+      if (!productProbe) {
+        const nativeConvDir = join(env.HOME, '.gemini', 'antigravity-cli', 'conversations')
+        mkdirSync(nativeConvDir, { recursive: true })
+        const sourceNativeId = randomUUID()
+        const sourceTrajectoryId = randomUUID()
+        const sourceDbPath = join(nativeConvDir, `${sourceNativeId}.db`)
+        const workUri = pathToFileURL(workDir).href
+        const seedDb = new DatabaseSync(sourceDbPath)
+        try {
+          seedDb.exec(AGY_1528_DDL)
+          seedDb.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)').run(sourceTrajectoryId, sourceNativeId)
+          seedDb.prepare('INSERT INTO trajectory_metadata_blob (data) VALUES (?)').run(proto(
+            [1, proto([1, workUri])], [3, randomUUID()], [4, proto([1, ''])], [6, sourceNativeId], [7, workUri],
+          ))
+          const m0 = proto([20, proto([1, sourceTrajectoryId], [2, 0], [4, sourceNativeId])])
+          seedDb.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?)')
+            .run(m0, proto([1, 14], [4, 3], [5, m0], [19, proto([2, 'Imported native session e2e check'], [3, proto([1, 'Imported native session e2e check'])])]))
+          const m1 = proto([20, proto([1, sourceTrajectoryId], [2, 1], [4, sourceNativeId])])
+          seedDb.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, ?, ?)')
+            .run(m1, proto([1, 15], [4, 3], [5, m1], [20, proto([1, 'Acknowledged from native AGY.'], [8, 'Acknowledged from native AGY.'])]))
+        } finally {
+          seedDb.close()
+        }
+        const sourceShaBefore = createHash('sha256').update(readFileSync(sourceDbPath)).digest('hex')
+
+        const listedNative = await httpRequest(hostPath, {
+          method: 'POST',
+          headers: { ...statusHeaders, Cookie: authCookie },
+          body: JSON.stringify({ action: 'list-native-sessions' }),
+        })
+        assert.equal(listedNative.status, 200, listedNative.body)
+        const listedNativeJson = JSON.parse(listedNative.body)
+        assert.equal(listedNativeJson.ok, true)
+        assert.ok(listedNativeJson.sessions.some((s) => s.nativeId === sourceNativeId && s.title === 'Imported native session e2e check'))
+
+        const adoptedRes = await httpRequest(hostPath, {
+          method: 'POST',
+          headers: { ...statusHeaders, Cookie: authCookie },
+          body: JSON.stringify({ action: 'import-native-session', nativeId: sourceNativeId, presetId: 'agy-native' }),
+        })
+        assert.equal(adoptedRes.status, 200, adoptedRes.body)
+        const adoptedJson = JSON.parse(adoptedRes.body)
+        assert.equal(adoptedJson.ok, true)
+        assert.equal(adoptedJson.session.presetId, 'agy-native')
+        assert.notEqual(adoptedJson.session.adoptedNativeId, sourceNativeId)
+        assert.equal(createHash('sha256').update(readFileSync(sourceDbPath)).digest('hex'), sourceShaBefore,
+          'source native AGY .db must stay byte-identical after live dsh web import')
+
+        // Verify the newly imported session appears immediately in real DSH session/list
+        const afterImportList = await rpc('session/list', { _request: {} })
+        assert.equal(afterImportList.status, 200)
+        assert.equal(afterImportList.result?.ok, true)
+        const foundRow = (afterImportList.result.value?.items ?? []).find((row) => row.sessionId === adoptedJson.session.sessionId)
+        assert.ok(foundRow, `imported session ${adoptedJson.session.sessionId} missing from session/list`)
+        assert.equal(foundRow.blank, false)
+
+        // Second import of the same source UUID must be blocked as 409 already-imported
+        const dupRes = await httpRequest(hostPath, {
+          method: 'POST',
+          headers: { ...statusHeaders, Cookie: authCookie },
+          body: JSON.stringify({ action: 'import-native-session', nativeId: sourceNativeId, presetId: 'agy-native' }),
+        })
+        assert.equal(dupRes.status, 409)
+        assert.equal(JSON.parse(dupRes.body).code, 'already-imported')
+      }
       await verifyWebSettings({rpc,httpRequest,base,authCookie})
       await captureWebSettings({base,authCookie})
 

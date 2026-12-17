@@ -1,6 +1,6 @@
 # 安装、升级与卸载
 
-`agy2dsh 0.3.2` 适配 DSH `0.3.0-rc.2` 的 Web profile 和保留四个原生编码预设的派生环境。兼容运行环境支持 **Linux x64（glibc）和 Windows x64**。使用远程客户端时，请在运行 DSH 的宿主安装。各客户端的范围见[兼容说明](compatibility.md)。
+`agy2dsh 0.3.3` 适配 DSH `0.3.0-rc.2` 的 Web profile 和保留四个原生编码预设的派生环境。兼容运行环境支持 **Linux x64（glibc）和 Windows x64**。使用远程客户端时，请在运行 DSH 的宿主安装。各客户端的范围见[兼容说明](compatibility.md)。
 
 ## 安装
 
@@ -14,16 +14,16 @@
 
    如果自定义了安装位置，请将引号内的路径替换为 `agy.exe` 的实际绝对路径。
 
-2. 从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`（例如 `agy2dsh-0.3.2.tgz`），并在 DSH 中安装启用：
+2. 从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`（例如 `agy2dsh-0.3.3.tgz`），并在 DSH 中安装启用：
 
    - **DSH Web / CLI**：
 
      ```sh
-     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.3.2/agy2dsh-0.3.2.tgz
-     dsh plugin --profile web add ./agy2dsh-0.3.2.tgz
+     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.3.3/agy2dsh-0.3.3.tgz
+     dsh plugin --profile web add ./agy2dsh-0.3.3.tgz
      ```
 
-   - **DSH Desktop**：将 `agy2dsh-0.3.2.tgz` 解压到固定目录（如 `tar -xzf agy2dsh-0.3.2.tgz` 得到 `package/`），在 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径并点击 **立即启用**。本地目录会以链接方式被宿主引用，请保留在固定位置。
+   - **DSH Desktop**：将 `agy2dsh-0.3.3.tgz` 解压到固定目录（如 `tar -xzf agy2dsh-0.3.3.tgz` 得到 `package/`），在 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径并点击 **立即启用**。本地目录会以链接方式被宿主引用，请保留在固定位置。
 
    - **开发 / 调试时使用**：
 

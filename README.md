@@ -10,7 +10,7 @@
 
 ### 从 GitHub Releases 安装（推荐）
 
-从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`（例如 `agy2dsh-0.3.2.tgz`）：
+从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`（例如 `agy2dsh-0.3.3.tgz`）：
 
 1. **登录 AGY**（使用运行 DSH 的同一宿主用户；已登录可跳过）：
 
@@ -22,11 +22,11 @@
    - **DSH Web / CLI**：
 
      ```sh
-     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.3.2/agy2dsh-0.3.2.tgz
-     dsh plugin --profile web add ./agy2dsh-0.3.2.tgz
+     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.3.3/agy2dsh-0.3.3.tgz
+     dsh plugin --profile web add ./agy2dsh-0.3.3.tgz
      ```
 
-   - **DSH Desktop**：将 `agy2dsh-0.3.2.tgz` 解压到固定目录（如 `tar -xzf agy2dsh-0.3.2.tgz` 得到 `package/`），在 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径并点击 **立即启用**。
+   - **DSH Desktop**：将 `agy2dsh-0.3.3.tgz` 解压到固定目录（如 `tar -xzf agy2dsh-0.3.3.tgz` 得到 `package/`），在 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径并点击 **立即启用**。
 
 3. **开始使用**：在模型选择器选择 **Antigravity (ACP)** 下的模型即可（仅使用 AGY 时无需配置其他模型或 API Key）。使用 **AGY Native** 前，在 **设置 → Agent 预设** 中将其设为「新任务默认」再新建会话；Standard、PTC、Minimal、Creator 等 DSH 原生预设可直接选择 AGY 模型。
 
@@ -53,6 +53,7 @@ dsh plugin --profile web add "$(pwd)"
 ### 2. 直接读写 SQLite 会话库
 - 使用 Node 24 内置 `node:sqlite`（`DatabaseSync`）只读解析 `gen_metadata` / `steps` / `executor_metadata`，获取真实单步 `usage`、模型本地 `maxContextTokens` 与裁剪边界。
 - 压缩重建、历史重写与会话分叉全部在 SQLite `VACUUM INTO` 生成的独立快照副本上写入 `steps` / `parent_references` / `gen_metadata` 并分配新会话 UUID，绝不原地改写活动库。
+- 支持只读扫描本机 `~/.gemini/<appDataDir>/conversations/*.db` 原生 AGY 旧会话并通过 `VACUUM INTO` 派生隔离副本导入为 DSH 会话（默认 `agy-native` 无损 `session/load` 续跑，亦可选 `standard` / `ptc` / `minimal` / `cordis` 桥接模式），原 AGY 数据库字节保持不变并自动标记源 UUID 防止重复导入。
 - 插件会话映射、已确认检查点边界与按模型隔离的 `model_limits` 持久化在独立 `AgyStateStore`（SQLite），并按引用自动回收已删除会话的自有副本。
 
 ### 3. 提示词接管
@@ -71,7 +72,7 @@ dsh plugin --profile web add "$(pwd)"
 
 ### 6. 前端与 DSH 插件生态
 - 以标准 DSH `LlmAdapter`（`antigravity-acp`）接入并附带独立 AGY Native（`agy-native`）Agent 预设，支持 Standard、PTC、Minimal、Creator 及第三方预设、工具与压缩器无缝协同。
-- 内置标准 DSH 插件设置页与宿主状态诊断面板，完整复用 DSH Web / Desktop、`dsh-Go` 远程客户端及第三方 DSH 插件生态。
+- 内置标准 DSH 插件设置页、原生 AGY 会话导入面板与宿主状态诊断面板，完整复用 DSH Web / Desktop、`dsh-Go` 远程客户端及第三方 DSH 插件生态。
 
 ---
 
