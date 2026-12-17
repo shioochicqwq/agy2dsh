@@ -27,6 +27,7 @@ export const PROGRESSIVE_DISCLOSURE_MODES = Object.freeze(['native', 'fallback']
 export const FILE_EDIT_BACKENDS = Object.freeze(['pi', 'stock', 'external'])
 export const MCP_CHANNEL_MODES = Object.freeze(['auto', 'unified', 'dual'])
 export const SUMMARIZATION_SCOPES = Object.freeze(['agy-native', 'all'])
+export const NATIVE_CHECKPOINT_POLICIES = Object.freeze(['ask', 'dsh-recompact', 'keep-agy'])
 
 export const DEFAULT_CONFIG = Object.freeze({
   defaultPreset: 'agy-native',
@@ -64,7 +65,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   compactor: Object.freeze({
     // A hint consumed by AGY where supported; not a proven ACP disabler.
     nativeAutoCompactOverride: NATIVE_COMPACT_MAX_OVERRIDE,
-    interceptNativeAutoCheckpoint: true,
+    // Default to low-risk original AGY binary (zero binary patch); opt in to
+    // `true` for the optional `dsh-guarded` hard-block copy.
+    interceptNativeAutoCheckpoint: false,
+    nativeCheckpointPolicy: 'ask',
     summarizationProvider: '',
     summarizationModel: '',
     summarizationScope: 'agy-native',
@@ -154,7 +158,10 @@ export function normalizeConfig(raw = {}) {
   const fallbackModel = typeof rawComp.fallbackModel === 'string' ? rawComp.fallbackModel.trim() : ''
   const compactor = {
     nativeAutoCompactOverride,
-    interceptNativeAutoCheckpoint: rawComp.interceptNativeAutoCheckpoint !== false,
+    interceptNativeAutoCheckpoint: rawComp.interceptNativeAutoCheckpoint === true,
+    nativeCheckpointPolicy: NATIVE_CHECKPOINT_POLICIES.includes(rawComp.nativeCheckpointPolicy)
+      ? rawComp.nativeCheckpointPolicy
+      : DEFAULT_CONFIG.compactor.nativeCheckpointPolicy,
     nativeCheckpointExecutable: typeof rawComp.nativeCheckpointExecutable === 'string' ? rawComp.nativeCheckpointExecutable.trim() : '',
     nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
     summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',

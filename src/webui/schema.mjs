@@ -19,7 +19,8 @@ export function settingsSchema(z) {
       fallbackEnabled: vol(z.boolean().default(true)),
       fallbackProvider: str(),
       fallbackModel: str(),
-      interceptNativeAutoCheckpoint: vol(z.boolean().default(true)),
+      interceptNativeAutoCheckpoint: vol(z.boolean().default(false)),
+      nativeCheckpointPolicy: vol(z.union(['ask', 'dsh-recompact', 'keep-agy'].map(x => z.const(x))).default('ask')),
     }),
   })
 }

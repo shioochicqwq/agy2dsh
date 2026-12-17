@@ -468,7 +468,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       assert.ok(Object.keys(safeStatus.runtime).every(key => ['state', 'version', 'intercept', 'code'].includes(key)))
       assert.ok(['pending', 'missing', 'ready', 'error'].includes(safeStatus.runtime.state))
       assert.equal(safeStatus.runtime.version, '1.5.28')
-      assert.equal(safeStatus.runtime.intercept, true)
+      assert.equal(safeStatus.runtime.intercept, false)
       if (process.env.AGY2DSH_CHECK_PREPARATION === '1') {
         const deadline = Date.now() + 45_000
         while (safeStatus.runtime.state === 'pending' && Date.now() < deadline) {
@@ -478,8 +478,8 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
           safeStatus.runtime = JSON.parse(next.body).runtime
         }
         assert.equal(safeStatus.runtime.state, 'ready', JSON.stringify(safeStatus.runtime))
-        const runtime = JSON.parse(readFileSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh-guarded/runtime.json')))
-        assert.equal(runtime.sha256, '692c05f6c6affff185b5f786b64a9d22111f67786a6f24523f35cd30f298c3d9')
+        const runtime = JSON.parse(readFileSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/original/runtime.json')))
+        assert.equal(runtime.sha256, 'ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16')
         assert.ok(existsSync(join(env.HOME, '.gemini/config/agents/agy2dsh-bridge.md')))
         console.log(`Official Web ${previous ? 'upgrade' : 'fresh install'} ready, worker ${runtime.version} ${runtime.sha256}`)
       }
@@ -592,7 +592,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     if (previous && env.AGY2DSH_CHECK_PREPARATION === '1') {
       runDsh(['plugin', '--profile', 'web', 'remove', 'agy2dsh'])
       assert.doesNotMatch(runDsh(['--profile', 'web', '--dump-config']), /agy2dsh\//)
-      assert.ok(existsSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh-guarded/agy')))
+      assert.ok(existsSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/original/agy')))
       runDsh(['plugin', '--profile', 'web', 'add', tgzPath])
       verifyInstall()
       console.log('Reinstalled verified candidate before reopening persisted sessions')
@@ -624,13 +624,13 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
           const status = await httpRequest(`${base}/api/agy2dsh.host-actions`, { method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', Origin: base, Cookie: cookie2 }, body: '{"action":"status"}' })
           const { runtime } = JSON.parse(status.body)
-          if (runtime.state === 'ready' && runtime.intercept && runtime.version === '1.5.28') break
+          if (runtime.state === 'ready' && runtime.intercept === false && runtime.version === '1.5.28') break
           assert.ok(runtime.state === 'pending' && Date.now() < deadline)
           await new Promise(resolve => setTimeout(resolve, 300))
         }
-        const binary = join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh-guarded/agy')
+        const binary = join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/original/agy')
         const hash = createHash('sha256').update(readFileSync(binary)).digest('hex')
-        assert.equal(hash, '692c05f6c6affff185b5f786b64a9d22111f67786a6f24523f35cd30f298c3d9')
+        assert.equal(hash, 'ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16')
         console.log('Reopened Web ready, verified executable', binary, hash, 'sessions to verify', history.size)
       }
       if (!productProbe) {

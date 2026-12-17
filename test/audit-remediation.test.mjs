@@ -1210,13 +1210,14 @@ test('dynamic SQLite localMaxContextTokens stays model-scoped, >108KB compaction
   t.after(() => adapter.disposeAll())
 
   // 1. Dynamic localMaxContextTokens tightens ONLY the observed model (never leaks cross-model)
+  // Default original mode applies 90% headroom over prior (512k -> 460.8k) and observed (16k -> 14.4k).
   const before = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-neon')
-  assert.equal(before.context.contextWindow, 1_048_576)
+  assert.equal(before.context.contextWindow, 460_800)
   await Array.fromAsync(adapter.stream({ ...primary, sessionId: 'sess-local-max', messages: [user('hello')] }))
   const after = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-neon')
-  assert.equal(after.context.contextWindow, 16_000, 'resolveModel must clamp to observed AGY local maxContextTokens')
+  assert.equal(after.context.contextWindow, 14_400, 'resolveModel must clamp to observed AGY local maxContextTokens with original-mode headroom')
   const otherModel = await adapter.resolveModel(AGY_PROVIDER_ID, 'gemini-4-hydrogen')
-  assert.equal(otherModel.context.contextWindow, 1_048_576, 'localMaxContextTokens from gemini-4-neon must NEVER leak to another model')
+  assert.equal(otherModel.context.contextWindow, 460_800, 'localMaxContextTokens from gemini-4-neon must NEVER leak to another model')
   assert.ok(updatedEvents.includes(AGY_PROVIDER_ID), 'observing tighter localMaxContextTokens must emit llm/models-updated')
 
   // 2. Ordinary >108 KB (180 KB) history that fits within localMaxContextTokens (128_000) sends ONE single unmodified request
@@ -1293,6 +1294,7 @@ test('dynamic SQLite localMaxContextTokens stays model-scoped, >108KB compaction
   })
   t.after(() => shrinkAdapter.disposeAll())
 
+  shrinkAdapter.observeLocalMax(primary.model, 16_000)
   await Array.fromAsync(shrinkAdapter.stream({ ...primary, sessionId: 'pure-agy-shrink', messages: [user('seed')] }))
   const chunks = await Array.fromAsync(shrinkAdapter.stream({
     ...primary,

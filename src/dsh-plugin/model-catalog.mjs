@@ -2,6 +2,32 @@ import { stat } from 'node:fs/promises'
 import { nativeTokenPath } from '../acp/agy-auth.mjs'
 
 const LIVE_TTL_MS = 5 * 60_000
+export const ORIGINAL_LOCAL_HEADROOM_RATIO = 0.9
+
+/**
+ * Cold-start prior defaults for AGY's local serialization window before any
+ * real SQLite `maxContextTokens` metadata has been observed for `modelId`.
+ * Observed SQLite values immediately override this table and persist per model.
+ */
+export function defaultLocalMaxContextTokens(modelId) {
+  if (typeof modelId !== 'string') return undefined
+  const id = modelId.trim().toLowerCase()
+  if (!id) return undefined
+  if (/^gemini-4(?:[-._/]|$)/.test(id)) return 512_000
+  if (/^claude(?:[-._/]|$)/.test(id)) return 200_000
+  return 256_000
+}
+
+/**
+ * In low-risk `original` mode (`interceptNativeAutoCheckpoint === false`),
+ * reserve headroom below AGY's local limit so DSH proactive compaction fires
+ * reliably before AGY's native `hooks.checkpointNeeded` threshold.
+ */
+export function applyOriginalHeadroom(tokens, interceptNativeAutoCheckpoint) {
+  if (!Number.isSafeInteger(tokens) || tokens <= 0) return undefined
+  if (interceptNativeAutoCheckpoint === true) return tokens
+  return Math.max(1024, Math.floor(tokens * ORIGINAL_LOCAL_HEADROOM_RATIO))
+}
 
 // Only these classifications cross the diagnostics/discovery boundary. Never
 // forward provider text, account metadata, file names or discovery credentials.
@@ -45,30 +71,69 @@ async function waitForProbe(job, signal) {
 }
 
 /** Own the latest diagnostic snapshot independently of the successful catalog cache. */
-export function createModelCatalog({ enabled, fallback, readConfig, load, shared, changed }) {
+export function createModelCatalog({ enabled, fallback, readConfig, load, shared, changed, stateStore }) {
   let key, current, pending
   let generation = 0
   let lastCall = 'unknown'
   const observed = new Map()
   const observedLocalMax = new Map()
+  let hydratedFromStore = false
   const disabled = { models: fallback, issue: 'disabled' }
 
-  function localMaxFor(id) {
-    const exact = id ? observedLocalMax.get(id) : undefined
+  function resolveStore() {
+    return stateStore ?? shared()?.stateStore
+  }
+
+  function hydratePersistedLocalMax() {
+    if (hydratedFromStore) return
+    const store = resolveStore()
+    if (typeof store?.listModelLocalMax !== 'function') return
+    hydratedFromStore = true
+    try {
+      for (const [id, tokens] of store.listModelLocalMax()) {
+        if (!observedLocalMax.has(id) && Number.isSafeInteger(tokens) && tokens > 0) {
+          observedLocalMax.set(id, tokens)
+        }
+      }
+    } catch { /* ignore unreadable store during hydration */ }
+  }
+
+  // Eagerly warm persisted real measurements when stateStore is already bound.
+  hydratePersistedLocalMax()
+
+  function observedLocalMaxFor(id) {
+    hydratePersistedLocalMax()
+    const exact = typeof id === 'string' && id ? observedLocalMax.get(id) : undefined
     return Number.isSafeInteger(exact) && exact > 0 ? exact : undefined
   }
 
+  function localMaxFor(id, { includePrior = true } = {}) {
+    const exact = observedLocalMaxFor(id)
+    if (exact !== undefined) return exact
+    return includePrior ? defaultLocalMaxContextTokens(id) : undefined
+  }
+
+  function effectiveLocalMaxFor(id, { includePrior = true } = {}) {
+    const raw = localMaxFor(id, { includePrior })
+    const intercept = readConfig?.()?.compactor?.interceptNativeAutoCheckpoint === true
+    return applyOriginalHeadroom(raw, intercept)
+  }
+
   function windowFor(id, fallbackSize) {
+    hydratePersistedLocalMax()
     const sharedSize = shared()?.contextWindowForModel?.(id)
     const modelSize = Number.isSafeInteger(sharedSize) && sharedSize > 0 ? sharedSize : observed.get(id)
     const base = Number.isSafeInteger(modelSize) && modelSize > 0
       ? modelSize
       : (Number.isSafeInteger(fallbackSize) && fallbackSize > 0 ? fallbackSize : undefined)
-    const localMax = id ? observedLocalMax.get(id) : undefined
-    if (Number.isSafeInteger(base) && base > 0 && Number.isSafeInteger(localMax) && localMax > 0) {
-      return Math.min(base, localMax)
+    const measuredLocal = observedLocalMaxFor(id)
+    const rawLocalMax = measuredLocal ?? (Number.isSafeInteger(base) && base > 0 ? defaultLocalMaxContextTokens(id) : undefined)
+    const intercept = readConfig?.()?.compactor?.interceptNativeAutoCheckpoint === true
+    const effectiveLocal = applyOriginalHeadroom(rawLocalMax, intercept)
+    if (Number.isSafeInteger(base) && base > 0 && Number.isSafeInteger(effectiveLocal) && effectiveLocal > 0) {
+      return Math.min(base, effectiveLocal)
     }
-    if (Number.isSafeInteger(localMax) && localMax > 0) return localMax
+    if (Number.isSafeInteger(effectiveLocal) && effectiveLocal > 0) return effectiveLocal
     return modelSize
   }
 
@@ -80,8 +145,10 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
 
   function observeLocalMax(model, maxTokens) {
     if (!model || !Number.isSafeInteger(maxTokens) || maxTokens <= 0) return
+    hydratePersistedLocalMax()
     const prev = observedLocalMax.get(model)
     observedLocalMax.set(model, maxTokens)
+    try { resolveStore()?.setModelLocalMax?.(model, maxTokens) } catch { /* ignore store write errors */ }
     if (prev !== maxTokens) {
       try { changed?.() } catch { /* ignore observer errors */ }
     }
@@ -92,6 +159,7 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     key = current = undefined
     observed.clear()
     observedLocalMax.clear()
+    hydratedFromStore = false
     lastCall = 'unknown'
     pending?.controller.abort()
     pending = undefined
@@ -157,5 +225,16 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     else if (['stop', 'tool-calls', 'completed', 'max-tokens'].includes(reason?.kind)) lastCall = 'success'
   }
 
-  return { resolve, invalidate, status, windowFor, localMaxFor, observe, observeLocalMax, reportModelOutcome }
+  return {
+    resolve,
+    invalidate,
+    status,
+    windowFor,
+    observedLocalMaxFor,
+    localMaxFor,
+    effectiveLocalMaxFor,
+    observe,
+    observeLocalMax,
+    reportModelOutcome,
+  }
 }

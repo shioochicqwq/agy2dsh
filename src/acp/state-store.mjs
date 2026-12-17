@@ -29,6 +29,14 @@ const SESSION_EVIDENCE = `
   );
   PRAGMA user_version = 2;
 `
+const MODEL_LIMITS = `
+  CREATE TABLE IF NOT EXISTS model_limits (
+    model TEXT PRIMARY KEY,
+    localMaxContextTokens INTEGER NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+  PRAGMA user_version = 3;
+`
 const SCHEMA = `
   CREATE TABLE metadata (migration TEXT NOT NULL);
   -- A NULL body is a tombstone. A late writer must not resurrect a deleted session.
@@ -54,6 +62,7 @@ const SCHEMA = `
   CREATE INDEX by_lease ON leases(resource);
   PRAGMA application_id = ${APP_ID};
   ${SESSION_EVIDENCE}
+  ${MODEL_LIMITS}
 `
 
 function isRecord(value) {
@@ -143,10 +152,15 @@ export class AgyStateStore {
       this.#write(() => {
         const { user_version: version } = this.#db.prepare('PRAGMA user_version').get()
         const { application_id: app } = this.#db.prepare('PRAGMA application_id').get()
-        if (version === 2 && app === APP_ID) return
+        if (version === 3 && app === APP_ID) return
+        if (version === 2 && app === APP_ID) return this.#db.exec(MODEL_LIMITS)
         // A pre-existing binding alone cannot prove which persistence root
         // owns it. Leave it unobserved until its host writes it again.
-        if (version === 1 && app === APP_ID) return this.#db.exec(SESSION_EVIDENCE)
+        if (version === 1 && app === APP_ID) {
+          this.#db.exec(SESSION_EVIDENCE)
+          this.#db.exec(MODEL_LIMITS)
+          return
+        }
         if (version || app || this.#db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
           throw new Error('Unrecognized AGY state database. No migration was performed.')
         }
@@ -296,6 +310,39 @@ export class AgyStateStore {
 
   count() {
     return this.#db.prepare('SELECT count(*) AS n FROM sessions WHERE body IS NOT NULL').get().n
+  }
+
+  getModelLocalMax(model) {
+    if (!this.#db.isOpen || typeof model !== 'string' || !model.trim()) return undefined
+    const row = this.#db.prepare('SELECT localMaxContextTokens FROM model_limits WHERE model=?').get(model.trim())
+    return Number.isSafeInteger(row?.localMaxContextTokens) && row.localMaxContextTokens > 0
+      ? row.localMaxContextTokens
+      : undefined
+  }
+
+  setModelLocalMax(model, maxTokens) {
+    if (!this.#db.isOpen || typeof model !== 'string' || !model.trim() || !Number.isSafeInteger(maxTokens) || maxTokens <= 0) {
+      return false
+    }
+    const key = model.trim()
+    const now = new Date().toISOString()
+    this.#write(() => {
+      this.#db.prepare(`INSERT INTO model_limits (model, localMaxContextTokens, updatedAt) VALUES (?, ?, ?)
+        ON CONFLICT(model) DO UPDATE SET localMaxContextTokens=excluded.localMaxContextTokens, updatedAt=excluded.updatedAt`)
+        .run(key, maxTokens, now)
+    })
+    return true
+  }
+
+  listModelLocalMax() {
+    const out = new Map()
+    if (!this.#db.isOpen) return out
+    for (const row of this.#db.prepare('SELECT model, localMaxContextTokens FROM model_limits').all()) {
+      if (typeof row?.model === 'string' && row.model && Number.isSafeInteger(row.localMaxContextTokens) && row.localMaxContextTokens > 0) {
+        out.set(row.model, row.localMaxContextTokens)
+      }
+    }
+    return out
   }
 
   #register(resource) {

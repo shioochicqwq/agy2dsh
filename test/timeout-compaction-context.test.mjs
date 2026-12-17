@@ -248,7 +248,7 @@ test('AgyBridgeHost & LlmAdapter: tracks real per-model contextWindow from usage
   assert.equal(usageChunk.usage.totalTokens, 14910)
 
   const resolved = await adapter.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
-  assert.equal(resolved.context.contextWindow, 1_000_000, 'resolveModel returns real ACP-observed model capacity')
+  assert.equal(resolved.context.contextWindow, 180_000, 'resolveModel clamps Claude capacity to prior local window with original-mode 90% headroom')
   await adapter.disposeAll()
 })
 

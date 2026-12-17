@@ -56,6 +56,8 @@ import { collectConversations, retainReplayHistory } from './conversation-lifeti
 import { checkStepBudget, prepareHistory, supportsImport } from './native-history.mjs'
 import { readNativeBoundary } from './native-sources.mjs'
 import { estimateContent } from '../dsh-plugin/retention.mjs'
+import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from '../dsh-plugin/model-catalog.mjs'
+import { makeAcceptedCheckpoint, matchesAcceptedCheckpoint } from '../dsh-plugin/native-checkpoint-policy.mjs'
 import { projectPrompt, promptText } from './prompt-projection.mjs'
 import { stepByteLimit } from './step-chunks.mjs'
 import { McpBridge, mcpSchemaResourceUri } from './mcp-bridge.mjs'
@@ -875,6 +877,7 @@ export class AgyBridgeHost {
   #contextTokens = 0
   #contextWindow = undefined
   #localMaxContextTokens = undefined
+  #localMaxByModel = new Map()
   #held = undefined
   #announced = new Map()
   #announcementWaiters = new Set()
@@ -892,9 +895,12 @@ export class AgyBridgeHost {
     turnTimeoutMs = 0,
     nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
     nativeCheckpointCopy,
+    interceptNativeAutoCheckpoint = false,
     prepareWorker,
     onModelContextWindow,
     onLocalMaxContextTokens,
+    resolveLocalMaxContextTokens,
+    onNativeCheckpoint,
     onWarn,
     stateStore,
     onCheckpointError,
@@ -924,10 +930,13 @@ export class AgyBridgeHost {
       turnTimeoutMs: Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : 0,
       nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
       nativeCheckpointCopy,
+      interceptNativeAutoCheckpoint: interceptNativeAutoCheckpoint === true,
       prepareWorker,
       stateStore,
       onModelContextWindow: typeof onModelContextWindow === 'function' ? onModelContextWindow : undefined,
       onLocalMaxContextTokens: typeof onLocalMaxContextTokens === 'function' ? onLocalMaxContextTokens : undefined,
+      resolveLocalMaxContextTokens: typeof resolveLocalMaxContextTokens === 'function' ? resolveLocalMaxContextTokens : undefined,
+      onNativeCheckpoint: typeof onNativeCheckpoint === 'function' ? onNativeCheckpoint : undefined,
       onWarn: typeof onWarn === 'function' ? onWarn : undefined,
       onCheckpointError: typeof onCheckpointError === 'function' ? onCheckpointError : undefined,
       spillDir: typeof spillDir === 'string' && spillDir.trim() ? spillDir.trim() : undefined,
@@ -991,6 +1000,53 @@ export class AgyBridgeHost {
     return this.#spillDir
   }
 
+  #isGuarded() {
+    return Boolean(
+      this.#options.nativeCheckpointCopy ||
+      this.#options.interceptNativeAutoCheckpoint ||
+      this.#process?.guardPrefix,
+    )
+  }
+
+  #resolveLocalMax(modelId) {
+    const key = typeof modelId === 'string' && modelId ? modelId : undefined
+    if (key) {
+      const local = this.#localMaxByModel.get(key)
+      if (Number.isSafeInteger(local) && local > 0) return local
+      const fromCatalog = this.#options.resolveLocalMaxContextTokens?.(key)
+      if (Number.isSafeInteger(fromCatalog) && fromCatalog > 0) return fromCatalog
+      const fromStore = this.#options.stateStore?.getModelLocalMax?.(key)
+      if (Number.isSafeInteger(fromStore) && fromStore > 0) return fromStore
+      return defaultLocalMaxContextTokens(key)
+    }
+    return Number.isSafeInteger(this.#localMaxContextTokens) && this.#localMaxContextTokens > 0
+      ? this.#localMaxContextTokens
+      : undefined
+  }
+
+  async #resolveNativeCheckpointDecision(conversationId, boundary, modelId, step) {
+    if (typeof this.#options.onNativeCheckpoint !== 'function') return 'dsh-recompact'
+    try {
+      const decision = await this.#options.onNativeCheckpoint({
+        conversationId,
+        boundary,
+        model: modelId ?? this.#conversation?.model,
+        sessionId: step?.sessionId,
+        signal: step?.controller?.signal,
+      })
+      return decision === 'keep-agy' ? 'keep-agy' : 'dsh-recompact'
+    } catch {
+      return 'dsh-recompact'
+    }
+  }
+
+  #nativeCheckpointRecompactError() {
+    return Object.assign(
+      new Error('AGY native auto-checkpoint triggered; retrying with DSH compaction.'),
+      { dshCode: 'CONTEXT_WINDOW_EXCEEDED', code: 'AGY_NATIVE_CHECKPOINT_RECOMPACT' },
+    )
+  }
+
   /**
    * Record an individually completed DSH tool result while a parallel batch is
    * still parked on DSH. If the 165s `holdLimitMs` fires before slower sibling
@@ -1044,14 +1100,16 @@ export class AgyBridgeHost {
       : `mcp_${UNIFIED_MCP_SERVER_NAME}_`
   }
 
-  #inspectBoundary(conversationId) {
+  #inspectBoundary(conversationId, modelId) {
     if (!conversationId || typeof this.#options.readBoundary !== 'function') return undefined
     try {
       const boundary = this.#options.readBoundary({ ...this.#profile(), nativeId: conversationId })
       if (Number.isSafeInteger(boundary?.maxContextTokens) && boundary.maxContextTokens > 0) {
         this.#localMaxContextTokens = boundary.maxContextTokens
+        const targetModel = modelId ?? this.#conversation?.model
+        if (targetModel) this.#localMaxByModel.set(targetModel, boundary.maxContextTokens)
         try {
-          this.#options.onLocalMaxContextTokens?.(this.#conversation?.model, boundary.maxContextTokens)
+          this.#options.onLocalMaxContextTokens?.(targetModel, boundary.maxContextTokens)
         } catch { /* ignore observer errors */ }
       }
       return boundary
@@ -1060,19 +1118,19 @@ export class AgyBridgeHost {
     }
   }
 
-  #initialGeneration(conversationId) {
-    const boundary = this.#inspectBoundary(conversationId)
+  #initialGeneration(conversationId, modelId) {
+    const boundary = this.#inspectBoundary(conversationId, modelId)
     return Number.isSafeInteger(boundary?.generation) ? boundary.generation : -1
   }
 
   #resolveStepUsage(conversationId, { responseUsage, hadToolCalls = false, final = false } = {}) {
-    let boundary = this.#inspectBoundary(conversationId)
+    let boundary = this.#inspectBoundary(conversationId, this.#conversation?.model)
     const prevGen = this.#conversation?.id === conversationId
       ? (this.#conversation.lastGeneration ?? -1)
       : -1
     if (!boundary || !(Number.isSafeInteger(boundary.generation) && boundary.generation > prevGen && boundary.usage)) {
       // Brief synchronous re-read in case SQLite WAL just flushed the completed generation.
-      const retryBoundary = this.#inspectBoundary(conversationId)
+      const retryBoundary = this.#inspectBoundary(conversationId, this.#conversation?.model)
       if (retryBoundary && Number.isSafeInteger(retryBoundary.generation) && retryBoundary.generation > prevGen && retryBoundary.usage) {
         boundary = retryBoundary
       }
@@ -1084,6 +1142,7 @@ export class AgyBridgeHost {
         this.#conversation.estimatedContextTokens = boundary.usage.total
       }
       return {
+        boundary,
         contextTokens: this.#contextTokens,
         turnUsage: {
           preSplit: true,
@@ -1102,9 +1161,9 @@ export class AgyBridgeHost {
           ? (this.#conversation.estimatedContextTokens ?? 0)
           : 0)
     if (final && responseUsage && (!hadToolCalls || !(fallbackContextTokens > 0))) {
-      return { contextTokens: fallbackContextTokens, turnUsage: responseUsage }
+      return { boundary, contextTokens: fallbackContextTokens, turnUsage: responseUsage }
     }
-    return { contextTokens: fallbackContextTokens, turnUsage: undefined }
+    return { boundary, contextTokens: fallbackContextTokens, turnUsage: undefined }
   }
 
   /** Stream one DSH `LlmAdapter.stream(options)` step as canonical `StreamChunk`s. */
@@ -1238,7 +1297,13 @@ export class AgyBridgeHost {
       let systemKey = effectiveSystem
 
       // Dynamically observe local serializer budget from SQLite (never hardcode 256K/512K).
-      const liveBoundary = this.#conversation?.id ? this.#inspectBoundary(this.#conversation.id) : undefined
+      const liveBoundary = this.#conversation?.id
+        ? this.#inspectBoundary(this.#conversation.id, this.#conversation.model ?? options.model)
+        : undefined
+      if (this.#conversation && !this.#conversation.acceptedCheckpoint &&
+          step.saved?.bridgeAcceptedCheckpoint?.conversationId === this.#conversation.id) {
+        this.#conversation.acceptedCheckpoint = step.saved.bridgeAcceptedCheckpoint
+      }
 
       let plan = selection?.plan ?? (this.#contextDirty ? { kind: 'fresh', replay: messages } : planTurn(messages, this.#ledger))
       const resumeToolResults = (p) =>
@@ -1265,8 +1330,29 @@ export class AgyBridgeHost {
         plan = planTurn(messages, undefined)
       }
 
-      if (!selection && Number.isSafeInteger(this.#localMaxContextTokens) && this.#localMaxContextTokens > 0) {
-        const localBudget = this.#localMaxContextTokens
+      if (!selection && plan.kind === 'resume' && liveBoundary?.classification === 'checkpoint' &&
+          !matchesAcceptedCheckpoint(this.#conversation?.acceptedCheckpoint, this.#conversation?.id, liveBoundary)) {
+        const decision = await this.#resolveNativeCheckpointDecision(this.#conversation.id, liveBoundary, options.model, step)
+        step.controller.signal.throwIfAborted()
+        if (decision === 'keep-agy') {
+          this.#conversation.nativeCompacted = false
+          this.#conversation.acceptedCheckpoint = makeAcceptedCheckpoint(this.#conversation.id, liveBoundary)
+          this.#saveState(step, null, this.#conversation.id, { acceptedCheckpoint: this.#conversation.acceptedCheckpoint })
+        } else {
+          this.#conversation.nativeCompacted = true
+          this.#conversation.acceptedCheckpoint = undefined
+          this.#ledger = undefined
+          this.#contextDirty = true
+          this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
+          await this.#setup(this.#abandonTurn())
+          await this.#setup(this.#unloadConversation())
+          throw this.#nativeCheckpointRecompactError()
+        }
+      }
+
+      const rawLocalMax = !selection ? this.#resolveLocalMax(options.model) : undefined
+      const localBudget = !selection ? applyOriginalHeadroom(rawLocalMax, this.#isGuarded()) : undefined
+      if (!selection && Number.isSafeInteger(localBudget) && localBudget > 0) {
         const overheadTokens = liveBoundary?.overheadTokens ??
           Math.ceil(((liveBoundary?.systemBytes ?? Buffer.byteLength(effectiveSystem, 'utf8')) + (liveBoundary?.toolBytes ?? 0)) / 4)
         if (plan.kind === 'resume' && liveBoundary) {
@@ -1514,7 +1600,7 @@ export class AgyBridgeHost {
           await this.#setup(this.#configure(options.model, options.reasoningEffort, candidate))
           step.controller.signal.throwIfAborted()
           // A restart can reuse only the exact zero-generation fingerprint.
-          this.#saveState(step, receipt)
+          this.#saveState(step, receipt, undefined, { acceptedCheckpoint: null })
           step.controller.signal.throwIfAborted()
           await this.#setup(this.#unloadConversation())
           const prevUsed = this.#contextTokens
@@ -1569,11 +1655,12 @@ export class AgyBridgeHost {
           throw err
         }
         await this.#setup(this.#unloadConversation())
-        candidate.lastGeneration = this.#initialGeneration(sid)
+        candidate.lastGeneration = this.#initialGeneration(sid, options.model)
         if (previous) {
           candidate.rebuilt = true
           candidate.estimatedContextTokens = estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
         }
+        this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
         this.#conversation = candidate
         this.#contextTokens = 0
         this.#deferredRebuild = false
@@ -1731,11 +1818,12 @@ export class AgyBridgeHost {
     await collectConversations(this.#options.stateStore, this.#options.deleteStore)
   }
 
-  #saveState(step, receipt, checkpointId) {
+  #saveState(step, receipt, checkpointId, { acceptedCheckpoint } = {}) {
     if (!step.sessionId) return
     const resources = receipt ? [{ ...this.#profile(), nativeId: receipt.conversationId, kind: 'candidate' }] : []
     const record = this.#options.stateStore.set(step.sessionId, {
       bridgeImport: receipt, bridgeContextDirty: checkpointId ? false : this.#contextDirty,
+      ...(acceptedCheckpoint !== undefined ? { bridgeAcceptedCheckpoint: acceptedCheckpoint } : {}),
     }, {
       expectedRevision: this.#stateRevision, scope: 'bridge', resources,
       retainHistory: checkpointId ? [{ ...this.#profile(), nativeId: checkpointId, kind: 'checkpoint' }] : [],
@@ -1987,6 +2075,11 @@ export class AgyBridgeHost {
         agyModels: modelValuesFromConfig(loaded?.configOptions),
         defaultEffort: thoughtLevelFromConfig(loaded?.configOptions),
         lastGeneration: this.#initialGeneration(id),
+        acceptedCheckpoint: this.#conversation?.id === id
+          ? this.#conversation.acceptedCheckpoint
+          : (step?.saved?.bridgeAcceptedCheckpoint?.conversationId === id
+              ? step.saved.bridgeAcceptedCheckpoint
+              : undefined),
       }
       if (stage) return candidate
       this.#conversation = candidate
@@ -2050,7 +2143,7 @@ export class AgyBridgeHost {
       .then(
         (response) => {
           this.#turns.delete(turn)
-          this.#turnEnded(turn, response)
+          return this.#turnEnded(turn, response)
         },
         (err) => {
           this.#turns.delete(turn)
@@ -2351,9 +2444,7 @@ export class AgyBridgeHost {
       }
       return
     }
-    try {
-      this.#parkBatch(items, step)
-    } catch (err) {
+    void this.#parkBatch(items, step).catch((err) => {
       const failed = errorOutput('Tool transport failed; the turn was stopped.')
       for (const item of items) {
         if (!item.settled) {
@@ -2362,10 +2453,10 @@ export class AgyBridgeHost {
         }
       }
       this.#fail(err)
-    }
+    })
   }
 
-  #parkBatch(items, step) {
+  async #parkBatch(items, step) {
     const conversationId = this.#conversation?.id
     if (!conversationId) throw new Error('Antigravity CLI conversation is unavailable')
     if (this.#turn) this.#turn.hadToolCalls = true
@@ -2386,6 +2477,29 @@ export class AgyBridgeHost {
       step.emitter.toolCall(item.call)
     }
     const stepUsage = this.#resolveStepUsage(conversationId, { hadToolCalls: true, final: false })
+    const boundary = stepUsage.boundary
+    const hasNewBoundaryCheckpoint = boundary?.classification === 'checkpoint' &&
+      !matchesAcceptedCheckpoint(this.#conversation?.acceptedCheckpoint, conversationId, boundary)
+    if (!step.summaryOnly && (this.#conversation?.nativeCompacted === true || hasNewBoundaryCheckpoint)) {
+      const decision = await this.#resolveNativeCheckpointDecision(conversationId, boundary, this.#conversation?.model, step)
+      if (this.#step !== step || step.emitter.done || step.aborted) return
+      if (decision === 'keep-agy') {
+        this.#conversation.nativeCompacted = false
+        const accepted = makeAcceptedCheckpoint(conversationId, boundary)
+        this.#conversation.acceptedCheckpoint = accepted
+        this.#saveState(step, null, conversationId, { acceptedCheckpoint: accepted })
+      } else {
+        this.#conversation.nativeCompacted = true
+        this.#conversation.acceptedCheckpoint = undefined
+        this.#ledger = undefined
+        this.#contextDirty = true
+        this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
+        const released = this.#releasePending()
+        this.#settlePending(released, errorOutput('Cancelled: retrying after DSH compaction.'))
+        this.#fail(this.#nativeCheckpointRecompactError())
+        return
+      }
+    }
     step.emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
     const assistantMsg = step.emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
@@ -2525,7 +2639,7 @@ export class AgyBridgeHost {
     this.#cancelTurn().then(fail, fail)
   }
 
-  #turnEnded(turn, response) {
+  async #turnEnded(turn, response) {
     if (this.#turn !== turn || turn.cancelling) return
     this.#turn = undefined
     const step = this.#step
@@ -2571,6 +2685,27 @@ export class AgyBridgeHost {
     const stepUsage = this.#resolveStepUsage(turn.conversationId, {
       responseUsage: response?.usage, hadToolCalls: Boolean(turn.hadToolCalls), final: true,
     })
+    const boundary = stepUsage.boundary
+    const hasNewBoundaryCheckpoint = boundary?.classification === 'checkpoint' &&
+      !matchesAcceptedCheckpoint(this.#conversation?.acceptedCheckpoint, turn.conversationId, boundary)
+    if (!step.summaryOnly && (this.#conversation?.nativeCompacted === true || hasNewBoundaryCheckpoint)) {
+      const decision = await this.#resolveNativeCheckpointDecision(turn.conversationId, boundary, this.#conversation?.model, step)
+      if (this.#step !== step || step.emitter.done || step.aborted) return
+      if (decision === 'keep-agy') {
+        this.#conversation.nativeCompacted = false
+        const accepted = makeAcceptedCheckpoint(turn.conversationId, boundary)
+        this.#conversation.acceptedCheckpoint = accepted
+        this.#saveState(step, null, turn.conversationId, { acceptedCheckpoint: accepted })
+      } else {
+        this.#conversation.nativeCompacted = true
+        this.#conversation.acceptedCheckpoint = undefined
+        this.#ledger = undefined
+        this.#contextDirty = true
+        this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
+        this.#fail(this.#nativeCheckpointRecompactError())
+        return
+      }
+    }
     emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
     const assistantMsg = emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]

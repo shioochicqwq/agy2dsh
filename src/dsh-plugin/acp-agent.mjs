@@ -12,7 +12,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { importHostModule } from '../node-runtime.mjs'
 import { readNativeArtifacts } from '../acp/native-artifacts.mjs'
-import { hasNativeGaps, repairNativeHistory } from '../acp/native-sources.mjs'
+import { hasNativeGaps, readNativeBoundary, repairNativeHistory } from '../acp/native-sources.mjs'
 import { compactableSpan, retentionFailure, retentionPlan } from './retention.mjs'
 import { resolveHostShell } from '../dsh-native/host-shell.mjs'
 import { beforeSessionCreation, createImport, matchesConversationCheckpoint, readConversationCheckpoint, verifyImport } from '../acp/conversation-store.mjs'
@@ -39,6 +39,11 @@ import {
   latestNativeCheckpoint, nativeBindingKey, nativeCommandReceipt, nativeCommandResult,
   nativeSettledResults, nativeSettledNotice, nativeTaskHandoffMessage, nativeReplayPrompt,
 } from './native-checkpoint.mjs'
+import {
+  makeAcceptedCheckpoint,
+  matchesAcceptedCheckpoint,
+  resolveNativeCheckpointDecision,
+} from './native-checkpoint-policy.mjs'
 import { CompactionFailure, compactionFailure, nativeFailure } from './compaction-errors.mjs'
 import {
   buildElicitationResponse,
@@ -144,6 +149,7 @@ export class AgyAcpAgent {
     // An explicitly bound, private model transport. Never autodiscovered
     // from HTTP headers, credential environment, or the model request body.
     stepBarrier,
+    readBoundary,
     emitAgentEvent,
     emitAssistantStream,
   }) {
@@ -161,6 +167,7 @@ export class AgyAcpAgent {
     this.stateStore = stateStore
     this.connect = connect
     this.stepBarrier = stepBarrier
+    this._readBoundaryImpl = typeof readBoundary === 'function' ? readBoundary : readNativeBoundary
     this.stepLoopback = null
     this._emitAgentEvent = emitAgentEvent
     this._emitAssistantStream = emitAssistantStream
@@ -182,6 +189,7 @@ export class AgyAcpAgent {
     this.nativeId = saved?.nativeId || null
     this.appliedCompactionId = saved?.appliedCompactionId ?? null
     this.nativeCheckpoint = saved?.nativeCheckpoint ?? null
+    this.acceptedNativeCheckpoint = saved?.acceptedNativeCheckpoint ?? null
     this.nativeImport = saved?.nativeImport ?? null
     this.nativeReplayPending = saved?.nativeReplayPending === true
     this.nativeContextDirty = saved?.nativeContextDirty === true
@@ -351,6 +359,7 @@ export class AgyAcpAgent {
       permissionPreset: this.policy.permissionPreset,
       appliedCompactionId: this.appliedCompactionId,
       nativeCheckpoint: this.nativeCheckpoint,
+      acceptedNativeCheckpoint: this.acceptedNativeCheckpoint,
       nativeImport: this.nativeImport,
       nativeReplayPending: this.nativeReplayPending,
       nativeContextDirty: this.nativeContextDirty,
@@ -675,7 +684,35 @@ export class AgyAcpAgent {
   }
 
   _guarded() {
-    return this.policy.compactor.enabled && this.config.compactor.interceptNativeAutoCheckpoint !== false
+    return this.policy.compactor.enabled
+  }
+
+  _hardBlocked() {
+    return this.policy.compactor.enabled && this._liveConfig().compactor.interceptNativeAutoCheckpoint === true
+  }
+
+  _liveConfig() {
+    return this._service('agy2dsh')?.config ?? this.config
+  }
+
+  _readNativeBoundary() {
+    if (!this.nativeId) return undefined
+    return this._readBoundaryImpl({ ...this._nativeProfile(), nativeId: this.nativeId })
+  }
+
+  _matchesAcceptedCheckpoint(nativeId, boundary) {
+    return matchesAcceptedCheckpoint(this.acceptedNativeCheckpoint, nativeId, boundary)
+  }
+
+  async _decideNativeCheckpoint(boundary, signal) {
+    return await resolveNativeCheckpointDecision({
+      policy: this._liveConfig().compactor.nativeCheckpointPolicy,
+      ctx: this.rootCtx,
+      agent: this,
+      session: this.session,
+      signal,
+      boundary,
+    })
   }
 
   _assertSettled() {
@@ -826,13 +863,19 @@ export class AgyAcpAgent {
       this.nativeImport.digest !== transcriptDigest(this.session.deriveMessages()))
     // A completed conversation can also go stale without a provider switch.
     // E.g. the host may append or replace history while the worker is idle.
+    const currentDigest = this.session.deriveMessages
+      ? transcriptDigest(splitSystemAndConversation({ messages: this.session.deriveMessages() }).messages)
+      : undefined
     let staleCompleted = this.nativeCheckpoint?.digest && this.session.deriveMessages &&
-      this.nativeCheckpoint.digest !== transcriptDigest(splitSystemAndConversation({ messages: this.session.deriveMessages() }).messages)
+      this.nativeCheckpoint.digest !== currentDigest
     if (guarded && !staleCompleted && this.nativeId && !this.nativeImport && !this.nativeContextDirty) {
       if (this.nativeCheckpoint) {
         try {
           staleCompleted = !matchesConversationCheckpoint({ ...this._nativeProfile(), nativeId: this.nativeId }, this.nativeCheckpoint, !this.conn)
         } catch { staleCompleted = true }
+      } else if (this.acceptedNativeCheckpoint?.conversationId === this.nativeId &&
+          this.acceptedNativeCheckpoint.digest && this.acceptedNativeCheckpoint.digest === currentDigest && this.conn) {
+        staleCompleted = false
       } else if (this.connect === openAgyAcp) staleCompleted = true
     }
     if (this.nativeId && !changed && !missing && !staleImport && !staleCompleted) return
@@ -848,7 +891,8 @@ export class AgyAcpAgent {
     if (this.nativeId) {
       ts.previous = { nativeId: this.nativeId, binding: this.binding, generation: this.generation,
         previousNativeIds: this.previousNativeIds, appliedCompactionId: this.appliedCompactionId,
-        nativeCheckpoint: this.nativeCheckpoint, nativeImport: this.nativeImport, nativeReplayPending: this.nativeReplayPending,
+        nativeCheckpoint: this.nativeCheckpoint, acceptedNativeCheckpoint: this.acceptedNativeCheckpoint,
+        nativeImport: this.nativeImport, nativeReplayPending: this.nativeReplayPending,
         nativeContextDirty: this.nativeContextDirty, nativeFork: this.nativeFork,
         nativeStatus: this.nativeStatus, workerPersona: this.workerPersona, _lastContextWindow: this._lastContextWindow }
       await this._closeAcp()
@@ -861,6 +905,7 @@ export class AgyAcpAgent {
     }
     this.binding = next
     this.nativeCheckpoint = null
+    this.acceptedNativeCheckpoint = null
     this.nativeImport = null
     this.appliedCompactionId = latestNativeCheckpoint(this.session)?.id ?? null
     this.nativeReplayPending = Boolean(ts.retained)
@@ -947,7 +992,7 @@ export class AgyAcpAgent {
       if (this.disposed) throw new Error('agy2dsh: agent disposed during connection setup')
       conn = this.connect({
         executable,
-        guardPrefix: this._guarded(),
+        guardPrefix: this._hardBlocked(),
         cwd: launch.cwd,
         geminiDir: hooks?.geminiDir ?? this.config.acp.geminiDir ?? (this._guarded() ? defaultGeminiDir() : undefined),
         ...(this._appDataDir() !== DEFAULT_APP_DATA_DIR ? { appDataDir: this._appDataDir() } : {}),
@@ -1530,11 +1575,42 @@ export class AgyAcpAgent {
             if (error.code === 'AGY_STATE_CONFLICT' || abort.signal.aborted) { turnState.error = error; stopReason = 'error' }
           }
         }
+        let turnBoundary
+        if (this.nativeId && this.binding.provider === AGY_PROVIDER_ID) {
+          try { turnBoundary = this._readNativeBoundary() } catch { /* optional boundary read */ }
+          if (Number.isSafeInteger(turnBoundary?.maxContextTokens) && turnBoundary.maxContextTokens > 0) {
+            try {
+              this._service('agy2dsh')?.observeLocalMax?.(turnState.selectedModel.model, turnBoundary.maxContextTokens)
+            } catch { /* ignore observer errors */ }
+          }
+        }
+        const hasNewBoundaryCheckpoint = turnBoundary?.classification === 'checkpoint' &&
+          !this._matchesAcceptedCheckpoint(this.nativeId, turnBoundary)
+        if (!abort.signal.aborted && !turnState.unverifiedSource &&
+            (turnState.nativeCompacted === true || hasNewBoundaryCheckpoint)) {
+          const decision = await this._decideNativeCheckpoint(turnBoundary, abort.signal)
+          if (decision === 'keep-agy') {
+            this.nativeContextDirty = false
+            const currentDigest = typeof this.session.deriveMessages === 'function'
+              ? transcriptDigest(splitSystemAndConversation({ messages: this.session.deriveMessages() }).messages)
+              : undefined
+            this.acceptedNativeCheckpoint = makeAcceptedCheckpoint(this.nativeId, turnBoundary, currentDigest)
+            turnState.keptNativeCheckpoint = true
+          } else {
+            this.nativeContextDirty = true
+            this.nativeCheckpoint = null
+            this.acceptedNativeCheckpoint = null
+            turnState.recompactNativeCheckpoint = true
+          }
+        }
         if (!this.nativeContextDirty && !this.historyIncomplete && !this._nativeHasRunningTasks() &&
             typeof this.session.deriveMessages === 'function') {
+          const { messages } = splitSystemAndConversation({ messages: this.session.deriveMessages() })
+          const digest = transcriptDigest(messages)
+          if (this.acceptedNativeCheckpoint?.conversationId === this.nativeId) {
+            this.acceptedNativeCheckpoint = { ...this.acceptedNativeCheckpoint, digest }
+          }
           try {
-            const { messages } = splitSystemAndConversation({ messages: this.session.deriveMessages() })
-            const digest = transcriptDigest(messages)
             const checkpoint = readConversationCheckpoint(this.config.acp.geminiDir || defaultGeminiDir(),
               this.nativeId, digest, this._appDataDir())
             this.nativeCheckpoint = { conversationId: this.nativeId, digest, checkpoint, appDataDir: this._appDataDir() }
@@ -1542,8 +1618,12 @@ export class AgyAcpAgent {
         }
         try { this._persistState() } catch (error) { turnState.error = error; stopReason = 'error' }
       }
-      if (stopReason === 'end_turn' && !turnState.compactedBetweenTools && !turnState.unverifiedSource) {
-        try { await this._considerDshCompaction(abort.signal) }
+      if (stopReason === 'end_turn' && !turnState.compactedBetweenTools && !turnState.unverifiedSource && !turnState.keptNativeCheckpoint) {
+        try {
+          await this._considerDshCompaction(abort.signal, {
+            trigger: turnState.recompactNativeCheckpoint ? 'context-overflow' : 'pressure',
+          })
+        }
         catch (error) { turnState.error = error; stopReason = 'error' }
       }
       if (stopReason === 'error' && stepOpen && !turnState.handoffCommitted && !abort.signal.aborted &&
@@ -1971,6 +2051,7 @@ export class AgyAcpAgent {
       const saved = this._persistState({ nativeId: candidateId, generation: this.generation + 1,
         appliedCompactionId: checkpoint?.id ?? this.appliedCompactionId, nativeContextDirty: true,
         nativeReplayPending: !candidateReceipt, nativeImport: candidateReceipt ?? null, nativeCheckpoint: null,
+        acceptedNativeCheckpoint: null,
         previousNativeIds: [...this.previousNativeIds, { nativeId: oldId, generation: this.generation, binding: this.binding,
           compactionId: checkpoint?.id ?? null }] })
       this.nativeId = candidateId
@@ -1981,6 +2062,7 @@ export class AgyAcpAgent {
       this.nativeReplayPending = !candidateReceipt
       this.nativeImport = candidateReceipt ?? null
       this.nativeCheckpoint = null
+      this.acceptedNativeCheckpoint = null
       switched = true
       const eventOffset = this.session.snapshotEvents().length
       const next = conn.request('session/prompt', { sessionId: candidateId, prompt: markGeneration(replay, ts) }, promptTimeout,
@@ -2521,9 +2603,10 @@ export class AgyAcpAgent {
     const oldGeneration = this.generation
     const oldCompactionId = this.appliedCompactionId
     const oldPrevious = this.previousNativeIds
-    const oldOptions = this.configOptions
-    const oldCheckpoint = this.nativeCheckpoint
-    const oldImport = this.nativeImport
+      const oldOptions = this.configOptions
+      const oldCheckpoint = this.nativeCheckpoint
+      const oldAcceptedCheckpoint = this.acceptedNativeCheckpoint
+      const oldImport = this.nativeImport
     const oldPending = this.nativeReplayPending
     const oldDirty = this.nativeContextDirty
     let candidateId
@@ -2561,6 +2644,7 @@ export class AgyAcpAgent {
       this.generation = oldGeneration + 1
       this.appliedCompactionId = checkpoint?.id ?? null
       this.nativeCheckpoint = null
+      this.acceptedNativeCheckpoint = null
       this.nativeImport = candidate.receipt ?? null
       this.nativeReplayPending = !project
       this.nativeContextDirty = false
@@ -2576,6 +2660,7 @@ export class AgyAcpAgent {
       this.previousNativeIds = oldPrevious
       this.configOptions = oldOptions
       this.nativeCheckpoint = oldCheckpoint
+      this.acceptedNativeCheckpoint = oldAcceptedCheckpoint
       this.nativeImport = oldImport
       this.nativeReplayPending = oldPending
       this.nativeContextDirty = oldDirty
@@ -2599,7 +2684,29 @@ export class AgyAcpAgent {
 
   async _planAdmission(ts, input, signal) {
     const engine = this._compactionEngine()
-    const plan = await retentionPlan(this, ts, signal, { input })
+    let plan = await retentionPlan(this, ts, signal, { input })
+    if (plan.boundary?.classification === 'checkpoint' &&
+        !this._matchesAcceptedCheckpoint(this.nativeId, plan.boundary)) {
+      const decision = await this._decideNativeCheckpoint(plan.boundary, signal)
+      signal.throwIfAborted()
+      if (decision === 'keep-agy') {
+        const currentDigest = typeof this.session.deriveMessages === 'function'
+          ? transcriptDigest(splitSystemAndConversation({ messages: this.session.deriveMessages() }).messages)
+          : undefined
+        this.acceptedNativeCheckpoint = makeAcceptedCheckpoint(this.nativeId, plan.boundary, currentDigest)
+        this.nativeContextDirty = false
+        this._persistState()
+        plan = await retentionPlan(this, ts, signal, { input })
+      } else {
+        this._assertSettled()
+        this.nativeContextDirty = true
+        this.nativeCheckpoint = null
+        this.acceptedNativeCheckpoint = null
+        this._persistState()
+        await this._compactPlanned(ts, { ...plan, unsafe: true, needsSummary: true }, signal)
+        return
+      }
+    }
     ts.retainRequest = plan.unsafe || plan.needsSummary
     if (plan.unsafe && engine?.config?.auto === false) throw retentionFailure()
     if (plan.rebuild) {
@@ -2615,6 +2722,9 @@ export class AgyAcpAgent {
         return
       }
       if (plan.unsafe || plan.fresh >= plan.local || plan.fresh + plan.output >= plan.provider) throw retentionFailure()
+    }
+    if (plan.boundary?.classification === 'checkpoint' && this._matchesAcceptedCheckpoint(this.nativeId, plan.boundary)) {
+      return
     }
     if (this.session.requestHeader?.()) await this._considerDshCompaction(signal, { beforeTurn: true })
   }

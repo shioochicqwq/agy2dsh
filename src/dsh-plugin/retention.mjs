@@ -1,5 +1,7 @@
 import { readNativeBoundary } from '../acp/native-sources.mjs'
 import { transcriptDigest } from '../acp/reconcile.mjs'
+import { AGY_PROVIDER_ID } from '../config.mjs'
+import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from './model-catalog.mjs'
 
 // Estimates are only used for admission. Never publish them as observed usage or
 // replace a provider's catalogue window with a local serializer limit.
@@ -15,9 +17,20 @@ export function estimateContent(messages) {
   return Math.ceil(bytes / 4)
 }
 
-export function planRetention({ boundary, contextWindow, output, policy, history, pending, delta, measured }) {
+export function planRetention({
+  boundary,
+  contextWindow,
+  localMax,
+  output,
+  policy,
+  history,
+  pending,
+  delta,
+  measured,
+  acceptedCheckpoint = false,
+}) {
   const overhead = boundary?.overheadTokens ?? Math.ceil(((boundary?.systemBytes ?? 0) + (boundary?.toolBytes ?? 0)) / 4)
-  const local = boundary?.maxContextTokens || Infinity
+  const local = (Number.isSafeInteger(localMax) && localMax > 0 ? localMax : undefined) || boundary?.maxContextTokens || Infinity
   const provider = contextWindow || Infinity
   const headroom = policy.headroomTokens ?? 0
   const threshold = Math.min(provider * (policy.thresholdRatio ?? 1), provider - output - headroom)
@@ -26,6 +39,15 @@ export function planRetention({ boundary, contextWindow, output, policy, history
   const live = Math.max(boundary?.usage?.total ?? 0, boundary?.estimatedTokensUsed ?? 0) + pending + delta
   const unsafe = ['unexpected', 'unknown'].includes(boundary?.classification) || live >= local || live + output >= provider
   const rebuild = unsafe && fresh < local && fresh + output < provider
+  if (acceptedCheckpoint) {
+    // The user explicitly kept AGY's native checkpoint on this hot session:
+    // evaluate pressure strictly against AGY's live post-checkpoint usage, not
+    // the larger pre-checkpoint DSH transcript length.
+    return {
+      local, provider, overhead, output, pending, delta, fresh, live, projected, threshold, unsafe, rebuild,
+      needsSummary: live >= local || live + output >= provider || (live >= threshold && !rebuild),
+    }
+  }
   return { local, provider, overhead, output, pending, delta, fresh, live, projected, threshold, unsafe, rebuild,
     needsSummary: fresh >= local || fresh + output >= provider || (Math.max(projected, live) >= threshold && !rebuild) }
 }
@@ -39,7 +61,10 @@ export async function retentionPlan(agent, ts, signal, { input = [], results = [
   if (override?.retainRatio !== undefined) delete policy.retainTokens
   let boundary
   if (agent.nativeId) {
-    try { boundary = readNativeBoundary({ ...agent._nativeProfile(), nativeId: agent.nativeId }) }
+    const readBoundary = typeof agent._readNativeBoundary === 'function'
+      ? () => agent._readNativeBoundary()
+      : () => readNativeBoundary({ ...agent._nativeProfile(), nativeId: agent.nativeId })
+    try { boundary = readBoundary() }
     catch {
       // Never infer a zero start for a real conversation we cannot read.
       // An absent native session can still be rebuilt from the DSH surface.
@@ -61,11 +86,32 @@ export async function retentionPlan(agent, ts, signal, { input = [], results = [
   // 1.5.28 records the actual generator limit separately from chat's local
   // serialization budget. Never carry that limit over to a different route.
   const sameBinding = !ts.external && selected.provider === agent.binding.provider && selected.model === agent.binding.model
+  const agyService = agent._service?.('agy2dsh')
+  if (sameBinding && selected.provider === AGY_PROVIDER_ID &&
+      Number.isSafeInteger(boundary?.maxContextTokens) && boundary.maxContextTokens > 0) {
+    try { agyService?.observeLocalMax?.(selected.model, boundary.maxContextTokens) } catch { /* ignore observer errors */ }
+  }
+  let rawLocalMax
+  if (sameBinding && Number.isSafeInteger(boundary?.maxContextTokens) && boundary.maxContextTokens > 0) {
+    rawLocalMax = boundary.maxContextTokens
+  } else if (selected.provider === AGY_PROVIDER_ID) {
+    rawLocalMax = agyService?.localMaxFor?.(selected.model) ??
+      agent.stateStore?.getModelLocalMax?.(selected.model) ??
+      defaultLocalMaxContextTokens(selected.model)
+  }
+  const hardBlocked = typeof agent._hardBlocked === 'function'
+    ? agent._hardBlocked()
+    : agent.config?.compactor?.interceptNativeAutoCheckpoint === true
+  const localMax = applyOriginalHeadroom(rawLocalMax, hardBlocked)
+  const acceptedCheckpoint = Boolean(
+    boundary?.classification === 'checkpoint' &&
+    agent._matchesAcceptedCheckpoint?.(agent.nativeId, boundary),
+  )
   const output = Math.max((same && header.config.maxTokens) || info?.defaultMaxTokens || 0,
     (sameBinding && boundary?.maxOutputTokens) || 0)
   const history = estimateContent(messages)
-  const plan = planRetention({ boundary, policy, contextWindow, output, history, measured: measurement?.totalTokens,
-    pending: estimateContent(input), delta: estimateContent(results) })
+  const plan = planRetention({ boundary, policy, contextWindow, localMax, output, history, measured: measurement?.totalTokens,
+    pending: estimateContent(input), delta: estimateContent(results), acceptedCheckpoint })
   const retain = policy.retainTokens ?? Math.floor(((contextWindow ?? output) - output) * (policy.retainRatio ?? 0))
   return { ...plan, retain, measurement, boundary, history }
 }

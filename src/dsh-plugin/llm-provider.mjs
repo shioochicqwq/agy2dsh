@@ -44,6 +44,7 @@ import { collectFallbackSummary, currentCompactionSelection, trackCompactionRout
 export { getCompactionFallbackRoute } from './compaction-route.mjs'
 import { AGY2DSH_VERSION } from '../version.mjs'
 import { createModelCatalog, modelFailure } from './model-catalog.mjs'
+import { resolveNativeCheckpointDecision } from './native-checkpoint-policy.mjs'
 
 export const name = 'agy2dsh-llm-provider'
 export const inject = ['llm', 'agy2dsh']
@@ -821,10 +822,27 @@ export function createAgyLlmAdapter(
       turnTimeoutMs: config.acp.turnTimeoutMs,
       nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
       nativeCheckpointCopy: pin,
+      interceptNativeAutoCheckpoint: config.compactor.interceptNativeAutoCheckpoint,
       // Independent auxiliary imports share leases but never write bridgeImport.
       stateStore: getService('agy2dsh')?.stateStore,
       onModelContextWindow: catalog.observe,
       onLocalMaxContextTokens: catalog.observeLocalMax,
+      resolveLocalMaxContextTokens: (modelId) => catalog.localMaxFor(modelId),
+      onNativeCheckpoint: primary && !frozen
+        ? ({ sessionId, boundary, signal }) => {
+            const currentConfig = readConfig()
+            const session = sessionId ? getService('sessions')?.get?.(sessionId) : undefined
+            const agent = sessionId ? getService('agents')?.get?.(sessionId) : undefined
+            return resolveNativeCheckpointDecision({
+              policy: currentConfig.compactor.nativeCheckpointPolicy,
+              ctx,
+              agent,
+              session,
+              signal,
+              boundary,
+            })
+          }
+        : undefined,
       onCheckpointError: reportCheckpointError,
       onWarn: reportWarning,
       progressiveDisclosure: config.acp.progressiveDisclosure,
@@ -904,10 +922,8 @@ export function createAgyLlmAdapter(
         const fallbackRoute = resolveCompactionFallback(config)
         const externalFallbackAllowed = Boolean(fallbackRoute) && config.compactor.fallbackEnabled !== false
         const pureAgyCompaction = effectiveOptions.purpose === 'compaction' && !externalFallbackAllowed
-        const localMaxTokens = catalog.localMaxFor(effectiveOptions.model) ??
-          (effectiveOptions.sessionId
-            ? sessionHosts.get(String(effectiveOptions.sessionId))?.host?.localMaxContextTokens
-            : undefined)
+        // Strictly model-scoped: never inherit another model's local limit from sessionHosts.
+        const localMaxTokens = catalog.localMaxFor(effectiveOptions.model)
 
         // Pure AGY compaction (no external fallback route, or fallbackEnabled === false):
         // Do NOT apply the 150 KB non-import replay ceiling to SQLite-backed compaction.
@@ -1052,6 +1068,10 @@ export function createAgyLlmAdapter(
     invalidateCache: catalog.invalidate,
     catalogStatus: catalog.status,
     reportModelOutcome: catalog.reportModelOutcome,
+    observeLocalMax: catalog.observeLocalMax,
+    localMaxFor: catalog.localMaxFor,
+    effectiveLocalMaxFor: catalog.effectiveLocalMaxFor,
+    observedLocalMaxFor: catalog.observedLocalMaxFor,
   }
 
   function detach(session, agent) {

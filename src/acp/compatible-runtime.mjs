@@ -219,7 +219,7 @@ async function prepare(dir, platform, build, mode, executable, fetchImpl, dshHom
   return runtime
 }
 
-export async function prepareRuntime({ executable, intercept = true, signal,
+export async function prepareRuntime({ executable, intercept = false, signal,
   dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'), fetchImpl = fetch } = {}) {
   signal?.throwIfAborted()
   const platform = await agyPlatformKey()

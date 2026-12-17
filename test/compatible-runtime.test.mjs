@@ -24,9 +24,14 @@ async function sha(file) {
 }
 
 test('automatic checkpoint interception requires no pin and an explicit off setting survives', () => {
-  assert.equal(normalizeConfig().compactor.interceptNativeAutoCheckpoint, true)
+  assert.equal(normalizeConfig().compactor.interceptNativeAutoCheckpoint, false)
+  assert.equal(normalizeConfig().compactor.nativeCheckpointPolicy, 'ask')
   assert.equal(nativeCheckpointBinary(normalizeConfig()), undefined)
+  assert.equal(normalizeConfig({ compactor: { interceptNativeAutoCheckpoint: true } }).compactor.interceptNativeAutoCheckpoint, true)
   assert.equal(normalizeConfig({ compactor: { interceptNativeAutoCheckpoint: false } }).compactor.interceptNativeAutoCheckpoint, false)
+  assert.equal(normalizeConfig({ compactor: { nativeCheckpointPolicy: 'dsh-recompact' } }).compactor.nativeCheckpointPolicy, 'dsh-recompact')
+  assert.equal(normalizeConfig({ compactor: { nativeCheckpointPolicy: 'keep-agy' } }).compactor.nativeCheckpointPolicy, 'keep-agy')
+  assert.equal(normalizeConfig({ compactor: { nativeCheckpointPolicy: 'invalid-policy' } }).compactor.nativeCheckpointPolicy, 'ask')
 })
 
 test('worker keeps existing hooks, uses the same stores and leaves no global registration', async t => {

@@ -46,8 +46,13 @@ window.__ModuleLoader__.load({
       fallback: 'Compaction fallback model',
       fallbackAuto: 'Host default model',
       fallbackHelp: 'If AGY rejects the full selection before output because it cannot fit, this model receives it for summarization. The host default must be outside AGY.',
-      nativeCheckpoint: 'Let DSH manage compaction',
-      nativeCheckpointHelp: 'A separate worker disables automatic AGY checkpoints and blocks requests that would silently lose earlier messages. Turn off for the original AGY behavior in new sessions.',
+      nativeCheckpoint: 'Hard-block AGY auto-checkpoints (dsh-guarded)',
+      nativeCheckpointHelp: 'Off by default (low-risk original-first): uses the unmodified original AGY binary with headroom and official hooks so DSH compacts first without binary patches. Turn on for the optional dsh-guarded binary copy in new sessions.',
+      nativeCheckpointPolicy: 'When AGY auto-checkpoint triggers',
+      nativeCheckpointPolicyHelp: 'Applies in original AGY mode (when hard-block is off). Choose to ask in DSH’s native prompt, automatically re-compact with DSH, or keep AGY’s checkpoint and align the boundary. Non-interactive runs automatically fall back to DSH re-compaction.',
+      nativeCheckpointPolicyAsk: 'Ask via DSH prompt (default)',
+      nativeCheckpointPolicyDshRecompact: 'Re-compact with DSH',
+      nativeCheckpointPolicyKeepAgy: 'Keep AGY checkpoint',
       inherit: 'Inherit',
       save: 'Save',
       saving: 'Saving…',
@@ -136,8 +141,13 @@ window.__ModuleLoader__.load({
       fallback: '压缩回退模型',
       fallbackAuto: '宿主默认模型',
       fallbackHelp: 'AGY 确认无法容纳完整选区且尚未生成内容时，才会将该选区交给此模型摘要。宿主默认模型为 AGY 时无法回退。',
-      nativeCheckpoint: '由 DSH 接管压缩',
-      nativeCheckpointHelp: '独立副本关闭 AGY 自动检查点，并在发送前阻止静默丢弃前文。关闭开关后，新会话使用原版 AGY。',
+      nativeCheckpoint: '强制硬阻断 AGY 自动检查点（dsh-guarded）',
+      nativeCheckpointHelp: '默认关闭（推荐，低风险原版优先）：使用未修改的原版 AGY 二进制，通过安全余量与官方钩子让 DSH 优先压缩。开启后在新会话中启用可选的 dsh-guarded 副本硬阻断 AGY 自动检查点。',
+      nativeCheckpointPolicy: 'AGY 原生检查点触发策略',
+      nativeCheckpointPolicyHelp: '在原版 AGY 模式下（未开启硬阻断时）生效。可选择通过 DSH 原生窗口询问、自动使用 DSH 重新压缩，或沿用本次 AGY 检查点并同步对齐边界；无人值守/非交互会话在“弹窗询问”下会自动回退为 DSH 重新压缩。',
+      nativeCheckpointPolicyAsk: '弹窗询问（默认）',
+      nativeCheckpointPolicyDshRecompact: '使用 DSH 重新压缩',
+      nativeCheckpointPolicyKeepAgy: '沿用本次 AGY 检查点',
       inherit: '继承',
       save: '保存',
       saving: '保存中…',
@@ -712,8 +722,18 @@ window.__ModuleLoader__.load({
         { id: 'agy-native', label: t('summaryScopeAgyNative') },
         { id: 'all', label: t('summaryScopeAll') },
       ]
+      const nativeCheckpointPolicyOptions = [
+        { id: 'ask', label: t('nativeCheckpointPolicyAsk') },
+        { id: 'dsh-recompact', label: t('nativeCheckpointPolicyDshRecompact') },
+        { id: 'keep-agy', label: t('nativeCheckpointPolicyKeepAgy') },
+      ]
       const stockDshMode = effective('enhancements.useStockDshMode') !== false
       const summaryScope = effective('compactor.summarizationScope') === 'all' ? 'all' : 'agy-native'
+      const interceptNativeAutoCheckpoint = effective('compactor.interceptNativeAutoCheckpoint') === true
+      const rawCheckpointPolicy = effective('compactor.nativeCheckpointPolicy')
+      const nativeCheckpointPolicy = ['ask', 'dsh-recompact', 'keep-agy'].includes(rawCheckpointPolicy)
+        ? rawCheckpointPolicy
+        : 'ask'
 
       const fallbackEnabled = effective('compactor.fallbackEnabled') !== false
       function modelRow(kind) {
@@ -763,6 +783,7 @@ window.__ModuleLoader__.load({
       const channelId = baseId + '-channel'
       const editId = baseId + '-edit'
       const summaryScopeId = baseId + '-summary-scope'
+      const nativeCheckpointPolicyId = baseId + '-native-checkpoint-policy'
 
       return h(
         SettingsForm,
@@ -912,10 +933,25 @@ window.__ModuleLoader__.load({
             label: t('nativeCheckpoint'),
             help: t('nativeCheckpointHelp'),
             control: h(Switch, {
-              checked: effective('compactor.interceptNativeAutoCheckpoint') !== false,
+              checked: interceptNativeAutoCheckpoint,
               disabled,
               label: t('nativeCheckpoint'),
               onChange: (v) => change({ 'compactor.interceptNativeAutoCheckpoint': v }),
+            }),
+          }),
+          h(SettingRow, {
+            label: t('nativeCheckpointPolicy'),
+            labelId: nativeCheckpointPolicyId + '-label',
+            htmlFor: nativeCheckpointPolicyId,
+            help: t('nativeCheckpointPolicyHelp'),
+            control: h(Picker, {
+              id: nativeCheckpointPolicyId,
+              labelId: nativeCheckpointPolicyId + '-label',
+              label: t('nativeCheckpointPolicy'),
+              value: nativeCheckpointPolicy,
+              options: nativeCheckpointPolicyOptions,
+              disabled: disabled || interceptNativeAutoCheckpoint,
+              pick: (id) => change({ 'compactor.nativeCheckpointPolicy': id }),
             }),
           }),
         ),

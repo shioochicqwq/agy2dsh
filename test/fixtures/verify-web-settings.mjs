@@ -21,16 +21,23 @@ export async function verifyWebSettings({rpc,httpRequest,base,authCookie}) {
   // The executable path is a bootstrap administrator setting, not a browser RPC.
   assert.equal((await write([{op:'set',path:['acp','executable'],value:'/not-a-command'}],clean.revision)).result?.ok,false)
   const checkpoint=['compactor','interceptNativeAutoCheckpoint']
-  assert.equal(clean.value.compactor.interceptNativeAutoCheckpoint,true)
+  const checkpointPolicy=['compactor','nativeCheckpointPolicy']
+  assert.equal(clean.value.compactor.interceptNativeAutoCheckpoint,false)
+  assert.equal(clean.value.compactor.nativeCheckpointPolicy,'ask')
   for(const key of ['nativeCheckpointExecutable','nativeCheckpointSha256']) {
     assert.equal((await write([{op:'set',path:['compactor',key],value:'not-writable'}],clean.revision)).result?.ok,false)
   }
-  assert.equal((await write([{op:'set',path:checkpoint,value:false}],clean.revision)).result?.ok,true)
-  const disabled=await read()
-  assert.equal(disabled.value.compactor.interceptNativeAutoCheckpoint,false)
-  assert.equal((await write([{op:'unset',path:checkpoint}],disabled.revision)).result?.ok,true)
+  assert.equal((await write([{op:'set',path:checkpoint,value:true},{op:'set',path:checkpointPolicy,value:'keep-agy'}],clean.revision)).result?.ok,true)
+  const updatedPolicy=await read()
+  assert.equal(updatedPolicy.value.compactor.interceptNativeAutoCheckpoint,true)
+  assert.equal(updatedPolicy.value.compactor.nativeCheckpointPolicy,'keep-agy')
+  assert.equal((await write([{op:'set',path:checkpointPolicy,value:'dsh-recompact'}],updatedPolicy.revision)).result?.ok,true)
+  const recompactPolicy=await read()
+  assert.equal(recompactPolicy.value.compactor.nativeCheckpointPolicy,'dsh-recompact')
+  assert.equal((await write([{op:'unset',path:checkpoint},{op:'unset',path:checkpointPolicy}],recompactPolicy.revision)).result?.ok,true)
   const restored=await read()
-  assert.equal(restored.value.compactor.interceptNativeAutoCheckpoint,true)
+  assert.equal(restored.value.compactor.interceptNativeAutoCheckpoint,false)
+  assert.equal(restored.value.compactor.nativeCheckpointPolicy,'ask')
 
   // Exercise the actual volatile settings schema with a pair, without invoking a model.
   const pair = { fallbackProvider: 'fixture', fallbackModel: 'offline-summary' }

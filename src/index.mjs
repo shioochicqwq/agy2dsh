@@ -25,6 +25,7 @@ import { COMPATIBLE_AGY, prepareRuntime } from './acp/compatible-runtime.mjs'
 import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
 import { inspectAgyAuth, runNativeAgyLogin, formatLoginGuidance } from './acp/agy-auth.mjs'
 import { inspectDshGoCompatibility, UPSTREAM_DSH_GO } from './dsh-plugin/remote-compat.mjs'
+import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from './dsh-plugin/model-catalog.mjs'
 
 export const name = 'agy2dsh'
 export const inject = []
@@ -243,6 +244,28 @@ export function apply(ctx, rawConfig = {}) {
     },
     contextWindowForModel(model) { return observedContextWindows.get(model) },
     clearContextWindows() { observedContextWindows.clear() },
+    observeLocalMax(model, maxTokens) {
+      if (typeof model !== 'string' || !model || !Number.isSafeInteger(maxTokens) || maxTokens <= 0) return
+      if (typeof modelCatalog?.observeLocalMax === 'function') {
+        modelCatalog.observeLocalMax(model, maxTokens)
+        return
+      }
+      const prev = stateStore.getModelLocalMax(model)
+      stateStore.setModelLocalMax(model, maxTokens)
+      if (prev !== maxTokens) {
+        try { ctx?.emit?.('llm/models-updated', AGY_PROVIDER_ID) } catch { /* ignore observer errors */ }
+      }
+    },
+    localMaxFor(model, opts) {
+      if (typeof modelCatalog?.localMaxFor === 'function') return modelCatalog.localMaxFor(model, opts)
+      const stored = stateStore.getModelLocalMax(model)
+      if (stored !== undefined) return stored
+      return opts?.includePrior === false ? undefined : defaultLocalMaxContextTokens(model)
+    },
+    effectiveLocalMaxFor(model, opts) {
+      if (typeof modelCatalog?.effectiveLocalMaxFor === 'function') return modelCatalog.effectiveLocalMaxFor(model, opts)
+      return applyOriginalHeadroom(api.localMaxFor(model, opts), current().compactor.interceptNativeAutoCheckpoint === true)
+    },
     bindModelCatalog(adapter) {
       modelCatalog = adapter
       return () => { if (modelCatalog === adapter) modelCatalog = undefined }

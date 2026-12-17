@@ -89,7 +89,8 @@ test('discovery and exact lookup share per-model observations, estimates and unk
     }, { image: false }),
   })
   const discovered = await adapter.discoverModels(route)
-  assert.deepEqual(discovered.map(m => m.contextWindow), [96_000, 128_000, 1_048_576, undefined])
+  // gemini-4-carbon uses the 512k prior with original-mode 90% headroom (460_800).
+  assert.deepEqual(discovered.map(m => m.contextWindow), [96_000, 128_000, 460_800, undefined])
   for (const entry of discovered) {
     const resolved = await adapter.resolveModel(provider, entry.id)
     assert.equal(resolved.context?.contextWindow, entry.contextWindow)
@@ -130,7 +131,8 @@ test('empty or rejected ACP listings only produce marked, retryable selector ent
     const [model] = await adapter.listModels()
     assert.equal(model.id, claude)
     assert.equal(model.badge, undefined)
-    assert.equal((await adapter.resolveModel(provider, claude)).context.contextWindow, 1_000_000)
+    // Claude uses the 200k prior with original-mode 90% headroom (180_000).
+    assert.equal((await adapter.resolveModel(provider, claude)).context.contextWindow, 180_000)
     assert.equal(probes, 3)
     assert.deepEqual(events, [['llm/models-updated', provider]])
     assert.equal(adapter.catalogStatus().issue, undefined)
@@ -337,8 +339,12 @@ test('createModelCatalog localMaxFor stays strictly scoped to each model without
     shared: () => undefined,
     changed: () => {},
   })
-  catalog.observeLocalMax('claude-sonnet-4-6', 200_000)
-  assert.equal(catalog.localMaxFor('claude-sonnet-4-6'), 200_000)
-  assert.equal(catalog.localMaxFor('gemini-4-neon'), undefined)
+  catalog.observeLocalMax('claude-sonnet-4-6', 128_000)
+  assert.equal(catalog.localMaxFor('claude-sonnet-4-6'), 128_000)
+  assert.equal(catalog.observedLocalMaxFor('claude-sonnet-4-6'), 128_000)
+  assert.equal(catalog.observedLocalMaxFor('gemini-4-neon'), undefined)
+  assert.equal(catalog.localMaxFor('gemini-4-neon', { includePrior: false }), undefined)
+  assert.equal(catalog.localMaxFor('gemini-4-neon'), 512_000, 'unobserved model uses its own prior, never another model observation')
+  assert.equal(catalog.localMaxFor('gemini-3.1-pro'), 256_000)
   assert.equal(catalog.localMaxFor(undefined), undefined)
 })

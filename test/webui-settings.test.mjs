@@ -121,15 +121,18 @@ test('native bundle page registers only while served; stages a version-fenced mo
   assert.equal(env.render().props.state.dirty, false)
 
   const checkpointSwitch = findAll(first, (n) => n.type === 'Switch' && n.props?.label === 'nativeCheckpoint')[0]
-  assert.equal(checkpointSwitch.props.checked, true)
-  checkpointSwitch.props.onChange(false)
+  assert.equal(checkpointSwitch.props.checked, false)
+  assert.equal(pickerByLabel(first, 'nativeCheckpointPolicy').value, 'ask')
+  assert.equal(pickerByLabel(first, 'nativeCheckpointPolicy').disabled, false)
+  checkpointSwitch.props.onChange(true)
+  assert.equal(pickerByLabel(env.render(), 'nativeCheckpointPolicy').disabled, true)
   pickerByLabel(first, 'provider').pick(JSON.stringify(['other', 'example']))
   assert.equal(env.ops.length, 0)
   await env.render().props.onSave()
   assert.deepEqual(
     JSON.parse(JSON.stringify(env.ops)),
     [[[
-      { op: 'set', path: ['compactor', 'interceptNativeAutoCheckpoint'], value: false },
+      { op: 'set', path: ['compactor', 'interceptNativeAutoCheckpoint'], value: true },
       { op: 'set', path: ['compactor', 'summarizationProvider'], value: 'other' },
       { op: 'set', path: ['compactor', 'summarizationModel'], value: 'example' },
     ], 11]],
@@ -220,7 +223,7 @@ test('settings page keeps bilingual parity, uses tooltips instead of inline pros
   const rowByLabel = Object.fromEntries(rows.map((r) => [r.props.label, r.props]))
   assert.equal(rowByLabel.provider.help, undefined)
   assert.equal(rowByLabel.identity.help, undefined)
-  for (const explained of ['mode', 'channel', 'stockDshMode', 'piEdit', 'disclosure', 'summaryScope', 'fallbackEnabled', 'fallback', 'nativeCheckpoint']) {
+  for (const explained of ['mode', 'channel', 'stockDshMode', 'piEdit', 'disclosure', 'summaryScope', 'fallbackEnabled', 'fallback', 'nativeCheckpoint', 'nativeCheckpointPolicy']) {
     assert.ok(typeof rowByLabel[explained].help === 'string' && rowByLabel[explained].help.length > 0, explained)
   }
 
@@ -290,4 +293,28 @@ test('stock DSH mode defaults on, gates AGY-only customization controls, and sta
     ],
     11,
   ]])
+})
+
+test('nativeCheckpointPolicy defaults to ask in original mode, saves changes, and disables when dsh-guarded hard-block is enabled', async () => {
+  const value = { compactor: {} }
+  const env = loadClient({ value })
+  const control = (label) => findAll(env.render(), n => n.props?.label === label && (n.props.pick || n.type === 'Switch'))[0].props
+  assert.equal(control('nativeCheckpoint').checked, false)
+  assert.equal(control('nativeCheckpointPolicy').value, 'ask')
+  assert.equal(control('nativeCheckpointPolicy').disabled, false)
+  assert.deepEqual(
+    Array.from(control('nativeCheckpointPolicy').options, (item) => item.id),
+    ['ask', 'dsh-recompact', 'keep-agy'],
+  )
+
+  control('nativeCheckpointPolicy').pick('keep-agy')
+  assert.equal(control('nativeCheckpointPolicy').value, 'keep-agy')
+  await env.render().props.onSave()
+  assert.deepEqual(JSON.parse(JSON.stringify(env.ops)), [
+    [[{ op: 'set', path: ['compactor', 'nativeCheckpointPolicy'], value: 'keep-agy' }], 11],
+  ])
+
+  control('nativeCheckpoint').onChange(true)
+  assert.equal(control('nativeCheckpoint').checked, true)
+  assert.equal(control('nativeCheckpointPolicy').disabled, true)
 })
