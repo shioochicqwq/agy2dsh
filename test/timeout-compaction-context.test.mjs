@@ -7,11 +7,12 @@ import { PassThrough } from 'node:stream'
 import test, { mock } from 'node:test'
 import { agyEnv, openAgyAcp } from '../src/acp/agy-acp.mjs'
 import { AgyBridgeHost } from '../src/acp/agy-bridge-host.mjs'
-import { NATIVE_COMPACT_MAX_OVERRIDE, agyTranscriptDir } from '../src/acp/agy-compactor.mjs'
+import { NATIVE_COMPACT_MAX_OVERRIDE } from '../src/acp/agy-pressure-hint.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { DEFAULT_CONFIG, normalizeConfig } from '../src/config.mjs'
 import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
-import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
+import { createAgyLlmAdapter, getCompactionFallbackRoute } from '../src/dsh-plugin/llm-provider.mjs'
+import { nodeRuntimeEnv } from '../src/node-runtime.mjs'
 
 function createMockChild() {
   const child = new EventEmitter()
@@ -85,140 +86,88 @@ test('agy-acp.mjs: normal prompt survives >30min silence while ordinary RPCs, ex
   }
 })
 
-test('AgyAcpAgent: AGY Native baseline omits AGY_CLI_AUTO_COMPACT_OVERRIDE; external mode passes 100%, uses null prompt timeout, and emits real 0 post-compaction context', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'agy2dsh-tcc-'))
-  try {
-    const geminiDir = join(root, 'gemini')
-    mkdirSync(geminiDir, { recursive: true })
-    const stateStore = new AgyStateStore(join(root, 'state.json'))
-    const connectCalls = []
-    const promptTimeouts = []
-    let rotationNum = 0
+test('agyEnv keeps the Windows OS baseline needed to spawn and persist native AGY state', () => {
+  const windows = agyEnv({
+    Path: 'C:\\Windows\\System32',
+    HOME: 'C:\\Users\\dev',
+    USERPROFILE: 'C:\\Users\\dev',
+    HOMEDRIVE: 'C:',
+    HOMEPATH: '\\Users\\dev',
+    USERNAME: 'dev',
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    APPDATA: 'C:\\Users\\dev\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local',
+    TEMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    TMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    LANG: 'C.UTF-8',
+    DSH_SECRET: 'do-not-forward',
+    DEEPSEEK_API_KEY: 'do-not-forward',
+  }, 'win32')
+  assert.deepEqual(windows, {
+    Path: 'C:\\Windows\\System32',
+    HOME: 'C:\\Users\\dev',
+    USERPROFILE: 'C:\\Users\\dev',
+    HOMEDRIVE: 'C:',
+    HOMEPATH: '\\Users\\dev',
+    USERNAME: 'dev',
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    APPDATA: 'C:\\Users\\dev\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local',
+    TEMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    TMP: 'C:\\Users\\dev\\AppData\\Local\\Temp',
+    LANG: 'C.UTF-8',
+  })
+})
 
-    const fakeConnect = ({ extraEnv, onUpdate }) => {
-      connectCalls.push({ extraEnv })
-      let nativeId
-      return {
-        request(method, params, timeout, opts) {
-          if (method === 'initialize') {
-            return Promise.resolve({
-              protocolVersion: 1,
-              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
-              agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
-            })
-          }
-          if (method === 'session/new') {
-            nativeId = `nat-${++rotationNum}`
-            return Promise.resolve({ sessionId: nativeId, configOptions: [] })
-          }
-          if (method === 'session/close') return Promise.resolve({})
-          if (method === 'session/prompt') {
-            promptTimeouts.push({ timeout, opts })
-            if (rotationNum === 3) {
-              // Summarizer turn
-              const summary = [
-                '## Primary Request and Intent',
-                '- Validate external compaction reset and native threshold override.',
-                '## Key Technical Concepts',
-                '- Preserve AGY Native baseline when external compaction is disabled.',
-                '## Files and Code',
-                '- src/dsh-plugin/acp-agent.mjs',
-                '## Errors and Fixes',
-                '- (none)',
-                '## Pending Jobs',
-                '- (none)',
-                '## Current Work',
-                '- Compaction checkpoint test.',
-                '## Next Step',
-                '- Done.',
-                '## Critical Context',
-                '- Zero occupancy emitted via request/context.',
-              ].join('\n')
-              onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: summary } } })
-              return Promise.resolve({ stopReason: 'end_turn' })
-            }
-            if (rotationNum === 4) {
-              onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ready.' } } })
-              return Promise.resolve({ stopReason: 'end_turn' })
-            }
-            onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'usage_update', used: 0, size: 1048576 } })
-            onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 } })
-            onUpdate?.({ sessionId: nativeId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello.' } } })
-            const tDir = agyTranscriptDir(nativeId, geminiDir)
-            mkdirSync(tDir, { recursive: true })
-            writeFileSync(join(tDir, 'transcript.jsonl'), [
-              JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>Hi</USER_REQUEST>' }),
-              JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Hello.', input_tokens: 4000, cache_read_tokens: 8000, output_tokens: 20 }),
-            ].join('\n') + '\n')
-            return Promise.resolve({ stopReason: 'end_turn' })
-          }
-          return Promise.reject(new Error(`unexpected ${method}`))
-        },
-        notify() {},
-        respond() {},
-        close() {},
-        shutdown() { return Promise.resolve() },
-      }
+test('Desktop Electron runs MCP helper scripts as Node instead of opening another app', () => {
+  assert.deepEqual(nodeRuntimeEnv({}), [])
+  assert.deepEqual(nodeRuntimeEnv({ electron: '41.0.0', node: '24.22.3' }),
+    [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }])
+})
+
+test('AGY Native gets the best-effort internal compaction hint; E2 stays frozen', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-compact-hint-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const [presetId, expected] of [['agy-native', { AGY_CLI_AUTO_COMPACT_OVERRIDE: '100%' }], ['agy-optimized-e2', undefined]]) {
+    const events = []
+    const session = {
+      id: presetId, header: { cwd: root }, snapshotEvents: () => events,
+      append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event },
     }
-
-    const makeSession = (id) => {
-      const appended = []
-      return {
-        id,
-        header: { cwd: root },
-        appended,
-        snapshotEvents: () => appended,
-        append(type, data) {
-          const ev = { seq: appended.length + 1, type, data }
-          appended.push(ev)
-          return ev
-        },
-      }
-    }
-
-    // 1) AGY Native default baseline (compactor.mode = 'native'): NO override injected!
-    const nativeSession = makeSession('sess-native')
-    const nativeAgent = new AgyAcpAgent({
-      ctx: { get: () => undefined },
-      agentCtx: {},
-      session: nativeSession,
-      config: normalizeConfig({ acp: { executable: '/fake/agy', geminiDir } }),
-      stateStore,
-      presetId: 'agy-native',
-      connect: fakeConnect,
+    let extraEnv
+    const agent = new AgyAcpAgent({
+      ctx: { get: () => undefined }, session, presetId,
+      config: normalizeConfig({ acp: { geminiDir: root, executable: '/nonexistent' } }),
+      stateStore: new AgyStateStore(join(root, 'state')),
+      connect(opts) {
+        extraEnv = opts.extraEnv
+        return {
+          async request(method, params, timeout) {
+            if (method === 'initialize') return { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' } }
+            if (method === 'session/new') return { sessionId: 'native-id' }
+            if (method === 'session/prompt') {
+              assert.equal(timeout, null)
+              opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 } })
+              return { stopReason: 'end_turn' }
+            }
+          },
+          async shutdown() {},
+          notify() {},
+        }
+      },
     })
-    nativeAgent.send('hello')
-    await nativeAgent.whenIdle()
-    assert.equal(connectCalls[0].extraEnv, undefined, 'AGY Native baseline must not inject AGY_CLI_AUTO_COMPACT_OVERRIDE')
-    assert.deepEqual(promptTimeouts[0], { timeout: null, opts: { resetOnActivity: false } })
-    const nativeCtxEvents = nativeSession.appended.filter((e) => e.type === 'request/context')
-    assert.equal(nativeCtxEvents[0].data.usedTokens, 0, 'real 0 usage_update is recorded in request/context')
-    assert.equal(nativeCtxEvents[1].data.usedTokens, 12000)
-    await nativeAgent.dispose()
-
-    // 2) External compactor enabled: passes AGY_CLI_AUTO_COMPACT_OVERRIDE='100%' and resets request/context to 0 after compaction!
-    const extSession = makeSession('sess-external')
-    const extAgent = new AgyAcpAgent({
-      ctx: { get: () => undefined },
-      agentCtx: {},
-      session: extSession,
-      config: normalizeConfig({
-        acp: { executable: '/fake/agy', geminiDir },
-        compactor: { mode: 'external', thresholdTokens: 10_000 },
-      }),
-      stateStore,
-      presetId: 'agy-native',
-      connect: fakeConnect,
-    })
-    extAgent.send('compact me')
-    await extAgent.whenIdle()
-    assert.deepEqual(connectCalls[1].extraEnv, { AGY_CLI_AUTO_COMPACT_OVERRIDE: '100%' })
-    const extCtxEvents = extSession.appended.filter((e) => e.type === 'request/context')
-    assert.equal(extCtxEvents.at(-1).data.usedTokens, 0, 'post-compaction emits standard DSH request/context reset with usedTokens: 0')
-    assert.equal(extCtxEvents.at(-1).data.contextWindow, 1048576)
-    await extAgent.dispose()
-  } finally {
-    rmSync(root, { recursive: true, force: true })
+    agent.send('Hello')
+    await agent.whenIdle()
+    assert.deepEqual(extraEnv, expected)
+    assert.equal(agent.nativeStatus.usedTokens, 12000)
+    assert.equal(events.findLast((e) => e.type === 'request/context')?.data.contextWindow, 1048576)
+    await agent.dispose()
   }
 })
 
@@ -299,6 +248,169 @@ test('AgyBridgeHost & LlmAdapter: tracks real per-model contextWindow from usage
   assert.equal(usageChunk.usage.totalTokens, 14910)
 
   const resolved = await adapter.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
-  assert.equal(resolved.context.contextWindow, 1_000_000, 'resolveModel returns real ACP-observed model capacity')
+  assert.equal(resolved.context.contextWindow, 180_000, 'resolveModel clamps Claude capacity to prior local window with original-mode 90% headroom')
   await adapter.disposeAll()
+})
+
+test('AGY auxiliary compaction resolves DSH request image data, not byte length', async () => {
+  const data = Uint8Array.from([1, 2, 3, 4])
+  const ref = { attachmentId: 'sha256:fixture', mediaType: 'image/png', bytes: 4, width: 1, height: 1 }
+  const reads = []
+  const disposals = []
+  let resolved
+  const adapter = createAgyLlmAdapter({}, {
+    enableLiveProbe: false,
+    ctx: { get: (key) => key === 'attachments' ? {
+      async readImageRequest(image, target) {
+        reads.push({ image, target })
+        return { data, bytes: data.byteLength, mediaType: 'image/png' }
+      },
+    } : undefined },
+    createHost: () => ({
+      async *stream(options, { resolveImage }) {
+        resolved = await resolveImage(ref)
+        yield { type: 'text-delta', text: 'summary' }
+      },
+      async dispose(options) { disposals.push(options) },
+    }),
+  })
+  for await (const chunk of adapter.stream({
+    sessionId: 'summary-test',
+    provider: 'antigravity-acp',
+    model: 'claude-sonnet-5-5',
+    purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: ref }] }],
+  })) {}
+  assert.deepEqual(resolved, { data: 'AQIDBA==', mimeType: 'image/png' })
+  assert.equal(reads.length, 1)
+  assert.deepEqual(disposals, [{ deleteOwned: true }])
+  assert.equal(adapter.getSessionHost('summary-test'), undefined)
+})
+
+test('AGY compaction that overflows the replay budget is summarized by the fallback route', async () => {
+  const overflow = {
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: {
+        code: 'CONTEXT_WINDOW_EXCEEDED',
+        message: 'Antigravity CLI conversation replay is 154629 bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.',
+      },
+    },
+  }
+  const delegated = []
+  const disposals = []
+  const summary = [
+    { type: 'text-delta', text: '<compacted-summary>' },
+    { type: 'text-delta', text: 'work so far' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+  const makeAdapter = (config, { defaultSelection } = {}) => createAgyLlmAdapter(config, {
+    enableLiveProbe: false,
+    ctx: {
+      get: (key) => key === 'agentDefaultModel' && defaultSelection
+        ? { currentSelection: () => defaultSelection }
+        : undefined,
+      llm: {
+        async *stream(request) {
+          delegated.push(request)
+          yield* summary
+        },
+      },
+    },
+    createHost: () => ({
+      async *stream() {
+        yield overflow
+      },
+      async dispose(options) { disposals.push(options) },
+    }),
+  })
+  const request = {
+    sessionId: 'conv-overflow',
+    provider: 'antigravity-acp',
+    model: 'claude-opus-5-5',
+    purpose: 'compaction',
+    system: 'system prompt',
+    maxTokens: 4096,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'long history' }] }],
+  }
+  const collect = async (adapter, options = request) => {
+    const chunks = []
+    for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+    return chunks
+  }
+
+  // 1. Configured fallback route replaces the failed AGY summary, not the error.
+  const configured = makeAdapter({ compactor: { fallbackProvider: 'deepseek-official', fallbackModel: 'deepseek-flash' } })
+  const chunks = await collect(configured)
+  assert.deepEqual(chunks, summary)
+  assert.deepEqual(getCompactionFallbackRoute(chunks.at(-1)), { provider: 'deepseek-official', model: 'deepseek-flash' })
+  assert.equal(getCompactionFallbackRoute(summary.at(-1)), undefined, 'never annotate a shared provider chunk')
+  assert.equal(delegated.length, 1)
+  assert.equal(delegated[0].provider, 'deepseek-official')
+  assert.equal(delegated[0].model, 'deepseek-flash')
+  assert.equal(delegated[0].purpose, 'compaction')
+  assert.equal(delegated[0].sessionId, undefined, 'an auxiliary summary must not inherit the AGY session')
+  assert.equal(delegated[0].system, 'system prompt')
+  assert.equal(delegated[0].maxTokens, 4096)
+  assert.deepEqual(delegated[0].messages, request.messages)
+  assert.deepEqual(disposals, [{ deleteOwned: true }])
+  const legacy = overflow.reason.failure.message
+  overflow.reason.failure.message = 'AGY tool step is 48001 bytes, above the safe 48000-byte limit. Compact the retained history. No prompt was sent.'
+  assert.deepEqual(await collect(configured), [overflow])
+  assert.deepEqual(await collect(configured, { ...request, purpose: undefined }), [overflow])
+  overflow.reason.failure.message = legacy
+  overflow.reason.failure.code = 'AGY_STEP_TOO_LARGE'
+  assert.deepEqual(await collect(configured), [overflow])
+  overflow.reason.failure.code = 'CONTEXT_WINDOW_EXCEEDED'
+  assert.equal(delegated.length, 1)
+  await configured.disposeAll()
+
+  // 2. Unset falls back to the deployment default model, not to AGY.
+  delegated.length = 0
+  const auto = makeAdapter({}, { defaultSelection: { provider: 'deepseek-official', model: 'deepseek-flash' } })
+  assert.deepEqual(await collect(auto), summary)
+  assert.equal(delegated[0].provider, 'deepseek-official')
+  await auto.disposeAll()
+
+  // 3. A default that is still AGY changes nothing: the error surfaces as before.
+  delegated.length = 0
+  const sameRoute = makeAdapter({}, { defaultSelection: { provider: 'antigravity-acp', model: 'claude-opus-5-5' } })
+  assert.deepEqual(await collect(sameRoute), [overflow])
+  assert.equal(delegated.length, 0)
+  await sameRoute.disposeAll()
+
+  // 4. A broken fallback route must not hide the original overflow.
+  delegated.length = 0
+  const broken = createAgyLlmAdapter({ compactor: { fallbackProvider: 'missing', fallbackModel: 'missing' } }, {
+    enableLiveProbe: false,
+    ctx: {
+      get: () => undefined,
+      llm: { async *stream() { throw new Error('unknown provider: missing') } },
+    },
+    createHost: () => ({
+      async *stream() { yield overflow },
+      async dispose() {},
+    }),
+  })
+  assert.deepEqual(await collect(broken), [overflow])
+  await broken.disposeAll()
+
+  // 5. A normal turn is never rerouted; only compaction may borrow another route.
+  const sessionTurn = makeAdapter({ compactor: { fallbackProvider: 'deepseek-official', fallbackModel: 'deepseek-flash' } })
+  assert.deepEqual(await collect(sessionTurn, { ...request, purpose: undefined }), [overflow])
+  assert.equal(delegated.length, 0)
+  await sessionTurn.disposeAll()
+
+  // Disabling fallback blocks explicit and automatic routes without clearing either.
+  assert.equal(normalizeConfig({}).compactor.fallbackEnabled, true)
+  for (const pair of [{}, { fallbackProvider: 'other', fallbackModel: 'summary' }]) {
+    const config = normalizeConfig({ compactor: { ...pair, fallbackEnabled: false } })
+    assert.equal(config.compactor.fallbackEnabled, false)
+    assert.equal(config.compactor.fallbackModel, pair.fallbackModel ?? '')
+    const disabled = makeAdapter(config, { defaultSelection: { provider: 'default', model: 'digest' } })
+    assert.deepEqual(await collect(disabled), [overflow])
+    assert.equal(delegated.length, 0)
+    await disabled.disposeAll()
+  }
 })

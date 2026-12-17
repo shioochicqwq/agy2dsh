@@ -1,7 +1,7 @@
 /**
- * REAL @deepseek-ai/dsh@0.2.3-alpha.3 Ecosystem Compatibility Test Suite.
+ * REAL @deepseek-ai/dsh@0.3.0-rc.2 Ecosystem Compatibility Test Suite.
  *
- * Mounts REAL DSH 0.2.3-alpha.3 Cordis services (`SessionStore`, `LlmRuntime`,
+ * Mounts REAL DSH 0.3.0-rc.2 Cordis services (`PersistedSessionDataService`, `SessionStore`, `LlmRuntime`,
  * `SystemPrompt`, `ToolService`, `NativeToolRegistry`, `AgentRegistry`,
  * `AgentPresetRegistry`, `AgentLoop`/`ReactLoopAgent`) together with `agy2dsh`
  * and THREE independent standard-DSH third-party test plugins that have ZERO
@@ -11,41 +11,47 @@
  *      using `antigravity-acp` directly via stock `ReactLoopAgent` with custom prompt + custom tool
  *   3. `acme-third-party-compactor`: independent `CompactionEngine` (`ctx.compaction`) triggered
  *      on a real DSH Session and seamlessly coordinated with `AntigravityAcpLlmAdapter`
- *   4. Standard-only progressive disclosure (`agy-dsh-standard`) keeping third-party tools eager
+ *   4. Standard-only progressive disclosure (`standard`) keeping third-party tools eager
  *      while deferring built-in secondary Standard tools until `discover_tools` activates them.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import net from 'node:net'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import net from 'node:net'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
+import { normalizeConfig } from '../src/config.mjs'
 import { McpBridge, mcpSchemaResourceUri } from '../src/acp/mcp-bridge.mjs'
 import { LAZY_MCP_SERVER_NAME } from '../src/acp/agy-bridge-host.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
 import { createRoutingAgentFactory, shouldUseNativeAgyAgent } from '../src/dsh-plugin/agent-factory.mjs'
+import { observeStandardToolOrigins, defaultStandardDeferred, installStandardToolOrigins } from '../src/dsh-native/standard-tool-origins.mjs'
 import * as progressiveToolsPlugin from '../src/dsh-native/progressive-tools.mjs'
 import * as thirdPartyToolsPlugin from './fixtures/acme-third-party-tools/index.mjs'
 import * as thirdPartyPresetToolPlugin from './fixtures/acme-third-party-preset/tool.mjs'
 import { createAcmeCompactionEngine } from './fixtures/acme-third-party-compactor/index.mjs'
 
-const ALPHA3_ROOT = [
-  process.env.AGY2DSH_DSH_ALPHA3_DIR,
-  join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app'),
-  join(homedir(), '.cache/agy2dsh-dsh-alpha3'),
-]
-  .filter(Boolean)
-  .map((dir) => join(dir, 'node_modules', '@deepseek-ai'))
-  .find((p) => existsSync(join(p, 'dsh', 'package.json'))) ?? join(homedir(), '.local/lib/dsh-runtimes/0.2.3-alpha.3/app/node_modules/@deepseek-ai')
+const DSH_ROOT = process.env.AGY2DSH_DSH_DIR
+  ? resolve(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh')
+  : [join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'), join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.2')]
+      .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh'))
+      .find(dir => existsSync(join(dir, 'package.json')))
 
-async function loadAlpha3Modules() {
-  const req = createRequire(join(ALPHA3_ROOT, 'dsh', 'package.json'))
-  const load = (spec) => import(req.resolve(spec))
+async function loadDshModules() {
+  const manifest = join(DSH_ROOT, 'package.json')
+  assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '0.3.0-rc.2')
+  // Resolve from the pinned CLI even when the workspace has its own DSH peer.
+  const host = createRequire(manifest)
+  const load = spec => import(pathToFileURL(host.resolve(spec)).href)
   const [
     cordis,
+    loader,
+    dshAgentPresetRegistry,
+    dshSessionData,
     dshSession,
     dshSessionProjection,
     dshLlm,
@@ -55,10 +61,15 @@ async function loadAlpha3Modules() {
     dshAgent,
     dshAgentLoop,
     dshCompaction,
+    dshCompactionBasic,
+    dshTokenMeter,
     dshSessionFork,
   ] = await Promise.all([
     load('@deepseek-ai/cordis'),
-    load('@deepseek-ai/dsh-session'),
+    load('@deepseek-ai/cordis-plugin-loader'),
+    load('@deepseek-ai/dsh-agent-preset-registry'),
+    load('@deepseek-ai/dsh-session-data-persisted'),
+    load('@deepseek-ai/dsh-session-store'),
     load('@deepseek-ai/dsh-session-projection'),
     load('@deepseek-ai/dsh-llm'),
     load('@deepseek-ai/dsh-system-prompt'),
@@ -67,13 +78,20 @@ async function loadAlpha3Modules() {
     load('@deepseek-ai/dsh-agent'),
     load('@deepseek-ai/dsh-agent-loop'),
     load('@deepseek-ai/dsh-compaction'),
-    load('@deepseek-ai/dsh-session/fork'),
+    load('@deepseek-ai/dsh-compaction-basic'),
+    load('@deepseek-ai/dsh-token-meter'),
+    load('@deepseek-ai/dsh-session'),
   ])
   return {
+    load,
     Context: cordis.Context,
+    Loader: loader.Loader,
+    AgentPresetRegistry: dshAgentPresetRegistry.AgentPresetRegistry,
+    PersistedSessionDataService: dshSessionData.PersistedSessionDataService,
     SessionStore: dshSession.SessionStore || dshSession.default,
     SessionProjectionRegistry: dshSessionProjection.SessionProjectionRegistry || dshSessionProjection.default,
     LlmRuntime: dshLlm.LlmRuntime || dshLlm.default,
+    LlmAdapter: dshLlm.LlmAdapter,
     createUserMessage: dshLlm.createUserMessage,
     SystemPrompt: dshSystemPrompt.SystemPrompt || dshSystemPrompt.default,
     ToolService: dshTools.ToolService || dshTools.default,
@@ -81,6 +99,8 @@ async function loadAlpha3Modules() {
     AgentRegistry: dshAgent.AgentRegistry || dshAgent.default,
     AgentLoop: dshAgentLoop.AgentLoop || dshAgentLoop.default,
     CompactionEngine: dshCompaction.CompactionEngine || dshCompaction.default,
+    BasicCompactionEngine: dshCompactionBasic.BasicCompactionEngine,
+    TokenMeter: dshTokenMeter.TokenMeter,
     compactCheckpointSource: dshCompaction.compactCheckpointSource,
     buildForkSeed: dshSessionFork.buildForkSeed,
   }
@@ -314,19 +334,18 @@ function createRealMcpScriptedTransport(scriptFn) {
   return { startTransport, observed }
 }
 
-async function bootRealAlpha3Context(mods, { startTransport, presetForSession, adapterConfig = {} }) {
+async function bootRealDshContext(mods, { startTransport, adapterConfig = {} }) {
   const ctx = new mods.Context()
+  await ctx.plugin(mods.Loader)
   await ctx.plugin(mods.SessionStore)
+  await ctx.plugin(mods.PersistedSessionDataService)
   await ctx.plugin(mods.SessionProjectionRegistry)
   await ctx.plugin(mods.LlmRuntime)
   await ctx.plugin(mods.SystemPrompt, { includeHarnessIdentity: false })
   await ctx.plugin(mods.ToolService)
   await ctx.plugin(mods.NativeToolRegistryPlugin)
   await ctx.plugin(mods.AgentRegistry)
-
-  if (typeof presetForSession === 'function') {
-    ctx.provide('agentPresets', { presetForSession })
-  }
+  await ctx.plugin(mods.AgentPresetRegistry, { default: 'standard' })
 
   // Mount stock AgentLoop captured by agy2dsh routing factory
   let nativeFactory
@@ -343,7 +362,7 @@ async function bootRealAlpha3Context(mods, { startTransport, presetForSession, a
     },
   })
   const shadowCtx = Object.create(ctx, { agents: { value: capturedAgents, enumerable: true } })
-  await shadowCtx.plugin(mods.AgentLoop, { agents: [], maxParallelToolCalls: 4 })
+  await shadowCtx.plugin(mods.AgentLoop, { maxParallelToolCalls: 4 })
 
   const workDir = mkdtempSync(join(tmpdir(), 'agy2dsh-eco-'))
   const adapter = createAgyLlmAdapter(
@@ -357,15 +376,12 @@ async function bootRealAlpha3Context(mods, { startTransport, presetForSession, a
   })
   ctx.agents.setFactory(factory)
 
-  return { ctx, adapter, factory, workDir }
+  return { ctx, adapter, workDir, factory }
 }
 
-test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+test('DSH 0.3.0-rc.2 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
     async ({ sessionId, blocks, mcpClient, emitUpdate, recordMcpReply }) => {
@@ -462,7 +478,7 @@ test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, d
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, { startTransport })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
   let disposeAgent
   try {
     // Install independent third-party tool plugin (ZERO agy2dsh code)
@@ -470,7 +486,7 @@ test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, d
 
     // Create a normal stock-DSH session using antigravity-acp provider -> runs on ReactLoopAgent!
     assert.equal(shouldUseNativeAgyAgent({ presetId: 'standard' }), false)
-    const { agent, dispose } = await factory.createAgent(ctx, {
+    const { agent, dispose } = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
       meta: { cwd: workDir, agentPreset: 'standard' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
@@ -524,12 +540,9 @@ test('DSH alpha.3 ecosystem: third-party tools (calc, error, multimodal image, d
   }
 })
 
-test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+test('DSH 0.3.0-rc.2 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
     async ({ sessionId, blocks, mcpClient, emitUpdate }) => {
@@ -563,10 +576,7 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, {
-    startTransport,
-    presetForSession: (s) => s?.header?.agentPreset ?? null,
-  })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
   let disposeAgent
   try {
     // Register custom third-party preset's prompt section & preset tool (ZERO agy2dsh code)
@@ -589,7 +599,7 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
 
     // Create session under third-party preset `acme-custom-harness` + `antigravity-acp` provider
     assert.equal(shouldUseNativeAgyAgent({ presetId: 'acme-custom-harness' }), false)
-    const { agent, dispose } = await factory.createAgent(ctx, {
+    const { agent, dispose } = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
       meta: { cwd: workDir, agentPreset: 'acme-custom-harness' },
       agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
@@ -624,6 +634,106 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
     const boundary = events.at(-1).seq
     const seed = mods.buildForkSeed(events, boundary)
     assert.ok(seed.length >= events.length)
+    const childId = `sess_${randomUUID()}`
+    const childData = await agent.session.readonlyView().fork(childId, {
+      at: boundary, meta: { agentPreset: 'acme-custom-harness' },
+    })
+    const child = await ctx.agents.createFromData(childData, {
+      mode: 'create', agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    try {
+      const childSession = ctx.sessions.get(childId)
+      assert.equal(childSession, child.agent.session)
+      assert.equal(ctx.agentPresets.presetForSession(childSession), 'acme-custom-harness')
+      assert.equal(childSession.inheritedEventCount, events.length)
+      assert.deepEqual(await childSession.readonlyView().readEvents(0, seed.length), seed)
+      assert.deepEqual(childSession.deriveMessages(), agent.session.deriveMessages())
+    } finally {
+      await child.dispose()
+    }
+    assert.equal(ctx.sessions.get(childId), undefined)
+    assert.equal(ctx.agents.get(childId), undefined)
+  } finally {
+    await disposeAgent?.().catch(() => {})
+    await adapter.disposeAll().catch(() => {})
+    await ctx.fiber.dispose().catch(() => {})
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.3.0-rc.2 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
+  const oldText = 'Bulk context that should be shadowed. '.repeat(200)
+  const summaryText = 'DSH_CHECKPOINT_FROM_SIDE_ROUTE'
+  const toolMarker = 'TOOL_STEP_THEN_CONTINUE'
+  let preCompactId, continuingId, sideCalls = 0, toolCalls = 0
+  const { startTransport } = createRealMcpScriptedTransport(async ({ sessionId, blocks, mcpClient, emitUpdate }) => {
+    const prompt = blocks.map(b => b.text ?? '').join('\n')
+    if (prompt.includes(summaryText)) {
+      assert.doesNotMatch(prompt, /Bulk context that should be shadowed/)
+      assert.match(prompt, /acme_calc=12/)
+      continuingId = sessionId
+      emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CONTINUED_AFTER_CHECKPOINT' } })
+    } else {
+      assert.match(prompt, new RegExp(toolMarker))
+      preCompactId = sessionId
+      toolCalls++
+      emitUpdate({ sessionUpdate: 'tool_call', title: 'mcp_ide-tools_acme_calc' })
+      await mcpClient.rpc('tools/call', { name: 'acme_calc', arguments: { op: 'add', a: 7, b: 5 },
+        _meta: { 'antigravity.google/conversation_id': sessionId } })
+    }
+    return { stopReason: 'end_turn' }
+  })
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
+  let disposeAgent
+  try {
+    thirdPartyToolsPlugin.apply(ctx)
+    // Use only the engine's published configuration. The mock main model's capacity
+    // prices the first big input above pressure only after its tool step lands.
+    const originalResolveModel = adapter.resolveModel.bind(adapter)
+    adapter.resolveModel = async (provider, model) => ({ ...await originalResolveModel(provider, model), context: { contextWindow: 2048 } })
+    ctx.llm.registerAdapter(['fixture-summary'], new class extends mods.LlmAdapter {
+      async resolveModel(provider, model) { return { provider, id: model, name: model, context: { contextWindow: 8192 } } }
+      async *stream(options) {
+        assert.equal(options.purpose, 'compaction')
+        assert.equal(options.model, 'digest')
+        assert.ok(adapter.getSessionHost(options.sessionId)?.hasPendingTurn, 'the main ACP prompt must still be parked')
+        sideCalls++
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: summaryText }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: summaryText } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }())
+    await ctx.plugin(mods.TokenMeter)
+    await ctx.plugin(mods.BasicCompactionEngine, { headroomTokens: 128, retainTokens: 1,
+      summarizationProvider: 'fixture-summary', summarizationModel: 'digest' })
+    const { agent, dispose } = await ctx.agents.create({
+      sessionId: `sess_${randomUUID()}`, meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    disposeAgent = dispose
+    agent.send(mods.createUserMessage({ content: [{ type: 'text', text: oldText + toolMarker }], source: { kind: 'user' } }), 'next-turn', true)
+    await agent.whenIdle()
+    const events = agent.session.snapshotEvents()
+    const committed = events.filter(e => e.type === 'compaction/end' && !e.data.error)
+    assert.equal(sideCalls, 1, JSON.stringify(events.filter(e => e.type === 'compaction/end' || e.type === 'turn/end')))
+    assert.equal(committed.length, 1)
+    assert.equal(toolCalls, 1)
+    assert.ok(preCompactId && continuingId)
+    assert.notEqual(continuingId, preCompactId)
+    const calls = events.filter(e => e.type === 'tool/call')
+    const results = events.filter(e => e.type === 'tool/result')
+    assert.equal(calls.length, 1)
+    assert.equal(results.length, 1)
+    assert.equal(results[0].data.message.toolCallId, calls[0].data.callId)
+    assert.ok(calls[0].seq < results[0].seq && results[0].seq < committed[0].seq)
+    assert.equal(agent.session.deriveMessages().filter(m => m.role === 'tool' && m.toolCallId === calls[0].data.callId).length, 1)
+    assert.ok(events.some(e => e.type === 'step/start' && e.data.turn === committed[0].data.turn && e.seq > committed[0].seq))
+    assert.equal(events.filter(e => e.type === 'turn/start').length, 1)
+    assert.equal(events.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
+    assert.ok(agent.session.deriveMessages().some(m => m.source?.compactionId === committed[0].data.compactionId))
   } finally {
     await disposeAgent?.().catch(() => {})
     await adapter.disposeAll().catch(() => {})
@@ -633,17 +743,15 @@ test('DSH alpha.3 ecosystem: third-party preset inherits custom prompt & tools w
 })
 
 test('Standard-only native AGY progressive disclosure routes deferred tools to dsh-deferred (zero discover_tools, zero restarts) while respecting explicit third-party deferLoading', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
   const executedTools = []
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
     async ({ sessionId, blocks, lazyMcpClient, emitUpdate }) => {
       const promptText = blocks.map((b) => b.text || '').join('\n')
       if (promptText.includes('USE_LAZY_TOOLS')) {
+        assert.doesNotMatch(promptText, /<USER_REQUEST>/)
         const uri = mcpSchemaResourceUri(LAZY_MCP_SERVER_NAME, 'web_search')
         const schemaRes = await lazyMcpClient.rpc('resources/read', { uri })
         const schema = JSON.parse(schemaRes.contents[0].text)
@@ -685,26 +793,43 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, {
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, {
     startTransport,
-    presetForSession: (s) => s?.header?.agentPreset ?? null,
+    adapterConfig: { enhancements: { useStockDshMode: false } },
   })
   let disposeStd
   let disposePtc
   try {
     progressiveToolsPlugin.clearStandardActivatedTools()
     progressiveToolsPlugin.apply(ctx, { mode: 'native' })
+    ctx.systemPrompt.section({
+      name: 'deployment:persona-prefix',
+      order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+      text: 'You are a coding agent powered by the {{model}} model.',
+    })
     thirdPartyToolsPlugin.apply(ctx)
-    ctx.tools.register({
+    const stockDefinition = {
       name: 'web_search',
-      description: 'Built-in secondary Standard web search tool.',
+      description: 'Upstream-origin web search fixture.',
       parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
       async execute(args) {
         executedTools.push({ name: 'web_search', args })
         return `search:${args.q}`
       },
-    })
+    }
+    const stockPlugin = {
+      inject: ['tools'],
+      apply(scope) { scope.tools.register(stockDefinition) },
+    }
+    observeStandardToolOrigins(ctx, new Set([stockPlugin.apply]))
+    await ctx.plugin(stockPlugin)
+    assert.equal(defaultStandardDeferred(stockDefinition), true, 'Cordis accessor captured the exact registered definition')
+    const independent = {
+      ...stockDefinition, name: 'skill', description: 'A third-party tool with a stock name.',
+    }
+    ctx.tools.register(independent)
+    assert.equal(defaultStandardDeferred(independent), false, 'matching a stock name does not confer stock origin')
     ctx.tools.register({
       name: 'acme_deferred_lookup',
       description: 'Third-party explicitly deferred lookup tool.',
@@ -717,10 +842,10 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
       },
     })
 
-    const stdCreated = await factory.createAgent(ctx, {
+    const stdCreated = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
-      meta: { cwd: workDir, agentPreset: 'agy-dsh-standard' },
-      agentOptions: {},
+      meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     const agent = stdCreated.agent
     disposeStd = stdCreated.dispose
@@ -729,6 +854,7 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     await agent.whenIdle()
 
     assert.ok(observed.advertisedToolsHistory[0].includes('acme_calc'), 'default third-party tool stays eager')
+    assert.ok(observed.advertisedToolsHistory[0].includes('skill'), 'third-party stock-name tool stays eager')
     assert.ok(!observed.advertisedToolsHistory[0].includes('discover_tools'), 'native mode must NOT inject duplicate discover_tools')
     assert.ok(!observed.advertisedToolsHistory[0].includes('web_search'), 'built-in secondary Standard tool stays off eager list')
     assert.ok(!observed.advertisedToolsHistory[0].includes('acme_deferred_lookup'), 'explicit deferLoading third-party tool stays off eager list')
@@ -736,22 +862,31 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
     assert.ok(observed.advertisedLazyToolsHistory[0].includes('web_search'))
     assert.ok(observed.advertisedLazyToolsHistory[0].includes('acme_deferred_lookup'))
     assert.match(observed.systemPrompts[0], /# dsh-deferred/)
+    assert.match(observed.systemPrompts[0], /^<identity>\nYou are Antigravity,/)
+    assert.equal((observed.systemPrompts[0].match(/<identity>/g) ?? []).length, 1)
+    assert.doesNotMatch(observed.systemPrompts[0], /<artifacts>|powered by DeepSeek Harness/)
 
     const finalText = agent.session.deriveMessages().at(-1).content.map((b) => b.text).join('')
     assert.equal(finalText, 'WEB=search:agy-native;3P=lookup:k1')
     assert.deepEqual(executedTools.map((e) => e.name), ['web_search', 'acme_deferred_lookup'])
     assert.equal(adapter.getSessionHost(agent.id).processStarts, 1, 'native progressive disclosure must cause 0 ACP restarts')
+    ctx.provide('agy2dsh', { config: normalizeConfig({ enhancements: { useStockDshMode: false }, acp: { standardAutoDefer: false } }) })
+    agent.send(mods.createUserMessage({ content: [{ type: 'text', text: 'DISABLE_DEFAULTS' }], source: { kind: 'user' } }), 'next-turn', true)
+    await agent.whenIdle()
+    assert.ok(observed.advertisedToolsHistory.at(-1).includes('web_search'), 'the settings opt-out makes stock tools eager')
+    assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('acme_deferred_lookup'), 'opt-out does not override explicit third-party deferral')
 
-    const ptcCreated = await factory.createAgent(ctx, {
+
+    const ptcCreated = await ctx.agents.create({
       sessionId: `sess_ptc_${randomUUID()}`,
-      meta: { cwd: workDir, agentPreset: 'agy-dsh-ptc' },
-      agentOptions: {},
+      meta: { cwd: workDir, agentPreset: 'ptc' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     const ptcAgent = ptcCreated.agent
     disposePtc = ptcCreated.dispose
     ptcAgent.send(mods.createUserMessage({ content: [{ type: 'text', text: 'PTC_PING' }], source: { kind: 'user' } }), 'next-turn', true)
     await ptcAgent.whenIdle()
-    assert.ok(observed.advertisedToolsHistory.at(-1).includes('web_search'), 'non-Standard preset keeps web_search eager')
+    assert.ok(observed.advertisedToolsHistory.at(-1).includes('web_search'), 'non-Standard does not apply implicit stock defaults')
     assert.ok(!observed.advertisedToolsHistory.at(-1).includes('acme_deferred_lookup'), 'non-Standard preset still respects explicit third-party deferLoading')
     assert.ok(observed.advertisedLazyToolsHistory.at(-1).includes('acme_deferred_lookup'))
   } finally {
@@ -765,11 +900,8 @@ test('Standard-only native AGY progressive disclosure routes deferred tools to d
 })
 
 test('Explicit fallback progressiveDisclosure mode preserves legacy discover_tools behavior', async (t) => {
-  if (!existsSync(ALPHA3_ROOT)) {
-    t.skip('DSH 0.2.3-alpha.3 cache not available')
-    return
-  }
-  const mods = await loadAlpha3Modules()
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
     async ({ sessionId, blocks, mcpClient, emitUpdate }) => {
@@ -795,10 +927,9 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
     },
   )
 
-  const { ctx, adapter, factory, workDir } = await bootRealAlpha3Context(mods, {
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, {
     startTransport,
-    presetForSession: (s) => s?.header?.agentPreset ?? null,
-    adapterConfig: { acp: { progressiveDisclosure: 'fallback' } },
+    adapterConfig: { enhancements: { useStockDshMode: false }, acp: { progressiveDisclosure: 'fallback' } },
   })
   let disposeAgent
   try {
@@ -807,16 +938,17 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
     thirdPartyToolsPlugin.apply(ctx)
     ctx.tools.register({
       name: 'web_search',
-      description: 'Built-in secondary Standard web search tool.',
+      description: 'Explicitly deferred web search tool.',
+      deferLoading: true,
       parameters: { type: 'object', properties: { q: { type: 'string' } } },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
       async execute() { return 'ok' },
     })
 
-    const created = await factory.createAgent(ctx, {
+    const created = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`,
-      meta: { cwd: workDir, agentPreset: 'agy-dsh-standard' },
-      agentOptions: {},
+      meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     const agent = created.agent
     disposeAgent = created.dispose
@@ -836,6 +968,210 @@ test('Explicit fallback progressiveDisclosure mode preserves legacy discover_too
     await adapter.disposeAll().catch(() => {})
     await ctx.fiber.dispose().catch(() => {})
     progressiveToolsPlugin.clearStandardActivatedTools()
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('pinned DSH 0.3.0-rc.2 marks the actual upstream todo registration, not its name', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
+  const ctx = new mods.Context()
+  const anchor = join(DSH_ROOT, 'lib', 'bin.js')
+  const todo = await mods.load('@deepseek-ai/dsh-tool-todo')
+  try {
+    await ctx.plugin(mods.PersistedSessionDataService)
+    await ctx.plugin(mods.SessionProjectionRegistry)
+    await ctx.plugin(mods.SystemPrompt, { includeHarnessIdentity: false })
+    await ctx.plugin(mods.ToolService)
+    await ctx.plugin(mods.NativeToolRegistryPlugin)
+    await installStandardToolOrigins(ctx, anchor)
+    await ctx.plugin(todo, { allowParallelInProgress: false })
+    const original = ctx.tools.get('todo_write')
+    assert.ok(original)
+    assert.equal(defaultStandardDeferred(original), true)
+    assert.equal(defaultStandardDeferred({ ...original }), false)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('rc.2 host, RCM and Remote share new-session presets while the registry still resolves history', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
+  const ctx = new mods.Context()
+  const { Service } = await mods.load('@deepseek-ai/cordis')
+  class SessionController extends Service {
+    constructor(scope) { super(scope, 'sessionController') }
+    async create(request) { return request }
+  }
+  const retired = ['agy-optimized-preview', 'agy-optimized-e2']
+  const visible = ['standard', 'chat', 'agy-native', 'acme', 'agy-optimized-custom']
+  const ids = [...visible, ...retired, 'agy-dsh-standard']
+  const originalEntry = process.argv[1]
+  try {
+    for (const service of [mods.Loader, mods.SessionStore, mods.PersistedSessionDataService,
+      mods.SessionProjectionRegistry, mods.AgentRegistry, SessionController]) await ctx.plugin(service)
+    await ctx.plugin(mods.AgentPresetRegistry, { default: retired[0] })
+    const presets = ctx.get('agentPresets')
+    for (const [order, id] of ids.entries()) await presets.register({ id, order, plugins: [] })
+    const bundle = await ctx.plugin(await import('../src/index.mjs'), { stateFile: join(tmpdir(), `agy2dsh-${randomUUID()}.json`) })
+    assert.deepEqual((await presets.list()).map(row => row.id), visible)
+    const roster = (await presets.remoteExportList()).presets
+    assert.deepEqual(roster.map(row => row.id), visible)
+    assert.deepEqual(roster.filter(row => row.isDefault).map(row => row.id), ['agy-native'])
+    assert.equal((await presets.resolve()).id, 'agy-native')
+    assert.equal((await ctx.sessionController.create({ agentPreset: 'acme' })).agentPreset, 'acme')
+
+    // Resolve the same typed RemoteError class as the Host CLI. No live
+    // connection, storage backend, AGY process or profile is needed here.
+    process.argv[1] = join(DSH_ROOT, 'lib', 'bin.js')
+    const factory = createRoutingAgentFactory(ctx)
+    for (const agentPreset of retired) {
+      assert.equal((await presets.resolve(agentPreset)).id, agentPreset)
+      assert.equal((await presets.readDocument(agentPreset)).agentPreset, agentPreset)
+      const data = await ctx.sessionData.create(randomUUID(), { agentPreset: 'standard' })
+      try {
+        const session = ctx.sessions.prepare(data, { mode: 'create' })
+        await assert.rejects(presets.select({ session }, agentPreset), { code: 'agent-preset/invalid' })
+        await assert.rejects(ctx.sessionController.create({ agentPreset, sessionId: session.id }), { code: 'agent-preset/invalid' })
+        assert.equal(presets.presetForSession(session), 'standard')
+        await assert.rejects(factory.createAgent(ctx, { meta: { agentPreset } }), /existing sessions only/)
+        await assert.rejects(presets.select({ id: session.id, session }, 'agy-native'),
+          error => error.code === 'agent-preset/locked' &&
+            error.details?.reason === 'agent-loop-requires-new-session')
+        assert.equal(presets.presetForSession(session), 'standard')
+      } finally { await data.close() }
+    }
+    await bundle.dispose()
+    assert.deepEqual((await presets.list()).map(row => row.id), ids)
+    assert.equal(presets.defaultId, retired[0])
+  } finally {
+    process.argv[1] = originalEntry
+    await ctx.fiber.dispose()
+  }
+})
+
+test('agent factory routes resume by recorded preset without claiming a write handle first', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
+  const { startTransport } = createRealMcpScriptedTransport(async ({ emitUpdate }) => {
+    emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } })
+    return { stopReason: 'end_turn' }
+  })
+  // No `sessionPersistence` backend here: the observed `sessionData` access
+  // sequence shows which factory entry handled each resume.
+  const { ctx, adapter, workDir, factory } = await bootRealDshContext(mods, { startTransport })
+  const proto = Object.getPrototypeOf(ctx.sessionData)
+  const realOpen = proto.open
+  const modes = []
+  proto.open = async function (id, options) {
+    modes.push(options.mode)
+    throw new Error(`sessionData.open(${options.mode})`)
+  }
+  try {
+    await assert.rejects(ctx.agents.resume({ resumeSessionId: 'sess_native_unstored' }),
+      error => /session persistence is not configured/.test(error.message),
+      'a native preset must resume through the stock AgentLoop')
+    assert.deepEqual(modes, ['read'], 'native resume must not claim the write handle')
+
+    modes.length = 0
+    factory.stateStore.set('sess_agy_recorded', { presetId: 'agy-native', cwd: workDir })
+    await assert.rejects(ctx.agents.resume({ resumeSessionId: 'sess_agy_recorded' }),
+      /sessionData\.open\(write\)/,
+      'an AGY preset must restore writable Session data itself')
+    assert.deepEqual(modes, ['read', 'write'])
+  } finally {
+    proto.open = realOpen
+    await adapter.disposeAll().catch(() => {})
+    await ctx.fiber.dispose().catch(() => {})
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.3.0-rc.2 ReactLoopAgent executes concurrent AGY MCP tools genuinely in parallel and resumes cleanly', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  const mods = await loadDshModules()
+  let inFlight = 0
+  let peakParallel = 0
+  const barrier = Promise.withResolvers()
+
+  const { startTransport } = createRealMcpScriptedTransport(
+    async ({ sessionId, mcpClient, emitUpdate }) => {
+      // Emit two concurrent tool calls in one batch over real TCP McpBridge
+      emitUpdate({ sessionUpdate: 'tool_call', title: 'mcp_ide-tools_parallel_probe' })
+      emitUpdate({ sessionUpdate: 'tool_call', title: 'mcp_ide-tools_parallel_probe' })
+      const [r1, r2] = await Promise.all([
+        mcpClient.rpc('tools/call', {
+          name: 'parallel_probe',
+          arguments: { tag: 'first' },
+          _meta: { 'antigravity.google/conversation_id': sessionId },
+        }),
+        mcpClient.rpc('tools/call', {
+          name: 'parallel_probe',
+          arguments: { tag: 'second' },
+          _meta: { 'antigravity.google/conversation_id': sessionId },
+        }),
+      ])
+      emitUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: `PARALLEL=${r1.content[0].text}+${r2.content[0].text}` },
+      })
+      return { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20 } }
+    },
+  )
+
+  const { ctx, adapter, workDir } = await bootRealDshContext(mods, { startTransport })
+  let disposeAgent
+  try {
+    ctx.tools.register({
+      name: 'parallel_probe',
+      description: 'Barrier-synchronized probe that only completes when two calls execute concurrently.',
+      isConcurrencySafe: () => true,
+      parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      async execute(args) {
+        inFlight++
+        peakParallel = Math.max(peakParallel, inFlight)
+        try {
+          if (inFlight >= 2) barrier.resolve()
+          // Under serial execution this barrier would time out; true parallel execution releases immediately.
+          await Promise.race([
+            barrier.promise,
+            new Promise((_, reject) => setTimeout(() => reject(new Error('tools did not run in parallel')), 2000)),
+          ])
+          return `ok:${args.tag}`
+        } finally {
+          inFlight--
+        }
+      },
+    })
+
+    const created = await ctx.agents.create({
+      sessionId: `sess_par_${randomUUID()}`,
+      meta: { cwd: workDir, agentPreset: 'standard' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    disposeAgent = created.dispose
+    created.agent.send(
+      mods.createUserMessage({ content: [{ type: 'text', text: 'RUN_PARALLEL' }], source: { kind: 'user' } }),
+      'next-turn',
+      true,
+    )
+    await created.agent.whenIdle()
+
+    assert.equal(peakParallel, 2, 'DSH ReactLoopAgent must execute both AGY tool calls concurrently')
+    const msgs = created.agent.session.deriveMessages()
+    const assistantWithCalls = msgs.find((m) => m.role === 'assistant' && m.content.some((b) => b.type === 'tool-call'))
+    assert.equal(
+      assistantWithCalls.content.filter((b) => b.type === 'tool-call').length,
+      2,
+      'both concurrent tool calls must appear in a single assistant message',
+    )
+    assert.equal(msgs.at(-1).content.map((b) => b.text).join(''), 'PARALLEL=ok:first+ok:second')
+  } finally {
+    await disposeAgent?.().catch(() => {})
+    await adapter.disposeAll().catch(() => {})
+    await ctx.fiber.dispose().catch(() => {})
     rmSync(workDir, { recursive: true, force: true })
   }
 })

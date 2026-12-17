@@ -1,7 +1,7 @@
 /**
  * Standard-mode-ONLY progressive tool disclosure for DSH Native (`standard`).
  *
- * Applies ONLY to DSH Native `standard` mode (`agy-dsh-standard`) — NEVER to
+ * Applies ONLY to DSH Native `standard` mode — NEVER to
  * `ptc`, `minimal`, `cordis`, or any third-party DSH preset.
  *
  * Design rules:
@@ -76,7 +76,7 @@ export function isDeferredInMode(modeId, toolName, { onlyKnownBuiltins = false }
 }
 
 /**
- * Annotate a list of DSH 0.2.3-alpha.3 ToolSchema entries with `deferLoading: true`
+ * Annotate a list of DSH 0.3.0-rc.2 ToolSchema entries with `deferLoading: true`
  * for Standard mode progressive disclosure. Non-Standard modes pass through unchanged
  * (preserving any explicit `deferLoading: true` declared by the preset or third-party tool).
  */
@@ -88,7 +88,7 @@ export function applyProgressiveDisclosure(modeId, toolSchemas, activatedNames =
   }
   return toolSchemas.map((schema) => {
     const explicitDeferred = preserveExplicitDefer && schema.deferLoading === true
-    const modeDeferred = isDeferredInMode(modeId, schema.name, options)
+    const modeDeferred = options.defaultDefer !== false && isDeferredInMode(modeId, schema.name, options)
     const deferred = (explicitDeferred || modeDeferred) && !activatedNames.has(schema.name)
     if (deferred) {
       return { ...schema, deferLoading: true }
@@ -179,7 +179,7 @@ export function clearStandardActivatedTools(sessionId) {
 }
 
 /**
- * DSH 0.2.3-alpha.3 Cordis plugin mounted ONLY inside `agy-dsh-standard`.
+ * DSH 0.3.0-rc.2 Cordis plugin opt-in inside `standard`.
  *
  * Modes:
  *   - `mode: 'native'` (default): delegates progressive disclosure to Antigravity's
@@ -199,7 +199,7 @@ export function apply(ctx, config = {}) {
   const disposeTool = ctx.tools.register({
     name: 'discover_tools',
     description:
-      'Search and activate deferred built-in Standard-mode tools (such as subagent, workflow, schedule, goal, web, cordis, skill, or document tools) on demand.',
+      'Search and activate tools that explicitly opted into delayed loading.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -248,7 +248,7 @@ export function apply(ctx, config = {}) {
       const list = typeof ctx.tools.getAll === 'function' ? ctx.tools.getAll(scope) : []
       const matchedNames = []
       const matches = list
-        .filter((t) => isDeferredInMode('standard', t.name, { onlyKnownBuiltins: true }))
+        .filter((t) => t.deferLoading === true)
         .filter((t) => !q || t.name.toLowerCase().includes(q) || String(t.description ?? '').toLowerCase().includes(q))
         .map((t) => {
           matchedNames.push(t.name)

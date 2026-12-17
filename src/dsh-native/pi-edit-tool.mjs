@@ -6,7 +6,7 @@
  * - Pi schema: `{ path, edits: [{ oldText, newText }, ...] }`
  * - Legacy aliases are accepted by direct runtime callers only.
  *
- * Compatible with both DSH 0.2.3-alpha.2 (dsh-termux 0.2.3-alpha.2-termux.1) and 0.2.3-alpha.3 (841f76d3):
+ * DSH tool registration contract:
  * - Declares `inject = ['tools', 'fs', 'workingDirectory']`.
  * - Does NOT export `Config` (Cordis treats a `Config` export as a Standard Schema).
  * - Registers raw JSON Schema `parameters` + `output { schema, render }` via `ctx.tools.register()`.
@@ -27,7 +27,7 @@ import { applyEditsToNormalizedContent, applyReplacementsToOriginal, normalizeTo
 
 export const name = 'agy2dsh-pi-edit'
 
-// dsh 0.2.3-alpha.2+: services must be declared before use.
+// DSH services must be declared before use.
 export const inject = ['tools', 'fs', 'workingDirectory']
 
 export const DEFAULT_CONFIG = {
@@ -285,7 +285,9 @@ export function buildEditToolDefinition(ctx, cfg = DEFAULT_CONFIG) {
       render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
     },
     async execute(args, execCtx) {
-      const cwd = execCtx?.cwd ?? ctx?.workingDirectory?.current?.() ?? process.cwd()
+      const wd = typeof ctx?.get === 'function' ? ctx.get('workingDirectory') : ctx?.workingDirectory
+      const dshFs = typeof ctx?.get === 'function' ? ctx.get('fs') : ctx?.fs
+      const cwd = execCtx?.cwd ?? execCtx?.agent?.session?.header?.cwd ?? wd?.current?.() ?? process.cwd()
       const res = await executeEditFile({
         filePath: args.path ?? args.file_path,
         oldText: args.oldText,
@@ -296,7 +298,7 @@ export function buildEditToolDefinition(ctx, cfg = DEFAULT_CONFIG) {
         edits: args.edits,
         maxBatchSize,
         cwd,
-        dshFs: ctx?.fs,
+        dshFs,
         execCtx,
       })
       return `Successfully replaced ${res.operations_applied} block(s) in ${args.path ?? args.file_path}.`

@@ -12,7 +12,7 @@
  *     Legacy helpers (`DSH_NATIVE_TOOL_ROSTERS`, `buildDshNativePrompt`, etc.)
  *     are retained for backwards compatibility and standalone tests.
  */
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getDshNativeMode, parsePresetId } from '../harness-groups.mjs'
@@ -25,10 +25,15 @@ import {
   renderFrozenE2AgentMarkdown,
 } from '../e2/frozen-e2.mjs'
 
+import { OPTIMIZED_AGENT_NAME, renderOptimizedAgentMarkdown } from './optimized-preview.mjs'
+import { nodeRuntimeEnv } from '../node-runtime.mjs'
+import { windowsPwshEnv } from './windows-pwsh.mjs'
+import { resolveHostShell, withShellTool } from './host-shell.mjs'
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MCP_HOST_SCRIPT = join(HERE, 'mcp-host.mjs')
 
-/** Reference tool rosters matching upstream DSH 0.2.3-alpha.3 presets/*.patch.yml */
+/** Reference tool rosters matching upstream DSH 0.3.0-rc.2 presets/*.patch.yml */
 export const DSH_NATIVE_TOOL_ROSTERS = Object.freeze({
   standard: Object.freeze([
     'read', 'edit', 'write', 'read_image',
@@ -100,6 +105,8 @@ export function resolveHarnessAcpOverlay(presetId, {
   model = 'current',
   nodeBin = process.execPath,
   rawSystemPrompt,
+  optimizedIdentity = '',
+  shell = resolveHostShell(),
 } = {}) {
   const preset = parsePresetId(presetId)
   if (preset.group === 'agy-native') {
@@ -108,13 +115,18 @@ export function resolveHarnessAcpOverlay(presetId, {
 
   if (preset.group === 'agy-optimized') {
     const serverName = FROZEN_E2_MCP_SERVER
-    const tools = [...FROZEN_E2_MCP_TOOLS]
+    // The preview arm follows the host shell; the frozen E2 arm keeps its
+    // original bash-only condition and roster on every platform.
+    const mode = preset.frozenArm ? 'e2' : 'optimized'
+    const tools = [...(mode === 'optimized' ? withShellTool(FROZEN_E2_MCP_TOOLS, shell.dialect) : FROZEN_E2_MCP_TOOLS)]
     return {
       presetId: preset.presetId,
       group: preset.group,
       experimental: true,
-      agentName: FROZEN_E2_AGENT_NAME,
-      agentMarkdown: renderFrozenE2AgentMarkdown(),
+      agentName: preset.frozenArm ? FROZEN_E2_AGENT_NAME : OPTIMIZED_AGENT_NAME + (optimizedIdentity ? '-gemini' : ''),
+      agentMarkdown: preset.frozenArm
+        ? renderFrozenE2AgentMarkdown()
+        : renderOptimizedAgentMarkdown(optimizedIdentity, { shell: shell.dialect }),
       mcpServerName: serverName,
       mcpTools: tools,
       mcpToolEagerness: Object.fromEntries(tools.map((t) => [t, { eager: true }])),
@@ -122,9 +134,11 @@ export function resolveHarnessAcpOverlay(presetId, {
         {
           name: serverName,
           command: nodeBin,
-          args: [MCP_HOST_SCRIPT, '--mode', 'e2', '--workspace', cwd],
+          args: [MCP_HOST_SCRIPT, '--mode', mode, '--workspace', cwd],
           env: [
-            { name: 'AGY2DSH_MODE', value: 'e2' },
+            ...nodeRuntimeEnv(),
+            ...(mode === 'optimized' && shell.dialect === 'pwsh' ? windowsPwshEnv(shell) : []),
+            { name: 'AGY2DSH_MODE', value: mode },
             { name: 'AGY2DSH_WORKSPACE', value: cwd },
             { name: 'DSH_PERMISSION_MODE', value: permissionPreset },
             ...(dshHome ? [{ name: 'DSH_HOME', value: dshHome }] : []),
@@ -156,6 +170,7 @@ export function resolveHarnessAcpOverlay(presetId, {
         command: nodeBin,
         args: [MCP_HOST_SCRIPT, '--mode', `dsh-${modeId}`, '--workspace', cwd],
         env: [
+          ...nodeRuntimeEnv(),
           { name: 'AGY2DSH_MODE', value: `dsh-${modeId}` },
           { name: 'AGY2DSH_WORKSPACE', value: cwd },
           { name: 'DSH_PERMISSION_MODE', value: permissionPreset },
@@ -170,14 +185,34 @@ export function resolveHarnessAcpOverlay(presetId, {
  * Materialize an agent markdown at `<baseDir>/config/agents/<agentName>.md`
  * (matching real `agy 1.5.25` agent discovery).
  */
-export function materializeAgentBundle(overlay, { baseDir }) {
+export function materializeAgentBundle(overlay, { baseDir, sessionMcp = false }) {
   if (!overlay) return null
   const agentsDir = join(baseDir, 'config', 'agents')
-  mkdirSync(agentsDir, { recursive: true })
   const agentFile = join(agentsDir, `${overlay.agentName}.md`)
-  writeFileSync(agentFile, overlay.agentMarkdown, 'utf8')
+  // ACP already receives the workspace-scoped server in session/new. Publishing
+  // it globally would also expose this workspace's tools to other presets.
+  if (sessionMcp) {
+    mkdirSync(agentsDir, { recursive: true })
+    writeFileSync(agentFile, overlay.agentMarkdown, 'utf8')
+    return { agentFile }
+  }
+  const mcpConfigFile = join(baseDir, 'mcp_config.json')
+  let existing = { mcpServers: {} }
+  try {
+    existing = JSON.parse(readFileSync(mcpConfigFile, 'utf8').replace(/^\uFEFF/, ''))
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('AGY mcp_config.json is not valid JSON; refusing to overwrite it', { cause: error })
+    if (error?.code !== 'ENOENT') throw error
+  }
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing) ||
+      (existing.mcpServers !== undefined && (typeof existing.mcpServers !== 'object' ||
+        existing.mcpServers === null || Array.isArray(existing.mcpServers)))) {
+    throw new Error('AGY mcp_config.json has an unsupported shape; refusing to overwrite it')
+  }
   const mcpConfig = {
+    ...existing,
     mcpServers: {
+      ...existing.mcpServers,
       [overlay.mcpServerName]: {
         command: overlay.acpMcpServers[0].command,
         args: overlay.acpMcpServers[0].args,
@@ -188,7 +223,8 @@ export function materializeAgentBundle(overlay, { baseDir }) {
       },
     },
   }
-  const mcpConfigFile = join(baseDir, 'mcp_config.json')
+  mkdirSync(agentsDir, { recursive: true })
+  writeFileSync(agentFile, overlay.agentMarkdown, 'utf8')
   writeFileSync(mcpConfigFile, JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8')
   return { agentFile, mcpConfigFile }
 }

@@ -4,19 +4,11 @@ agy2dsh — Third-Party Notices and Attribution
 agy2dsh integrates and adapts verified modules from the following projects,
 preserving their original licenses and attribution:
 
-1. private dsh-mobile-remote snapshot (commit bb90e4d5cf39)
-   License: GNU Affero General Public License v3.0 (AGPL-3.0-only)
-   Reused files:
-     - src/acp/agy-acp.mjs              (from lib/agy-acp.js)
-     - src/acp/agy-sandbox.mjs          (from lib/agy-sandbox.js)
-     - src/acp/agy-protocol-adapter.mjs (from lib/agy-protocol-adapter.js)
-     - src/acp/agy-compactor.mjs        (from lib/agy-compactor.js)
-
-2. Oh My Pi (`can1357/oh-my-pi`) — Antigravity CLI ACP Provider ONLY
+1. Oh My Pi (`can1357/oh-my-pi`) — Antigravity CLI ACP Provider ONLY
    https://github.com/can1357/oh-my-pi/tree/0ccf0de6d7a5766a464e1987cb825b541eb26795/packages/ai/src/providers/antigravity-cli
    Commit: 0ccf0de6d7a5766a464e1987cb825b541eb26795
    License: MIT License, Copyright (c) 2025 Mario Zechner; Copyright (c) 2025-2026 Can Bölük; Copyright (c) 2026 Stencil Labs, Inc.
-   Adapted into pure Node 24 ESM for DSH 0.2.3-alpha.3 `LlmAdapter`:
+   Adapted into pure Node 24 ESM for DSH `LlmAdapter`:
      - src/acp/agy-binary.mjs           (adapted from packages/ai/src/providers/antigravity-cli/binary.ts)
      - src/acp/agy-auth.mjs             (read-only metadata inspection inspired by credentials.ts; never copies plaintext tokens)
      - src/acp/mcp-bridge.mjs           (adapted from packages/ai/src/providers/antigravity-cli/mcp-bridge.ts)
@@ -26,24 +18,13 @@ preserving their original licenses and attribution:
    Only the Antigravity CLI ACP provider bridge is referenced; NO Oh My Pi
    LSP, DAP, Advisor, Memory, Subagent, AST, hashline, or host features are ported.
 
-3. @deepseek-ai/dsh-compaction-basic (0.2.3-alpha.2 / 0.2.3-alpha.3)
-   License: MIT License, Copyright (c) 2026 DeepSeek
-   Reused verbatim inside src/acp/agy-compactor.mjs:
-     COMPACTION_INSTRUCTION, CHECKPOINT_PREAMBLE, SUMMARY_OPEN_TAG, SUMMARY_CLOSE_TAG.
-
-4. patlux/pi-antigravity-thin-client
+2. patlux/pi-antigravity-thin-client
    https://github.com/patlux/pi-antigravity-thin-client
    Commit: 5b5df0287d5e592c3e766bc4ece4efdd98dedaeb (src/stream/event-mapper.ts)
    License: MIT License
    Reused inside src/acp/agy-protocol-adapter.mjs (`createQuotaErrorFilter`).
 
-5. private Pareto snapshot (commit acf2edb)
-   License: MIT License
-   Reused files:
-     - src/dsh-native/pi-edit-tool.mjs (from src/batch-edit-tool.mjs)
-     - src/dsh-native/utils.mjs        (from src/utils.mjs)
-
-6. Pi coding agent (`earendil-works/pi`, formerly `badlogic/pi-mono`)
+3. Pi coding agent (`earendil-works/pi`, formerly `badlogic/pi-mono`)
    https://github.com/earendil-works/pi
    Commit: 41ceb4da736e18d7df8b5c0eef7479a23b2cd629 (matching core)
    License: MIT License, Copyright (c) 2026 Earendil Inc.
@@ -52,13 +33,9 @@ preserving their original licenses and attribution:
      - src/vendor/pi/LICENSE
      - src/vendor/pi/NOTICE.md
 
-7. Frozen Experimental E2 reference specification
-   Source: local experiment archive (not distributed): e2-host.yml, arm-bridge.mjs, run-trial.mjs, and a local compactor reference.
-
-8. Remote client & host relay interoperability targets (NOT bundled; unmodified upstream):
-   - ccch1mneyyy/dsh-Go (https://github.com/ccch1mneyyy/dsh-Go, v1.7.0, AGPL-3.0)
+4. Remote client & host relay interoperability targets (NOT bundled; unmodified upstream):
+   - ccch1mneyyy/dsh-Go (https://github.com/ccch1mneyyy/dsh-Go, v1.7.0)
    - liguobao/ds-harness-remote (https://github.com/liguobao/ds-harness-remote, 0.6.9, MIT)
 
-Because agy2dsh incorporates AGPL-3.0-licensed modules from a private dsh-mobile-remote snapshot,
-the combined agy2dsh distribution is licensed under AGPL-3.0-only (see LICENSE),
-while individual MIT-licensed modules retain their MIT notices above.
+agy2dsh is licensed under the MIT License (see LICENSE), and all bundled or
+adapted third-party modules above retain their respective MIT notices.

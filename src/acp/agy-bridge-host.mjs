@@ -1,5 +1,5 @@
 /**
- * Stateful Antigravity ACP bridge host driving DSH 0.2.3-alpha.3 `LlmAdapter.stream()`.
+ * Stateful Antigravity ACP bridge host driving DSH 0.3.0-rc.2 `LlmAdapter.stream()`.
  *
  * Adapted from Oh My Pi (`can1357/oh-my-pi` @ 0ccf0de6d7a5766a464e1987cb825b541eb26795,
  * `packages/ai/src/providers/antigravity-cli/host.ts`, MIT) for Node 24 and DSH's
@@ -18,10 +18,20 @@
  *     fork (`node:sqlite` checkpoint + `VACUUM INTO`), compaction reseed, and restart.
  */
 import { randomUUID } from 'node:crypto'
+import { AGY2DSH_VERSION } from '../version.mjs'
+import { withAgyIdentity } from '../dsh-native/agy-identity.mjs'
+import {
+  stripHarnessDevContext,
+  stripHarnessDevContextFromBlocks,
+  stripHarnessDevContextFromText,
+} from '../dsh-native/prompt-compat.mjs'
 import * as fs from 'node:fs/promises'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openAgyAcp } from './agy-acp.mjs'
+import { AgyApiError, currentAgyModel, finalApiError, trailingWarningIndex } from './agy-protocol-adapter.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
 import {
   defaultGeminiDir,
@@ -29,24 +39,46 @@ import {
   readBinaryVersion,
   resolveAgyBinary,
   supportsNativePerToolMcpEagerness,
+  verifyNativeCheckpointBinary,
 } from './agy-binary.mjs'
-import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-compactor.mjs'
+import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-pressure-hint.mjs'
+import { nodeRuntimeEnv } from '../node-runtime.mjs'
 import {
+  beforeSessionCreation,
   conversationStorePath,
   deleteConversation,
   forkConversation,
+  createImport,
   readConversationCheckpoint,
+  verifyImport,
 } from './conversation-store.mjs'
+import { collectConversations, retainReplayHistory } from './conversation-lifetime.mjs'
+import { checkStepBudget, prepareHistory, supportsImport } from './native-history.mjs'
+import { readNativeBoundary } from './native-sources.mjs'
+import { estimateContent } from '../dsh-plugin/retention.mjs'
+import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from '../dsh-plugin/model-catalog.mjs'
+import { makeAcceptedCheckpoint, matchesAcceptedCheckpoint } from '../dsh-plugin/native-checkpoint-policy.mjs'
+import { projectPrompt, promptText } from './prompt-projection.mjs'
+import { stepByteLimit } from './step-chunks.mjs'
 import { McpBridge, mcpSchemaResourceUri } from './mcp-bridge.mjs'
 import {
   describeToolArguments,
+  findToolName,
+  formatSpilledToolPreview,
   inputBlocks,
+  joinedMcpTextBytes,
   lateToolResultPrompt,
   ledgerEntries,
+  MCP_INLINE_TEXT_BYTES,
+  planCompactionHandoff,
   planTurn,
+  projectionBoundary,
+  isInputMessage,
   replayPrompt,
+  spillToolTextToFile,
   splitSystemAndConversation,
   stableStringify,
+  toAcpContentBlocks,
   toolResultDelivery,
   transcriptDigest,
   validateToolArgs,
@@ -79,13 +111,14 @@ const LIST_CHANGED_TIMEOUT_MS = 5_000
 const HOLD_LIMIT_MS = 165_000
 const CANCEL_TIMEOUT_MS = 5_000
 const IDLE_STOP_MS = 10 * 60_000
+const TOOL_BATCH_WINDOW_MS = 15
+const TOOL_BATCH_MAX_WAIT_MS = 200
 
 const MCP_TOOL_NAME_RE = /\bmcp_(?:dsh-tools|ide-tools)_(\S+)/
 const GENERIC_MCP_TOKEN_RE = /\bmcp_(\S+)/
 const LAZY_MCP_TOOL_TITLE_RE = /^MCP Tool (\S+)$/
 const RETRY_NOTICE_RE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/
 const FINAL_NOTICE_RE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/
-const TRAILING_WARNING_RE = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/
 const QUOTA_EXHAUSTED_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/
 const NOTICE_MARK_RE = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/
 const NOTICE_HEAD = 'API error (attempt '
@@ -346,8 +379,19 @@ function mayBecomeRetryNotice(line) {
 }
 
 export function classifyDshFailure(error, { geminiDir } = {}) {
+  if (error instanceof AgyApiError) return { code: error.code, status: error.status, message: error.message }
   const message = error instanceof Error ? error.message : String(error ?? 'Antigravity CLI error')
   const code = error?.dshCode || error?.code
+  if (code === 'AGY_STEP_TOO_LARGE') return { code, message, details: error.details }
+  if (code === 'AGY_PREFIX_TRIM' && message === code) {
+    return { code, message: 'AGY refused to drop the start of this request. The original history was retained.' }
+  }
+  if (code === 'AGY_UNVERIFIED_SERIALIZATION' && message === code) {
+    return { code, message: 'AGY could not verify the complete request. The original history was retained.' }
+  }
+  if (['AGY_STATE_CONFLICT', 'AGY_STATE_MIGRATION', 'AGY_PREFIX_TRIM', 'AGY_UNVERIFIED_SERIALIZATION'].includes(code)) {
+    return { code, message }
+  }
   if (code === 'RATE_LIMIT' || /rate limit|RESOURCE_EXHAUSTED|\b429\b/i.test(message)) {
     const isQuota = /quota reached|insufficient quota|quota exhausted/i.test(message)
     return {
@@ -363,7 +407,7 @@ export function classifyDshFailure(error, { geminiDir } = {}) {
       message: formatLoginGuidance({ geminiDir }),
     }
   }
-  if (/context.{0,20}(window|length).{0,20}(exceed|overflow)|replay is \d+ bytes, above/i.test(message)) {
+  if (code === 'CONTEXT_WINDOW_EXCEEDED' || /context.{0,20}(window|length).{0,20}(exceed|overflow)|replay is \d+ bytes, above/i.test(message)) {
     return { code: 'CONTEXT_WINDOW_EXCEEDED', message }
   }
   if (code === 'EMPTY_RESPONSE' || /without a usable response/i.test(message)) {
@@ -385,14 +429,13 @@ export function classifyDshFailure(error, { geminiDir } = {}) {
 export async function ensureBridgeAgentDefinition(geminiDir) {
   const root = geminiDir || defaultGeminiDir()
   const target = path.join(root, 'config', 'agents', `${BRIDGE_AGENT_NAME}.md`)
-  try {
-    const existing = await fs.readFile(target, 'utf8')
-    if (existing === BRIDGE_AGENT_MARKDOWN) return target
-  } catch {
-    /* create */
+  await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
+  try { await fs.writeFile(target, BRIDGE_AGENT_MARKDOWN, { flag: 'wx', mode: 0o600 }) } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    if ((await fs.readFile(target, 'utf8')).replaceAll('\r\n', '\n') !== BRIDGE_AGENT_MARKDOWN) {
+      throw Object.assign(new Error(`Existing AGY agent conflicts with the required tool-free bridge at ${target}`), { code: 'AGY_BRIDGE_CONFLICT' })
+    }
   }
-  await fs.mkdir(path.dirname(target), { recursive: true })
-  await fs.writeFile(target, BRIDGE_AGENT_MARKDOWN, 'utf8')
   return target
 }
 
@@ -414,6 +457,7 @@ export async function startDefaultBridgeTransport({
   executable,
   autoInstall = false,
   geminiDir,
+  appDataDir,
   cwd,
   tools = [],
   eagerTools,
@@ -422,11 +466,16 @@ export async function startDefaultBridgeTransport({
   mcpChannelMode = 'auto',
   turnTimeoutMs = 0,
   nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
+  nativeCheckpointCopy,
+  prepareWorker,
   signal,
   onCall,
   onUpdate,
 }) {
-  const bin = await resolveAgyBinary({ executable, autoInstall })
+  const runtime = !nativeCheckpointCopy && prepareWorker ? await prepareWorker(signal) : undefined
+  const bin = nativeCheckpointCopy
+    ? await verifyNativeCheckpointBinary(nativeCheckpointCopy, { executable, signal })
+    : runtime?.path ?? await resolveAgyBinary({ executable, autoInstall })
   signal?.throwIfAborted()
   const effectiveGeminiDir = geminiDir || defaultGeminiDir()
   await ensureBridgeAgentDefinition(effectiveGeminiDir)
@@ -436,7 +485,7 @@ export async function startDefaultBridgeTransport({
   const initialLazy = progressiveDisclosure === 'native' && Array.isArray(lazyTools) ? lazyTools : []
   const hasAnyTools = initialEager.length > 0 || initialLazy.length > 0
 
-  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin) : null
+  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin, { disableAutoUpdate: true }) : null
   const resolvedChannelMode =
     mcpChannelMode === 'unified'
       ? 'unified'
@@ -473,7 +522,7 @@ export async function startDefaultBridgeTransport({
   } else {
     const hasNc = Boolean(findOnPath('nc'))
     if (initialEager.length > 0 && !hasNc) {
-      throw new Error('Antigravity CLI < 1.5.26 needs `nc` (netcat) on PATH for its --ide-mcp-port tool bridge')
+      throw new Error('Antigravity dual mode needs `nc` (netcat) on PATH for its --ide-mcp-port tool bridge')
     }
     try {
       if (initialEager.length > 0 || (hasAnyTools && hasNc)) {
@@ -503,7 +552,7 @@ export async function startDefaultBridgeTransport({
           name: UNIFIED_MCP_SERVER_NAME,
           command: process.execPath,
           args: [MCP_STDIO_RELAY_SCRIPT, String(unifiedBridge.port)],
-          env: [],
+          env: nodeRuntimeEnv(),
         },
       ]
     : lazyBridge
@@ -512,7 +561,7 @@ export async function startDefaultBridgeTransport({
             name: LAZY_MCP_SERVER_NAME,
             command: process.execPath,
             args: [MCP_STDIO_RELAY_SCRIPT, String(lazyBridge.port)],
-            env: [],
+            env: nodeRuntimeEnv(),
           },
         ]
       : []
@@ -521,8 +570,10 @@ export async function startDefaultBridgeTransport({
   try {
     conn = openAgyAcp({
       executable: bin,
+      guardPrefix: Boolean(nativeCheckpointCopy || runtime?.interceptNativeAutoCheckpoint),
       cwd,
       geminiDir: effectiveGeminiDir,
+      ...(appDataDir && appDataDir !== DEFAULT_APP_DATA_DIR ? { appDataDir } : {}),
       agent: BRIDGE_AGENT_NAME,
       // Bridge agent has `tools: []` so AGY itself executes ZERO local tools;
       // all tools execute in DSH under DSH's own permission & approval policies.
@@ -533,7 +584,14 @@ export async function startDefaultBridgeTransport({
         ...(nativeAutoCompactOverride ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: nativeAutoCompactOverride } : {}),
       },
       onUpdate: (params) => onUpdate({ sessionId: params?.sessionId, update: params?.update }),
-      onRequest: () => ({ outcome: { outcome: 'cancelled' } }),
+      onRequest: (msg) => {
+        if (msg.method !== 'session/request_permission') return false
+        // ACP's callback is an acknowledgement that we already wrote a reply,
+        // not the reply itself. Native tools never run in this DSH bridge;
+        // their permissions must not be confused with the DSH MCP tools below.
+        conn.respond(msg.id, { outcome: { outcome: 'cancelled' } })
+        return true
+      },
     })
   } catch (err) {
     unifiedBridge?.close()
@@ -608,6 +666,7 @@ export async function startDefaultBridgeTransport({
   const exited = conn.finished.then((r) => r?.code ?? 0)
   return {
     connection,
+    requireImport: Boolean(prepareWorker || nativeCheckpointCopy),
     exited,
     close,
     pid: conn.pid,
@@ -699,6 +758,7 @@ class DshStepEmitter {
       const reportedTotal = Number(turnUsage.totalTokens ?? turnUsage.total_tokens ?? 0) || 0
       let inputTokens = rawInput
       if (
+        !turnUsage.preSplit &&
         cacheReadTokens > 0 &&
         rawInput >= cacheReadTokens &&
         reportedTotal > 0 &&
@@ -796,24 +856,34 @@ export class AgyBridgeHost {
   #appDataDir
   #options
   #ownedConversations = new Set()
+  #retained = new Set()
+  #stateRevision
+  #contextDirty = false
+  #exitFailed = false
   #exits = new Set()
   #process = undefined
   #conversation = undefined
   #ledger = undefined
   #pending = undefined
-  #queued = []
+  #collecting = undefined
+  #lateBatch = []
+  #deferredRebuild = false
   #step = undefined
   #turn = undefined
   #turns = new Set()
   #loading = undefined
   #idleStop = undefined
+  #spillDir = undefined
   #contextTokens = 0
   #contextWindow = undefined
+  #localMaxContextTokens = undefined
+  #localMaxByModel = new Map()
   #held = undefined
   #announced = new Map()
   #announcementWaiters = new Set()
   #processStarts = 0
   #listChangedRefreshes = 0
+  #checkpointFailures = new Set()
 
   constructor({
     geminiDir,
@@ -824,7 +894,17 @@ export class AgyBridgeHost {
     mcpChannelMode = 'auto',
     turnTimeoutMs = 0,
     nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
+    nativeCheckpointCopy,
+    interceptNativeAutoCheckpoint = false,
+    prepareWorker,
     onModelContextWindow,
+    onLocalMaxContextTokens,
+    resolveLocalMaxContextTokens,
+    onNativeCheckpoint,
+    onWarn,
+    stateStore,
+    onCheckpointError,
+    spillDir,
     startTransport,
     resolveImage,
     holdLimitMs = HOLD_LIMIT_MS,
@@ -832,8 +912,11 @@ export class AgyBridgeHost {
     announcementTimeoutMs = ANNOUNCEMENT_TIMEOUT_MS,
     startupTimeoutMs = STARTUP_TIMEOUT_MS,
     idleStopMs = IDLE_STOP_MS,
+    toolBatchWindowMs = TOOL_BATCH_WINDOW_MS,
+    toolBatchMaxWaitMs = TOOL_BATCH_MAX_WAIT_MS,
     schedule = scheduleTimer,
     readCheckpoint = readConversationCheckpoint,
+    readBoundary = readNativeBoundary,
     forkStore = forkConversation,
     deleteStore = deleteConversation,
   } = {}) {
@@ -846,7 +929,17 @@ export class AgyBridgeHost {
       mcpChannelMode: ['auto', 'unified', 'dual'].includes(mcpChannelMode) ? mcpChannelMode : 'auto',
       turnTimeoutMs: Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : 0,
       nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
+      nativeCheckpointCopy,
+      interceptNativeAutoCheckpoint: interceptNativeAutoCheckpoint === true,
+      prepareWorker,
+      stateStore,
       onModelContextWindow: typeof onModelContextWindow === 'function' ? onModelContextWindow : undefined,
+      onLocalMaxContextTokens: typeof onLocalMaxContextTokens === 'function' ? onLocalMaxContextTokens : undefined,
+      resolveLocalMaxContextTokens: typeof resolveLocalMaxContextTokens === 'function' ? resolveLocalMaxContextTokens : undefined,
+      onNativeCheckpoint: typeof onNativeCheckpoint === 'function' ? onNativeCheckpoint : undefined,
+      onWarn: typeof onWarn === 'function' ? onWarn : undefined,
+      onCheckpointError: typeof onCheckpointError === 'function' ? onCheckpointError : undefined,
+      spillDir: typeof spillDir === 'string' && spillDir.trim() ? spillDir.trim() : undefined,
       startTransport: startTransport ?? startDefaultBridgeTransport,
       resolveImage,
       holdLimitMs,
@@ -854,8 +947,11 @@ export class AgyBridgeHost {
       announcementTimeoutMs,
       startupTimeoutMs,
       idleStopMs,
+      toolBatchWindowMs: Number.isFinite(toolBatchWindowMs) && toolBatchWindowMs >= 0 ? toolBatchWindowMs : TOOL_BATCH_WINDOW_MS,
+      toolBatchMaxWaitMs: Number.isFinite(toolBatchMaxWaitMs) && toolBatchMaxWaitMs >= 0 ? toolBatchMaxWaitMs : TOOL_BATCH_MAX_WAIT_MS,
       schedule,
       readCheckpoint,
+      readBoundary,
       forkStore,
       deleteStore,
     }
@@ -869,7 +965,7 @@ export class AgyBridgeHost {
   }
 
   get hasPendingTurn() {
-    return this.#turn !== undefined || this.#pending !== undefined || this.#step !== undefined
+    return this.#turn !== undefined || this.#pending !== undefined || this.#collecting !== undefined || this.#step !== undefined
   }
 
   get processStarts() {
@@ -896,14 +992,188 @@ export class AgyBridgeHost {
     return this.#contextWindow
   }
 
+  get localMaxContextTokens() {
+    return this.#localMaxContextTokens
+  }
+
+  get spillDir() {
+    return this.#spillDir
+  }
+
+  #isGuarded() {
+    return Boolean(
+      this.#options.nativeCheckpointCopy ||
+      this.#options.interceptNativeAutoCheckpoint ||
+      this.#process?.guardPrefix,
+    )
+  }
+
+  #resolveLocalMax(modelId) {
+    const key = typeof modelId === 'string' && modelId ? modelId : undefined
+    if (key) {
+      const local = this.#localMaxByModel.get(key)
+      if (Number.isSafeInteger(local) && local > 0) return local
+      const fromCatalog = this.#options.resolveLocalMaxContextTokens?.(key)
+      if (Number.isSafeInteger(fromCatalog) && fromCatalog > 0) return fromCatalog
+      const fromStore = this.#options.stateStore?.getModelLocalMax?.(key)
+      if (Number.isSafeInteger(fromStore) && fromStore > 0) return fromStore
+      return defaultLocalMaxContextTokens(key)
+    }
+    return Number.isSafeInteger(this.#localMaxContextTokens) && this.#localMaxContextTokens > 0
+      ? this.#localMaxContextTokens
+      : undefined
+  }
+
+  async #resolveNativeCheckpointDecision(conversationId, boundary, modelId, step) {
+    if (typeof this.#options.onNativeCheckpoint !== 'function') return 'dsh-recompact'
+    try {
+      const decision = await this.#options.onNativeCheckpoint({
+        conversationId,
+        boundary,
+        model: modelId ?? this.#conversation?.model,
+        sessionId: step?.sessionId,
+        signal: step?.controller?.signal,
+      })
+      return decision === 'keep-agy' ? 'keep-agy' : 'dsh-recompact'
+    } catch {
+      return 'dsh-recompact'
+    }
+  }
+
+  #nativeCheckpointRecompactError() {
+    return Object.assign(
+      new Error('AGY native auto-checkpoint triggered; retrying with DSH compaction.'),
+      { dshCode: 'CONTEXT_WINDOW_EXCEEDED', code: 'AGY_NATIVE_CHECKPOINT_RECOMPACT' },
+    )
+  }
+
+  /**
+   * Record an individually completed DSH tool result while a parallel batch is
+   * still parked on DSH. If the 165s `holdLimitMs` fires before slower sibling
+   * tools finish, already-completed results are delivered immediately to AGY
+   * and only unfinished slow siblings are detached.
+   */
+  observeToolResult(toolMessage) {
+    if (!toolMessage || toolMessage.role !== 'tool') return false
+    const pending = this.#pending
+    if (!pending || pending.state !== 'parked') return false
+    const callId = String(toolMessage.toolCallId ?? toolMessage.source?.callId ?? '')
+    if (!callId) return false
+    const item = pending.byId.get(callId)
+    if (!item || item.settled || item.earlyResult) return false
+    item.earlyResult = toolMessage
+    return true
+  }
+
+  #ensureSpillDir() {
+    if (this.#spillDir) return this.#spillDir
+    this.#spillDir = this.#options.spillDir
+      ? this.#options.spillDir
+      : mkdtempSync(path.join(tmpdir(), 'dsh-spill-agy2dsh-'))
+    return this.#spillDir
+  }
+
+  async #spillLargeTextToolResult(toolMessage, blocks, allMessages, fallbackToolName) {
+    const callId = String(toolMessage.toolCallId ?? toolMessage.source?.callId ?? '')
+    const toolName = toolMessage.toolName || fallbackToolName || findToolName(allMessages, callId)
+    const isError = Boolean(toolMessage.isError)
+    const fullText = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    const dir = this.#ensureSpillDir()
+    const saved = await spillToolTextToFile({ dir, toolName, text: fullText })
+    const previewText = formatSpilledToolPreview({
+      text: fullText,
+      path: saved.path,
+      totalBytes: saved.totalBytes,
+      totalLines: saved.totalLines,
+      maxBytes: MCP_INLINE_TEXT_BYTES,
+    })
+    return {
+      mcp: { content: [{ type: 'text', text: previewText }], isError },
+      prompt: [],
+      spilled: saved,
+    }
+  }
+
+  #bridgeToolNamePrefix() {
+    return this.#process?.mcpChannelMode === 'dual'
+      ? 'mcp_ide-tools_'
+      : `mcp_${UNIFIED_MCP_SERVER_NAME}_`
+  }
+
+  #inspectBoundary(conversationId, modelId) {
+    if (!conversationId || typeof this.#options.readBoundary !== 'function') return undefined
+    try {
+      const boundary = this.#options.readBoundary({ ...this.#profile(), nativeId: conversationId })
+      if (Number.isSafeInteger(boundary?.maxContextTokens) && boundary.maxContextTokens > 0) {
+        this.#localMaxContextTokens = boundary.maxContextTokens
+        const targetModel = modelId ?? this.#conversation?.model
+        if (targetModel) this.#localMaxByModel.set(targetModel, boundary.maxContextTokens)
+        try {
+          this.#options.onLocalMaxContextTokens?.(targetModel, boundary.maxContextTokens)
+        } catch { /* ignore observer errors */ }
+      }
+      return boundary
+    } catch {
+      return undefined
+    }
+  }
+
+  #initialGeneration(conversationId, modelId) {
+    const boundary = this.#inspectBoundary(conversationId, modelId)
+    return Number.isSafeInteger(boundary?.generation) ? boundary.generation : -1
+  }
+
+  #resolveStepUsage(conversationId, { responseUsage, hadToolCalls = false, final = false } = {}) {
+    let boundary = this.#inspectBoundary(conversationId, this.#conversation?.model)
+    const prevGen = this.#conversation?.id === conversationId
+      ? (this.#conversation.lastGeneration ?? -1)
+      : -1
+    if (!boundary || !(Number.isSafeInteger(boundary.generation) && boundary.generation > prevGen && boundary.usage)) {
+      // Brief synchronous re-read in case SQLite WAL just flushed the completed generation.
+      const retryBoundary = this.#inspectBoundary(conversationId, this.#conversation?.model)
+      if (retryBoundary && Number.isSafeInteger(retryBoundary.generation) && retryBoundary.generation > prevGen && retryBoundary.usage) {
+        boundary = retryBoundary
+      }
+    }
+    if (boundary && Number.isSafeInteger(boundary.generation) && boundary.generation > prevGen && boundary.usage) {
+      if (this.#conversation?.id === conversationId) {
+        this.#conversation.lastGeneration = boundary.generation
+        this.#conversation.rebuilt = false
+        this.#conversation.estimatedContextTokens = boundary.usage.total
+      }
+      return {
+        boundary,
+        contextTokens: this.#contextTokens,
+        turnUsage: {
+          preSplit: true,
+          inputTokens: boundary.usage.input,
+          outputTokens: boundary.usage.output,
+          cachedReadTokens: boundary.usage.cacheRead,
+          totalTokens: boundary.usage.total,
+        },
+      }
+    }
+    // Prevent context usage from flickering to 0 right after a SQLite rebuild
+    // before AGY emits its first `usage_update` or flushes the new generation.
+    const fallbackContextTokens = this.#contextTokens > 0
+      ? this.#contextTokens
+      : (this.#conversation?.id === conversationId && this.#conversation.rebuilt
+          ? (this.#conversation.estimatedContextTokens ?? 0)
+          : 0)
+    if (final && responseUsage && (!hadToolCalls || !(fallbackContextTokens > 0))) {
+      return { boundary, contextTokens: fallbackContextTokens, turnUsage: responseUsage }
+    }
+    return { boundary, contextTokens: fallbackContextTokens, turnUsage: undefined }
+  }
+
   /** Stream one DSH `LlmAdapter.stream(options)` step as canonical `StreamChunk`s. */
-  stream(options, { cwd = process.cwd(), resolveImage } = {}) {
+  stream(options, { cwd = process.cwd(), resolveImage, handoff } = {}) {
     const queue = createAsyncQueue()
     const emitter = new DshStepEmitter(queue, {
       provider: options.provider,
       model: options.model,
     })
-    void this.#runStep(options, { cwd, resolveImage: resolveImage ?? this.#options.resolveImage }, emitter).catch(
+    void this.#runStep(options, { cwd, resolveImage: resolveImage ?? this.#options.resolveImage, handoff }, emitter).catch(
       (err) => {
         const aborted = Boolean(options?.signal?.aborted)
         const failure = classifyDshFailure(err, { geminiDir: this.#geminiDir })
@@ -913,22 +1183,35 @@ export class AgyBridgeHost {
     return queue
   }
 
-  async #runStep(options, { cwd, resolveImage }, emitter) {
+  async #runStep(options, { cwd, resolveImage, handoff }, emitter) {
     if (this.#step) {
       throw new Error('Antigravity CLI bridge is already running a request for this session')
     }
     this.#cancelIdleStop()
 
-    const { system, messages } = splitSystemAndConversation(options)
+    // Ignore restore plans even from older callers. A stored checkpoint does
+    // not prove that its effective serialized prefix matches this selection.
+    const selection = planCompactionHandoff(options)
+    const { system: composed, messages } = splitSystemAndConversation(selection ?? options)
+    // Unconditionally strip Web-only `@deepseek-ai/dsh-harness-dev-context` at the AGY request boundary.
+    const sanitizedSystem = stripHarnessDevContext(composed, { onWarn: this.#options.onWarn })
+    const system = withAgyIdentity(sanitizedSystem, {
+      provider: options.provider,
+      model: options.model,
+      enabled: !selection && options.agyIdentity === true,
+    })
     const step = {
       emitter,
       messages,
+      summaryOnly: !!selection,
+      assertCurrent: selection && handoff?.assertCurrent,
       done: deferred(),
       interrupted: deferred(),
       controller: new AbortController(),
       aborted: false,
     }
     this.#step = step
+    let beforeRetirement = true
 
     const onAbort = () => {
       step.aborted = true
@@ -939,6 +1222,18 @@ export class AgyBridgeHost {
     try {
       if (options.signal?.aborted) onAbort()
       step.controller.signal.throwIfAborted()
+      step.assertCurrent?.()
+      if (options.sessionId && !options.purpose && this.#options.stateStore) {
+        step.sessionId = options.sessionId
+        step.saved = this.#options.stateStore.get(step.sessionId)
+        const revision = step.saved?.revision ?? 0
+        this.#stateRevision ??= revision
+        if (this.#stateRevision !== revision) {
+          throw Object.assign(new Error('AGY session changed. Reopen the session before retrying.'), { code: 'AGY_STATE_CONFLICT' })
+        }
+        this.#contextDirty ||= step.saved?.bridgeContextDirty === true
+        retainReplayHistory(this.#options.stateStore, step.sessionId, messages, this.#profile(), this.#retained)
+      }
 
       const progressiveMode = this.#options.progressiveDisclosure
       const { eagerTools, lazyTools, allTools } = partitionMcpTools(options.tools, {
@@ -998,21 +1293,21 @@ export class AgyBridgeHost {
         }
       }
 
-      // AGY freezes its per-turn tool declarations when `session/prompt` starts.
-      // When a dynamic tool change happened during a parked tool call and we
-      // refreshed MCP in place via `list_changed`, detach the parked turn cleanly
-      // so the tool result starts a fresh `session/prompt` turn on the SAME PID
-      // with the refreshed tool declarations!
-      if (toolsRefreshedInPlace && !processMoves && this.#pending?.state === 'parked') {
-        const pending = this.#pending
-        this.#detach(pending)
-        if (pending.drain) await this.#setup(pending.drain)
-      }
-
       let effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
       let systemKey = effectiveSystem
 
-      let plan = planTurn(messages, this.#ledger)
+      // Dynamically observe local serializer budget from SQLite (never hardcode 256K/512K).
+      const liveBoundary = this.#conversation?.id
+        ? this.#inspectBoundary(this.#conversation.id, this.#conversation.model ?? options.model)
+        : undefined
+      if (this.#conversation && !this.#conversation.acceptedCheckpoint &&
+          step.saved?.bridgeAcceptedCheckpoint?.conversationId === this.#conversation.id) {
+        this.#conversation.acceptedCheckpoint = step.saved.bridgeAcceptedCheckpoint
+      }
+
+      let plan = selection?.plan ?? (this.#contextDirty ? { kind: 'fresh', replay: messages } : planTurn(messages, this.#ledger))
+      const resumeToolResults = (p) =>
+        p?.kind === 'resume' ? (Array.isArray(p.toolResults) ? p.toolResults : (p.toolResult ? [p.toolResult] : [])) : []
       const parkedTurnMoves =
         this.#pending?.state !== 'detached' &&
         this.#pending !== undefined &&
@@ -1021,15 +1316,202 @@ export class AgyBridgeHost {
           this.#conversation.model !== options.model ||
           this.#conversation.requestedEffort !== options.reasoningEffort)
 
+      const initialPlanResults = resumeToolResults(plan)
+      const pendingMatches = initialPlanResults.length === 0 || (
+        this.#pending !== undefined &&
+        this.#pending.items.length === initialPlanResults.length &&
+        initialPlanResults.every((r) => this.#pending.byId.has(String(r.toolCallId ?? r.source?.callId ?? '')))
+      )
+
       if (
         plan.kind === 'resume' &&
-        (!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
+        (!this.#conversation || parkedTurnMoves || !pendingMatches)
       ) {
         plan = planTurn(messages, undefined)
       }
 
+      if (!selection && plan.kind === 'resume' && liveBoundary?.classification === 'checkpoint' &&
+          !matchesAcceptedCheckpoint(this.#conversation?.acceptedCheckpoint, this.#conversation?.id, liveBoundary)) {
+        const decision = await this.#resolveNativeCheckpointDecision(this.#conversation.id, liveBoundary, options.model, step)
+        step.controller.signal.throwIfAborted()
+        if (decision === 'keep-agy') {
+          this.#conversation.nativeCompacted = false
+          this.#conversation.acceptedCheckpoint = makeAcceptedCheckpoint(this.#conversation.id, liveBoundary)
+          this.#saveState(step, null, this.#conversation.id, { acceptedCheckpoint: this.#conversation.acceptedCheckpoint })
+        } else {
+          this.#conversation.nativeCompacted = true
+          this.#conversation.acceptedCheckpoint = undefined
+          this.#ledger = undefined
+          this.#contextDirty = true
+          this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
+          await this.#setup(this.#abandonTurn())
+          await this.#setup(this.#unloadConversation())
+          throw this.#nativeCheckpointRecompactError()
+        }
+      }
+
+      const rawLocalMax = !selection ? this.#resolveLocalMax(options.model) : undefined
+      const localBudget = !selection ? applyOriginalHeadroom(rawLocalMax, this.#isGuarded()) : undefined
+      if (!selection && Number.isSafeInteger(localBudget) && localBudget > 0) {
+        const overheadTokens = liveBoundary?.overheadTokens ??
+          Math.ceil(((liveBoundary?.systemBytes ?? Buffer.byteLength(effectiveSystem, 'utf8')) + (liveBoundary?.toolBytes ?? 0)) / 4)
+        if (plan.kind === 'resume' && liveBoundary) {
+          const liveUsed = Math.max(liveBoundary.usage?.total ?? 0, liveBoundary.estimatedTokensUsed ?? 0)
+          const deltaTokens = estimateContent([...resumeToolResults(plan), ...plan.input])
+          if (liveBoundary.classification === 'unexpected' || liveUsed + deltaTokens >= localBudget) {
+            if (!(resumeToolResults(plan).length > 0 && this.#pending?.state === 'parked' && this.#lateBatch.length > 0)) {
+              plan = { kind: 'fresh', replay: messages }
+            } else {
+              this.#deferredRebuild = true
+            }
+          }
+        }
+        if (plan.kind === 'fresh') {
+          const freshEstimate = estimateContent(messages) + overheadTokens
+          if (freshEstimate >= localBudget) {
+            throw Object.assign(
+              new Error(`AGY local context budget (${localBudget} tokens) exceeded (~${freshEstimate} tokens); compact before retrying.`),
+              { code: 'AGY_PREFIX_TRIM' },
+            )
+          }
+        }
+      }
+
+      let replay, history, resumedInput, resultBlocksById, spilledDeliveryById
+      const filterOutboundBlocks = (blocks, role) => {
+        const cleaned = stripHarnessDevContextFromBlocks(blocks, { role, onWarn: this.#options.onWarn })
+        return cleaned.length > 0 ? cleaned : (blocks.length > 0 ? [{ type: 'text', text: '[Context omitted]' }] : blocks)
+      }
+      const prepare = async () => {
+        if (this.#process?.canImport && plan.kind === 'resume') {
+          // Never split a live MCP response into multiple executions. Import
+          // the complete parallel call/result batch and all but the last user
+          // part before dispatch, while the old parked batch can still be kept.
+          const results = resumeToolResults(plan)
+          const isDetachedResume = results.length > 0 && this.#pending?.state === 'detached'
+          const deliveredIds = isDetachedResume ? this.#pending?.deliveredIds : undefined
+          resultBlocksById = new Map()
+          spilledDeliveryById = new Map()
+          let anyNeedsSqlite = this.#deferredRebuild
+          for (const result of results) {
+            const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+            const blocks = await this.#setup(toAcpContentBlocks(result.content, resolveImage))
+            resultBlocksById.set(callId, blocks)
+            if (deliveredIds?.has(callId)) continue
+            const hasImages = blocks.some((b) => b.type === 'image')
+            if (hasImages) {
+              // Multimodal image tool results stay on SQLite history import.
+              anyNeedsSqlite = true
+              continue
+            }
+            const joinedBytes = joinedMcpTextBytes(blocks)
+            if (joinedBytes > MCP_INLINE_TEXT_BYTES && !isDetachedResume) {
+              // Oversized text-only results (>10 KiB verified AGY ceiling) spill
+              // to a DSH-readable private temp file and return a <=10 KiB inline
+              // head preview + read/grep locator on the HOT ACP session (0 rebuild!).
+              try {
+                const spilled = await this.#setup(this.#spillLargeTextToolResult(result, blocks, messages))
+                spilledDeliveryById.set(callId, spilled)
+              } catch (err) {
+                this.#options.onWarn?.(`agy2dsh: failed to spill large tool result (${err?.message ?? err}); falling back to SQLite history rebuild`)
+                anyNeedsSqlite = true
+              }
+            }
+          }
+          const tail = await this.#setup(Promise.all(plan.input.map(async m =>
+            projectPrompt(filterOutboundBlocks(await toAcpContentBlocks(m.content, resolveImage), m.role), m.id, 0, m.role))))
+          const budget = stepByteLimit('user')
+          // A detached result may arrive with a larger envelope than a live
+          // reply. Use the actual envelope rather than a guessed allowance.
+          const late = []
+          if (!anyNeedsSqlite && isDetachedResume) {
+            for (const result of results) {
+              const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+              if (deliveredIds?.has(callId)) continue
+              late.push(...(await lateToolResultPrompt(result, { allMessages: messages, resultBlocks: resultBlocksById.get(callId) })))
+            }
+          }
+          const prompts = tail.map(item => item.prompt)
+          const needsRebuild = anyNeedsSqlite || plan.input.length > 1 ||
+            Boolean(tail[0]?.promptParts) || Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget
+          if (needsRebuild) {
+            if (results.length > 0 && this.#pending?.state === 'parked' && this.#lateBatch.length > 0) {
+              // Never silently drop late concurrent sibling tool calls on rebuild:
+              // deliver #lateBatch to DSH first, then rebuild SQLite once settled.
+              this.#deferredRebuild = true
+              resumedInput = []
+              plan = { ...plan, deferRebuildForLateBatch: true }
+            } else {
+              this.#deferredRebuild = false
+              plan = { kind: 'fresh', replay: messages }
+            }
+          } else resumedInput = prompts
+        }
+        if (selection && !this.#process?.canImport) {
+          throw new Error('AGY compaction requires a worker supporting independent SQLite history import')
+        }
+        if (!this.#process?.canImport) {
+          const items = plan.kind === 'resume' ? [...resumeToolResults(plan), ...plan.input] : plan.replay
+          for (const msg of items) {
+            const body = typeof msg.content === 'string' ? msg.content : (msg.content ?? []).map(b =>
+              b?.type === 'tool-call' ? b.arguments : b?.text ?? '').join('')
+            checkStepBudget(msg.role, body, { messageId: msg.id, reason: 'unsupported-worker' })
+          }
+        }
+        if (plan.kind === 'resume') return
+        if (!this.#process?.canImport) {
+          replay = filterOutboundBlocks(
+            await this.#setup(replayPrompt(plan.replay, { allMessages: messages, resolveImage })),
+            'user',
+          )
+          return
+        }
+        // A checkpoint before a tool result or a foreign provider's reply
+        // cannot be resumed by sending that suffix as a new user message.
+        if (plan.kind === 'restore' && (plan.replay.length !== 1 || !isInputMessage(plan.replay[0]))) {
+          plan = { kind: 'fresh', replay: messages }
+        }
+        // A custom summarizer may put its instructions in the system and
+        // select through a final assistant or tool message. Keep that message
+        // in history instead of dispatching it as an instruction to act.
+        let split = selection && !isInputMessage(plan.replay.at(-1))
+          ? { history: plan.replay, input: [{ role: 'user', content: 'Summarize the selected history following the supplied instructions. Do not execute tools.' }] }
+          : projectionBoundary(plan.replay)
+        const input = split.input[0]
+        const inputContentBlocks = filterOutboundBlocks(
+          await this.#setup(toAcpContentBlocks(input.content, resolveImage)),
+          input.role,
+        )
+        const projection = projectPrompt(inputContentBlocks, input.id, 0, input.role)
+        if (projection.promptParts && plan.kind === 'restore') {
+          // A checkpoint fork is a completed conversation. Never append an
+          // ungenerated prefix to it. Rebuild from the authoritative surface.
+          plan = { kind: 'fresh', replay: messages }
+          split = projectionBoundary(messages)
+        }
+        if (split.history.length || projection.promptParts) {
+          history = await this.#setup(prepareHistory(split.history, resolveImage, {
+            promptParts: projection.promptParts, promptRole: input.role, promptMessage: input,
+            toolNamePrefix: this.#bridgeToolNamePrefix(),
+            filterText: (text, role) => stripHarnessDevContextFromText(text, { role, onWarn: this.#options.onWarn }),
+          }))
+        }
+        replay = projection.prompt
+        checkStepBudget('user', promptText(replay))
+      }
+      // Preserve an already parked ACP handoff if validation fails. A new
+      // process advertises its exact storage capability during initialize.
+      const previousProcess = this.#process
+      if (previousProcess) await prepare()
+      step.controller.signal.throwIfAborted()
+      beforeRetirement = false
       if (plan.kind !== 'resume') {
         await this.#setup(this.#abandonTurn())
+      } else if (toolsRefreshedInPlace && !processMoves && this.#pending?.state === 'parked') {
+        // AGY freezes tools per prompt; refresh on a new prompt on this PID.
+        const pending = this.#pending
+        this.#detach(pending)
+        if (pending.drain) await this.#setup(pending.drain)
       }
 
       if (!this.#process || processMoves) {
@@ -1042,6 +1524,10 @@ export class AgyBridgeHost {
         effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
         systemKey = effectiveSystem
       }
+      if (!previousProcess || previousProcess.canImport !== this.#process.canImport) {
+        history = undefined
+        await prepare()
+      }
 
       let loadId
       if (plan.kind === 'resume') {
@@ -1052,22 +1538,27 @@ export class AgyBridgeHost {
         }
       } else if (plan.kind === 'restore') {
         let forkId
+        let release
+        const fresh = beforeSessionCreation(this.#profile())
         try {
+          release = this.#options.stateStore?.lease?.({ ...this.#profile(), nativeId: plan.conversationId, kind: 'fork' })
           forkId = this.#options.forkStore(
             this.#geminiDir,
             plan.conversationId,
             plan.checkpoint,
             plan.digest,
             this.#appDataDir,
+            ...(this.#process.canImport ? [{ cwd, agent: BRIDGE_AGENT_NAME }] : []),
           )
         } catch {
           /* checkpoint unavailable or stale; fall back to clean transcript replay */
-        }
-        if (forkId) {
-          this.#ownedConversations.add(forkId)
+        } finally { release?.() }
+        if (forkId && forkId !== plan.conversationId) {
+          this.#trackConversation(forkId, fresh(forkId))
           loadId = forkId
         } else {
           plan = { kind: 'fresh', replay: [...messages] }
+          await prepare()
         }
       }
 
@@ -1078,57 +1569,168 @@ export class AgyBridgeHost {
           if (step.controller.signal.aborted) throw err
           this.#stopProcess()
           await this.#startProcess({ eagerTools, lazyTools, allTools, eagerKey, lazyKey, toolsKey }, cwd, step)
+          effectiveSystem = buildEffectiveSystem(this.#process.lazyServerName ?? LAZY_MCP_SERVER_NAME)
+          systemKey = effectiveSystem
           plan = { kind: 'fresh', replay: [...messages] }
+          await prepare()
         }
       }
 
-      const replay =
-        plan.kind === 'resume'
-          ? undefined
-          : await replayPrompt(plan.replay, { allMessages: messages, resolveImage })
-
-      if (plan.kind === 'fresh') {
-        await this.#setup(this.#unloadConversation())
-        const proc = this.#requireProcess()
+      if (plan.kind === 'fresh' && history) {
+        const context = { geminiDir: this.#geminiDir, appDataDir: this.#appDataDir, cwd,
+          binding: { provider: options.provider, model: options.model, effort: options.reasoningEffort, systemKey, toolsKey } }
+        const saved = !this.#contextDirty && step.saved?.bridgeImport
+        let receipt
+        if (saved?.digest === history.digest) {
+          try { receipt = verifyImport(context, saved, history.digest, history.projectionDigest) } catch { /* reproject from DSH */ }
+        }
+        const agy = this.#requireProcess()
         const meta = systemMeta(effectiveSystem)
-        const created = await this.#setup(
-          proc.connection.newSession({
-            cwd,
-            mcpServers: proc.sessionMcpServers ?? [],
-            ...(meta ? { _meta: meta } : {}),
-          }),
-        )
+        receipt ??= await this.#setup(createImport({ ...context, agent: BRIDGE_AGENT_NAME }, history, {
+          create: () => agy.connection.newSession({ cwd, mcpServers: agy.sessionMcpServers, ...(meta ? { _meta: meta } : {}) }),
+          close: sessionId => agy.connection.closeSession({ sessionId }), currentId: this.#conversation?.id, signal: step.controller.signal,
+          track: this.#options.stateStore?.lease ? id => this.#trackConversation(id, true, agy) : undefined,
+          release: this.#options.stateStore?.lease ? id => this.#releaseConversation(agy, id) : undefined,
+        }))
+        const id = receipt.conversationId
+        this.#trackConversation(id, id !== saved?.conversationId, agy)
+        const previous = this.#conversation
+        try {
+          const candidate = await this.#setup(this.#loadConversation(id, effectiveSystem, systemKey, cwd, true))
+          await this.#setup(this.#configure(options.model, options.reasoningEffort, candidate))
+          step.controller.signal.throwIfAborted()
+          // A restart can reuse only the exact zero-generation fingerprint.
+          this.#saveState(step, receipt, undefined, { acceptedCheckpoint: null })
+          step.controller.signal.throwIfAborted()
+          await this.#setup(this.#unloadConversation())
+          const prevUsed = this.#contextTokens
+          const estimated = estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
+          candidate.rebuilt = true
+          candidate.estimatedContextTokens = Math.max(estimated, prevUsed > 0 ? prevUsed : 0)
+          this.#conversation = candidate
+          this.#contextTokens = 0
+          this.#deferredRebuild = false
+        } catch (error) {
+          this.#conversation = previous
+          try {
+            await this.#requireProcess().connection.closeSession({ sessionId: id })
+            if (!this.#options.stateStore && saved?.conversationId !== id) {
+              await this.#options.deleteStore(this.#geminiDir, id, this.#appDataDir)
+              this.#ownedConversations.delete(id)
+            }
+          } catch { /* never delete a candidate still open in AGY */ }
+          throw error
+        }
+      } else if (plan.kind === 'fresh') {
+        const proc = this.#requireProcess()
+        const previous = this.#conversation
+        const meta = systemMeta(effectiveSystem)
+        const fresh = beforeSessionCreation(this.#profile())
+        // setup may reject on cancellation before session/new resolves. Always
+        // account for a late session ID against the worker that created it.
+        const create = async () => {
+          const result = await proc.connection.newSession({ cwd, mcpServers: proc.sessionMcpServers ?? [],
+            ...(meta ? { _meta: meta } : {}) })
+          const id = result?.sessionId
+          if (!id || id === previous?.id) throw new Error('Antigravity CLI session/new returned no distinct sessionId')
+          this.#trackConversation(id, fresh(id), proc)
+          return result
+        }
+        const created = await this.#setup(create())
         const sid = created?.sessionId
-        if (!sid) throw new Error('Antigravity CLI session/new returned no sessionId')
-        this.#ownedConversations.add(sid)
-        this.#conversation = {
+        const candidate = {
           id: sid,
           systemKey,
           loaded: true,
           agyModels: modelValuesFromConfig(created.configOptions),
           defaultEffort: thoughtLevelFromConfig(created.configOptions),
         }
+        try {
+          await this.#setup(this.#configure(options.model, options.reasoningEffort, candidate))
+          step.controller.signal.throwIfAborted()
+        } catch (err) {
+          // No prompt has been sent to this candidate. Keep the old ID and
+          // leave durable stores alone; never retry with the uncompressed prompt.
+          try { await this.#setup(proc.connection.closeSession({ sessionId: sid })) } catch { /* process teardown */ }
+          throw err
+        }
+        await this.#setup(this.#unloadConversation())
+        candidate.lastGeneration = this.#initialGeneration(sid, options.model)
+        if (previous) {
+          candidate.rebuilt = true
+          candidate.estimatedContextTokens = estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
+        }
+        this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
+        this.#conversation = candidate
         this.#contextTokens = 0
+        this.#deferredRebuild = false
+      } else {
+        await this.#setup(this.#configure(options.model, options.reasoningEffort))
       }
-
-      await this.#setup(this.#configure(options.model, options.reasoningEffort))
       step.controller.signal.throwIfAborted()
 
       if (plan.kind === 'resume') {
         const pending = this.#pending
         if (pending?.drain) await this.#setup(pending.drain)
-        if (plan.toolResult && pending?.state === 'detached') {
+        const results = resumeToolResults(plan)
+        const detached = results.length > 0 && pending?.state === 'detached'
+        pending?.expiry.cancel()
+        if (plan.deferRebuildForLateBatch) {
+          step.controller.signal.throwIfAborted()
+          if (this.#pending !== pending || !pending || pending.state !== 'parked') {
+            throw new Error('Antigravity CLI tool continuation was interrupted')
+          }
+          const released = this.#releasePending()
+          for (const result of results) {
+            const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+            const item = released?.byId.get(callId)
+            if (item && !item.settled) {
+              item.settled = true
+              item.settle({
+                content: [{ type: 'text', text: '[Tool result deferred to SQLite history rebuild after parallel batch completes]' }],
+                isError: Boolean(result.isError),
+              })
+            }
+          }
+          const lateItems = this.#lateBatch.splice(0)
+          if (lateItems.length > 0) this.#parkBatch(lateItems, step)
+          await step.done.promise
+          return
+        }
+        const deliveredIds = detached ? pending?.deliveredIds : undefined
+        const effectiveResults = deliveredIds?.size
+          ? results.filter((r) => !deliveredIds.has(String(r.toolCallId ?? r.source?.callId ?? '')))
+          : results
+        // Image resolution may outlive cancellation. Race only the read, never
+        // the side effect that dispatches the continuation or settles MCP.
+        const deliveries = effectiveResults.length > 0
+          ? await Promise.race([
+              Promise.all(effectiveResults.map(async (result) => {
+                const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+                if (!detached && spilledDeliveryById?.has(callId)) {
+                  return { callId, payload: spilledDeliveryById.get(callId) }
+                }
+                const resultOptions = { allMessages: messages, resolveImage, resultBlocks: resultBlocksById?.get(callId) }
+                const payload = detached
+                  ? await lateToolResultPrompt(result, resultOptions)
+                  : await toolResultDelivery(result, resultOptions)
+                return { callId, payload }
+              })),
+              step.interrupted.promise,
+            ])
+          : []
+        const tailBlocks = resumedInput ?? await Promise.race([
+          Promise.all(plan.input.map(async m => filterOutboundBlocks(await inputBlocks(m, resolveImage), m.role))), step.interrupted.promise,
+        ])
+        step.controller.signal.throwIfAborted()
+        if (detached) {
           this.#releasePending()
-          const late = await lateToolResultPrompt(plan.toolResult, { allMessages: messages, resolveImage })
-          const tailBlocks = (await Promise.all(plan.input.map((m) => inputBlocks(m, resolveImage)))).flat()
-          this.#prompt([...late, ...tailBlocks])
+          const outbound = [...deliveries.flatMap((d) => d.payload), ...tailBlocks.flat()]
+          this.#prompt(outbound.length > 0
+            ? outbound
+            : [{ type: 'text', text: 'Continue the current task from the completed tool results. Do not repeat completed calls.' }])
         } else {
-          pending?.expiry.cancel()
-          const delivery = plan.toolResult
-            ? await toolResultDelivery(plan.toolResult, { allMessages: messages, resolveImage })
-            : undefined
-          const tailBlocks = (await Promise.all(plan.input.map((m) => inputBlocks(m, resolveImage)))).flat()
-          const steer = [...(delivery?.prompt ?? []), ...tailBlocks]
+          const steer = [...deliveries.flatMap((d) => d.payload.prompt ?? []), ...tailBlocks.flat()]
           if (steer.length > 0) {
             const previous = this.#turn
             this.#prompt(steer)
@@ -1144,30 +1746,106 @@ export class AgyBridgeHost {
             }
           }
           if (pending?.drain) await this.#setup(pending.drain)
-          if (delivery) {
+          if (deliveries.length > 0) {
             if (this.#pending !== pending || !pending || pending.state !== 'parked') {
               throw new Error('Antigravity CLI tool continuation was interrupted')
             }
-            this.#releasePending()?.settle(delivery.mcp)
-            const sibling = this.#queued.shift()
-            if (sibling) this.#park(sibling, step)
+            const released = this.#releasePending()
+            for (const { callId, payload } of deliveries) {
+              const item = released?.byId.get(callId)
+              if (item && !item.settled) {
+                item.settled = true
+                item.settle(payload.mcp)
+              }
+            }
+            if (this.#lateBatch.length > 0) {
+              const lateItems = this.#lateBatch.splice(0)
+              this.#parkBatch(lateItems, step)
+            }
           }
         }
       } else {
         if (!replay?.length) {
           throw new Error('Antigravity CLI has nothing new to send for this request')
         }
+        step.assertCurrent?.()
         this.#prompt(replay)
       }
 
       await step.done.promise
     } catch (err) {
-      this.#fail(err)
+      if (!options.purpose && ['AGY_PREFIX_TRIM', 'AGY_UNVERIFIED_SERIALIZATION'].includes(err?.dshCode ?? err?.code)) {
+        // A previous replay point can carry the same hidden prefix. After a
+        // rejected dispatch, invalidate both the live ledger and the durable
+        // import receipt. Leave the original history and its pins intact.
+        this.#contextDirty = true
+        this.#ledger = undefined
+        try { this.#saveState(step, null) } catch (conflict) { err = conflict }
+      }
+      // Failed replay preflight does not retire an otherwise parked prompt.
+      // Its normal hold-limit and explicit abort/disposal still apply.
+      if (!beforeRetirement || !this.#pending) this.#fail(err)
       throw err
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
       if (this.#step === step) this.#step = undefined
       this.#armIdleStop()
+    }
+  }
+
+  #profile() {
+    return { geminiDir: this.#geminiDir, appDataDir: this.#appDataDir }
+  }
+
+  #trackConversation(nativeId, owned = false, agy = this.#requireProcess()) {
+    const store = this.#options.stateStore
+    if (!store?.lease) {
+      if (owned) this.#ownedConversations.add(nativeId)
+      return
+    }
+    const { leases } = agy
+    if (!leases.has(nativeId)) leases.set(nativeId, store.lease({ ...this.#profile(), nativeId, owned, kind: 'bridge' }))
+    if (agy.closed) {
+      void this.#releaseConversation(agy, nativeId).catch(error => this.#reportCheckpointError(error, nativeId))
+      throw new Error('Antigravity CLI exited before opening the conversation')
+    }
+  }
+
+  async #releaseConversation(agy, nativeId) {
+    if (!agy.leases.has(nativeId)) return
+    agy.leases.get(nativeId)()
+    agy.leases.delete(nativeId)
+    await collectConversations(this.#options.stateStore, this.#options.deleteStore)
+  }
+
+  #saveState(step, receipt, checkpointId, { acceptedCheckpoint } = {}) {
+    if (!step.sessionId) return
+    const resources = receipt ? [{ ...this.#profile(), nativeId: receipt.conversationId, kind: 'candidate' }] : []
+    const record = this.#options.stateStore.set(step.sessionId, {
+      bridgeImport: receipt, bridgeContextDirty: checkpointId ? false : this.#contextDirty,
+      ...(acceptedCheckpoint !== undefined ? { bridgeAcceptedCheckpoint: acceptedCheckpoint } : {}),
+    }, {
+      expectedRevision: this.#stateRevision, scope: 'bridge', resources,
+      retainHistory: checkpointId ? [{ ...this.#profile(), nativeId: checkpointId, kind: 'checkpoint' }] : [],
+    })
+    this.#stateRevision = record?.revision ?? this.#stateRevision
+  }
+
+  // Clearing the pending receipt and publishing its replay point must be one
+  // CAS, including when a parked tool call ends the step.
+  #retainReply(step, nativeId) {
+    if (!step.sessionId) {
+      if (!step.summaryOnly) this.#contextDirty = false
+      return true
+    }
+    try {
+      this.#saveState(step, null, nativeId)
+      this.#contextDirty = false
+      this.#retained.add(nativeId)
+      return true
+    } catch (error) {
+      this.#fail(error)
+      return false
     }
   }
 
@@ -1179,6 +1857,11 @@ export class AgyBridgeHost {
 
   async dispose({ deleteOwned = false } = {}) {
     this.close()
+    const spillDir = this.#spillDir
+    this.#spillDir = undefined
+    if (spillDir && !this.#options.spillDir) {
+      await fs.rm(spillDir, { recursive: true, force: true }).catch(() => {})
+    }
     try {
       await withTimeout(
         Promise.all([...this.#exits]),
@@ -1187,9 +1870,10 @@ export class AgyBridgeHost {
         this.#options.schedule,
       )
     } catch {
-      /* ignore exit timeout on teardown */
+      // Keep every outstanding lease. A later confirmed exit will release it.
+      return
     }
-    if (deleteOwned) {
+    if (deleteOwned && !this.#exitFailed && !this.#options.stateStore) {
       await Promise.allSettled(
         [...this.#ownedConversations].map((id) =>
           this.#options.deleteStore(this.#geminiDir, id, this.#appDataDir),
@@ -1242,6 +1926,7 @@ export class AgyBridgeHost {
       executable: this.#options.executable,
       autoInstall: this.#options.autoInstall,
       geminiDir: this.#geminiDir,
+      appDataDir: this.#appDataDir,
       cwd,
       tools: eagerTools,
       eagerTools,
@@ -1250,6 +1935,8 @@ export class AgyBridgeHost {
       mcpChannelMode: this.#options.mcpChannelMode,
       turnTimeoutMs: this.#options.turnTimeoutMs,
       nativeAutoCompactOverride: this.#options.nativeAutoCompactOverride,
+      nativeCheckpointCopy: this.#options.nativeCheckpointCopy,
+      prepareWorker: this.#options.prepareWorker,
       signal: step.controller.signal,
       onCall: async (name, args, id) => {
         try {
@@ -1278,6 +1965,7 @@ export class AgyBridgeHost {
     const agy = {
       connection: transport.connection,
       exited: transport.exited,
+      leases: new Map(),
       close: () => transport.close(),
       pid: transport.pid,
       mcpChannelMode: transport.mcpChannelMode ?? 'dual',
@@ -1296,30 +1984,40 @@ export class AgyBridgeHost {
     }
     this.#process = agy
     this.#processStarts += 1
-    this.#exits.add(transport.exited)
-    void transport.exited.then(
+    const cleanup = transport.exited.then(
       (code) => {
-        this.#exits.delete(transport.exited)
+        agy.closed = true
         if (this.#process === agy) this.#fail(new Error(`Antigravity CLI exited with code ${code}`))
+        for (const release of agy.leases.values()) release()
+        agy.leases.clear()
+        return collectConversations(this.#options.stateStore, this.#options.deleteStore)
       },
       () => {
-        this.#exits.delete(transport.exited)
+        this.#exitFailed = true
         if (this.#process === agy) this.#fail(new Error('Antigravity CLI process exit failed'))
       },
-    )
-    await this.#setup(
+    ).catch(error => this.#reportCheckpointError(error, this.#conversation?.id))
+    this.#exits.add(cleanup)
+    void cleanup.finally(() => this.#exits.delete(cleanup))
+    const hello = await this.#setup(
       agy.connection.initialize({
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { compaction: {} } },
+        clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
       }),
     )
+    agy.canImport = supportsImport(hello)
+    if (transport.requireImport && !agy.canImport) {
+      this.#stopProcess()
+      throw new Error('AGY worker did not confirm 1.5.28 SQLite history and session/load support')
+    }
   }
 
   #stopProcess() {
     const agy = this.#process
     this.#process = undefined
-    if (this.#turn || this.#pending) this.#ledger = undefined
+    this.#deferredRebuild = false
+    if (this.#turn || this.#pending || this.#collecting) this.#ledger = undefined
     this.#turn?.stopped.reject(new Error('Antigravity CLI turn stopped'))
     this.#turn = undefined
     for (const turn of this.#turns) {
@@ -1329,8 +2027,9 @@ export class AgyBridgeHost {
     }
     this.#turns.clear()
     const cancelled = errorOutput('Tool call cancelled: the host stopped this turn.')
-    this.#releasePending()?.settle(cancelled)
-    this.#dropQueued(cancelled)
+    this.#clearCollecting(cancelled)
+    this.#settlePending(this.#releasePending(), cancelled)
+    this.#dropLateBatch(cancelled)
     for (const waiter of this.#announcementWaiters) waiter.finish(false)
     this.#announced.clear()
     if (this.#conversation) this.#conversation.loaded = false
@@ -1340,15 +2039,20 @@ export class AgyBridgeHost {
   async #unloadConversation() {
     const conv = this.#conversation
     if (conv?.loaded) {
-      await this.#requireProcess().connection.closeSession({ sessionId: conv.id }).catch(() => {})
+      const agy = this.#requireProcess()
+      try {
+        await agy.connection.closeSession({ sessionId: conv.id })
+        await this.#releaseConversation(agy, conv.id)
+      } catch { /* an unconfirmed close remains leased until process exit */ }
       conv.loaded = false
     }
   }
 
-  async #loadConversation(id, system, systemKey, cwd) {
+  async #loadConversation(id, system, systemKey, cwd, stage = false) {
     conversationStorePath(this.#geminiDir, id, this.#appDataDir)
     const agy = this.#requireProcess()
-    await this.#unloadConversation()
+    if (!stage) await this.#unloadConversation()
+    this.#trackConversation(id, false, agy)
     const loading = {}
     this.#loading = loading
     try {
@@ -1363,30 +2067,43 @@ export class AgyBridgeHost {
       if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted) {
         throw new Error('Antigravity CLI load was interrupted')
       }
-      this.#conversation = {
+      if ((agy.canImport || loaded?.sessionId) && loaded?.sessionId !== id) throw new Error('AGY loaded a different conversation')
+      const candidate = {
         id,
         systemKey,
         loaded: true,
         agyModels: modelValuesFromConfig(loaded?.configOptions),
         defaultEffort: thoughtLevelFromConfig(loaded?.configOptions),
+        lastGeneration: this.#initialGeneration(id),
+        acceptedCheckpoint: this.#conversation?.id === id
+          ? this.#conversation.acceptedCheckpoint
+          : (step?.saved?.bridgeAcceptedCheckpoint?.conversationId === id
+              ? step.saved.bridgeAcceptedCheckpoint
+              : undefined),
       }
+      if (stage) return candidate
+      this.#conversation = candidate
       this.#contextTokens = 0
     } finally {
       if (this.#loading === loading) this.#loading = undefined
     }
   }
 
-  async #configure(modelId, effort) {
-    const conv = this.#conversation
+  async #configure(modelId, effort, conv = this.#conversation) {
     if (!conv) throw new Error('Antigravity CLI conversation is unavailable')
     const connection = this.#requireProcess().connection
     const agyModel = resolveAgyModelValue(modelId, effort, conv.agyModels, conv.defaultEffort)
+    if (conv.agyModels?.length && !conv.agyModels.includes(agyModel)) {
+      throw new Error('Antigravity ACP did not advertise the selected model')
+    }
     if (conv.agyModel !== agyModel) {
       const res = await connection.setSessionConfigOption({
         sessionId: conv.id,
         configId: 'model',
         value: agyModel,
       })
+      const current = currentAgyModel(res?.configOptions)
+      if ((this.#process.canImport || current !== undefined) && agyModel !== current) throw new Error('Antigravity ACP reported a different active model')
       conv.agyModel = agyModel
       conv.agyModels = modelValuesFromConfig(res?.configOptions) ?? conv.agyModels
       conv.defaultEffort = thoughtLevelFromConfig(res?.configOptions) ?? conv.defaultEffort
@@ -1395,11 +2112,14 @@ export class AgyBridgeHost {
     conv.model = modelId
     const desired = agyModel === modelId ? (effort ?? conv.defaultEffort) : undefined
     if (desired && conv.effort !== desired) {
-      await connection.setSessionConfigOption({
+      const updated = await connection.setSessionConfigOption({
         sessionId: conv.id,
         configId: 'thought_level',
         value: desired,
       })
+      if (this.#process.canImport && thoughtLevelFromConfig(updated?.configOptions) !== desired) {
+        throw new Error('Antigravity ACP did not confirm the selected reasoning effort')
+      }
       conv.effort = desired
     }
     conv.requestedEffort = effort
@@ -1408,11 +2128,13 @@ export class AgyBridgeHost {
   #prompt(blocks) {
     const conv = this.#conversation
     if (!conv) throw new Error('Antigravity CLI conversation is unavailable')
+    if (this.#process?.canImport) checkStepBudget('user', blocks.map(p => p.text ?? '').join(''))
     const turn = {
       conversationId: conv.id,
       response: deferred(),
       stopped: deferred(),
       cancelling: false,
+      hadToolCalls: false,
     }
     this.#held = undefined
     this.#turn = turn
@@ -1421,7 +2143,7 @@ export class AgyBridgeHost {
       .then(
         (response) => {
           this.#turns.delete(turn)
-          this.#turnEnded(turn, response)
+          return this.#turnEnded(turn, response)
         },
         (err) => {
           this.#turns.delete(turn)
@@ -1445,22 +2167,70 @@ export class AgyBridgeHost {
     return pending
   }
 
-  #detach(pending) {
+  #settlePending(pending, output) {
+    if (!pending) return
+    for (const item of pending.items) {
+      if (!item.settled) {
+        item.settled = true
+        item.settle(output)
+      }
+    }
+  }
+
+  #detach(pending, { deliverEarlyResults = false } = {}) {
     if (this.#pending !== pending || pending.state !== 'parked') return
     pending.expiry.cancel()
-    this.#dropQueued(errorOutput('Tool call cancelled before execution: the turn was interrupted.'))
+    this.#clearCollecting(errorOutput('Tool call cancelled before execution: the turn was interrupted.'))
+    this.#dropLateBatch(errorOutput('Tool call cancelled before execution: the turn was interrupted.'))
     pending.state = 'cancelling'
-    pending.drain = this.#cancelTurn().then(() => {
+    pending.deliveredIds = new Set()
+    pending.detachedIds = new Set()
+    pending.drain = (async () => {
+      const hasUnfinished = pending.items.some((item) => !item.settled && !item.earlyResult)
+      if (deliverEarlyResults && hasUnfinished) {
+        for (const item of pending.items) {
+          if (item.settled || !item.earlyResult) continue
+          const content = item.earlyResult.content
+          const blocks = typeof content === 'string'
+            ? (content ? [{ type: 'text', text: content }] : [])
+            : Array.isArray(content) ? content : []
+          const onlyText = blocks.every((b) => b?.type === 'text' && typeof b.text === 'string')
+          if (!onlyText) continue
+          const joinedBytes = joinedMcpTextBytes(blocks)
+          try {
+            let mcpOutput
+            if (joinedBytes <= MCP_INLINE_TEXT_BYTES) {
+              mcpOutput = {
+                content: blocks.length ? blocks.map((b) => ({ type: 'text', text: b.text })) : [{ type: 'text', text: '' }],
+                isError: Boolean(item.earlyResult.isError),
+              }
+            } else {
+              const spilled = await this.#spillLargeTextToolResult(item.earlyResult, blocks, [], item.call?.name)
+              mcpOutput = spilled.mcp
+            }
+            item.settled = true
+            pending.deliveredIds.add(item.call.id)
+            item.settle(mcpOutput)
+          } catch {
+            // If spilling fails, leave unsettled so it detaches cleanly and delivers on resume.
+          }
+        }
+      }
+      for (const item of pending.items) {
+        if (!item.settled) pending.detachedIds.add(item.call.id)
+      }
+      await this.#cancelTurn()
       if (this.#pending !== pending) {
         throw new Error('Antigravity CLI tool call was interrupted during cancellation')
       }
       pending.state = 'detached'
-      pending.settle(
+      this.#settlePending(
+        pending,
         errorOutput(
           'Tool transport cancelled while the host continues execution; the actual result will follow in a new turn.',
         ),
       )
-    })
+    })()
     void pending.drain.catch((err) => this.#fail(err))
   }
 
@@ -1491,13 +2261,16 @@ export class AgyBridgeHost {
 
   async #abandonTurn() {
     this.#ledger = undefined
+    this.#deferredRebuild = false
+    this.#cancelCollectingTimer(this.#collecting)
     this.#pending?.expiry.cancel()
     try {
       if (this.#pending?.drain) await this.#pending.drain
       await this.#cancelTurn()
       const cancelled = errorOutput('Tool call cancelled: the supplied conversation changed.')
-      this.#releasePending()?.settle(cancelled)
-      this.#dropQueued(cancelled)
+      this.#clearCollecting(cancelled)
+      this.#settlePending(this.#releasePending(), cancelled)
+      this.#dropLateBatch(cancelled)
     } catch {
       this.#stopProcess()
     }
@@ -1506,6 +2279,10 @@ export class AgyBridgeHost {
   async #onToolCall(token, name, args, callerId) {
     const agy = this.#process
     if (!agy || agy.token !== token) return errorOutput('Tool call belongs to a stopped process.')
+    if (this.#step?.summaryOnly) {
+      this.#fail(new Error('Antigravity compaction requested a tool; no execution occurred. Please retry.'))
+      return errorOutput('Compaction is text-only; no execution occurred.')
+    }
     const tool = agy.tools.get(name)
     if (!tool) {
       const shown = String(name ?? '').slice(0, 128)
@@ -1535,41 +2312,212 @@ export class AgyBridgeHost {
       return errorOutput(describeToolArguments(tool, args, validation))
     }
     const result = deferred()
-    const pending = {
+    const item = {
       call: { id: `agy_${randomUUID().replaceAll('-', '')}`, name, arguments: args },
-      state: 'parked',
       settle: result.resolve,
-      expiry: this.#options.schedule(this.#options.holdLimitMs, () => {
-        if (this.#pending === pending) this.#detach(pending)
-        else pending.expired = true
-      }),
+      settled: false,
     }
-    if (live && !this.#pending) this.#park(pending, live)
-    else this.#queued.push(pending)
+    if (live && !this.#pending) this.#collectToolCall(item, live)
+    else this.#lateBatch.push(item)
     return await result.promise
   }
 
-  #park(pending, step) {
+  /**
+   * Record the AGY SQLite checkpoint for a message DSH is about to commit.
+   *
+   * Called at every safe boundary, not only at `end_turn`: a turn that later dies
+   * (quota 429, abort, host loss) leaves the committed assistant message behind,
+   * so the next request can fork that checkpoint instead of replaying the whole
+   * transcript as text under the 150 KB budget. A missing checkpoint is not an
+   * error here, but its cause is reported once per conversation.
+   */
+  #recordCheckpoint(conversationId, digest, step) {
+    if (this.#conversation?.nativeCompacted === true || step?.summaryOnly) return undefined
+    try {
+      return this.#options.readCheckpoint(this.#geminiDir, conversationId, digest, this.#appDataDir) ?? undefined
+    } catch (error) {
+      this.#reportCheckpointError(error, conversationId)
+      return undefined
+    }
+  }
+
+  #reportCheckpointError(error, conversationId) {
+    const message = error?.message ?? String(error)
+    const key = `${conversationId}\u0000${message}`
+    if (this.#checkpointFailures.has(key)) return
+    this.#checkpointFailures.add(key)
+    try {
+      this.#options.onCheckpointError?.(error, { conversationId, message })
+    } catch {
+      /* diagnostics must never break the turn */
+    }
+  }
+
+  #pendingAnnouncementCount() {
+    let total = 0
+    for (const count of this.#announced.values()) total += count
+    return total
+  }
+
+  #cancelCollectingTimer(collecting) {
+    if (!collecting?.timer) return
+    if (collecting.isImmediate) clearImmediate(collecting.timer)
+    else clearTimeout(collecting.timer)
+    collecting.timer = null
+    collecting.isImmediate = false
+  }
+
+  #clearCollecting(output) {
+    const collecting = this.#collecting
+    if (!collecting) return
+    this.#collecting = undefined
+    this.#cancelCollectingTimer(collecting)
+    if (output) {
+      for (const item of collecting.items) {
+        if (!item.settled) {
+          item.settled = true
+          item.settle(output)
+        }
+      }
+    }
+  }
+
+  #scheduleBatchFlush(collecting) {
+    this.#cancelCollectingTimer(collecting)
+    const elapsed = Date.now() - collecting.startedAt
+    const remainingMax = Math.max(0, this.#options.toolBatchMaxWaitMs - elapsed)
+    const hasMoreAnnounced = this.#pendingAnnouncementCount() > 0 || this.#announcementWaiters.size > 0
+    const quietMs = this.#options.toolBatchWindowMs
+    const delayMs = hasMoreAnnounced
+      ? Math.min(Math.max(quietMs, 50), remainingMax)
+      : Math.min(quietMs, remainingMax)
+
+    const fire = () => {
+      if (this.#collecting !== collecting) return
+      collecting.timer = null
+      collecting.isImmediate = false
+      this.#flushCollecting(collecting)
+    }
+
+    if (delayMs <= 0) {
+      collecting.isImmediate = true
+      collecting.timer = setImmediate(fire)
+      collecting.timer.unref?.()
+    } else {
+      collecting.isImmediate = false
+      collecting.timer = setTimeout(fire, delayMs)
+      collecting.timer.unref?.()
+    }
+  }
+
+  #collectToolCall(item, step) {
+    let collecting = this.#collecting
+    if (!collecting || collecting.step !== step) {
+      if (collecting) this.#clearCollecting(errorOutput('Tool call cancelled: superseded by a new step.'))
+      collecting = { step, items: [], timer: null, isImmediate: false, startedAt: Date.now() }
+      this.#collecting = collecting
+    }
+    collecting.items.push(item)
+    this.#scheduleBatchFlush(collecting)
+  }
+
+  #flushCollecting(collecting) {
+    if (this.#collecting !== collecting) return
+    this.#collecting = undefined
+    this.#cancelCollectingTimer(collecting)
+    const { step, items } = collecting
+    if (
+      items.length === 0 ||
+      this.#step !== step ||
+      step.emitter.done ||
+      step.aborted ||
+      !this.#turn ||
+      this.#turn.cancelling ||
+      this.#pending
+    ) {
+      const cancelled = errorOutput('Tool call cancelled before execution: the step ended.')
+      for (const item of items) {
+        if (!item.settled) {
+          item.settled = true
+          item.settle(cancelled)
+        }
+      }
+      return
+    }
+    void this.#parkBatch(items, step).catch((err) => {
+      const failed = errorOutput('Tool transport failed; the turn was stopped.')
+      for (const item of items) {
+        if (!item.settled) {
+          item.settled = true
+          item.settle(failed)
+        }
+      }
+      this.#fail(err)
+    })
+  }
+
+  async #parkBatch(items, step) {
     const conversationId = this.#conversation?.id
     if (!conversationId) throw new Error('Antigravity CLI conversation is unavailable')
+    if (this.#turn) this.#turn.hadToolCalls = true
+    const pending = {
+      items,
+      byId: new Map(items.map((item) => [item.call.id, item])),
+      state: 'parked',
+      drain: undefined,
+      deliveredIds: new Set(),
+      detachedIds: new Set(),
+      expiry: this.#options.schedule(this.#options.holdLimitMs, () => {
+        if (this.#pending === pending) this.#detach(pending, { deliverEarlyResults: true })
+      }),
+    }
     this.#pending = pending
     this.#releaseHeld(step.emitter)
-    step.emitter.toolCall(pending.call)
-    step.emitter.usage(this.#contextTokens)
+    for (const item of items) {
+      step.emitter.toolCall(item.call)
+    }
+    const stepUsage = this.#resolveStepUsage(conversationId, { hadToolCalls: true, final: false })
+    const boundary = stepUsage.boundary
+    const hasNewBoundaryCheckpoint = boundary?.classification === 'checkpoint' &&
+      !matchesAcceptedCheckpoint(this.#conversation?.acceptedCheckpoint, conversationId, boundary)
+    if (!step.summaryOnly && (this.#conversation?.nativeCompacted === true || hasNewBoundaryCheckpoint)) {
+      const decision = await this.#resolveNativeCheckpointDecision(conversationId, boundary, this.#conversation?.model, step)
+      if (this.#step !== step || step.emitter.done || step.aborted) return
+      if (decision === 'keep-agy') {
+        this.#conversation.nativeCompacted = false
+        const accepted = makeAcceptedCheckpoint(conversationId, boundary)
+        this.#conversation.acceptedCheckpoint = accepted
+        this.#saveState(step, null, conversationId, { acceptedCheckpoint: accepted })
+      } else {
+        this.#conversation.nativeCompacted = true
+        this.#conversation.acceptedCheckpoint = undefined
+        this.#ledger = undefined
+        this.#contextDirty = true
+        this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
+        const released = this.#releasePending()
+        this.#settlePending(released, errorOutput('Cancelled: retrying after DSH compaction.'))
+        this.#fail(this.#nativeCheckpointRecompactError())
+        return
+      }
+    }
+    step.emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
     const assistantMsg = step.emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
-    const payload = { type: 'antigravityCli', conversationId, digest }
+    const checkpoint = this.#deferredRebuild ? undefined : this.#recordCheckpoint(conversationId, digest, step)
+    const payload = { type: 'antigravityCli', conversationId, digest, ...(checkpoint ? { checkpoint } : {}) }
+    if (!this.#retainReply(step, conversationId)) return
     step.emitter.finish('tool-calls', payload)
-    this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id }
+    this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallIds: items.map((item) => item.call.id) }
     step.done.resolve()
-    if (pending.expired) this.#detach(pending)
   }
 
-  #dropQueued(output) {
-    for (const call of this.#queued.splice(0)) {
-      call.expiry.cancel()
-      call.settle(output)
+  #dropLateBatch(output) {
+    for (const item of this.#lateBatch.splice(0)) {
+      if (!item.settled) {
+        item.settled = true
+        item.settle(output)
+      }
     }
   }
 
@@ -1616,6 +2564,18 @@ export class AgyBridgeHost {
         )
         return
       }
+      case 'compaction_update':
+      case 'compaction_summary_chunk': {
+        if (this.#step?.summaryOnly) {
+          this.#fail(Object.assign(new Error('AGY started native compaction during a summary. The selected input can no longer be verified.'),
+            { code: 'AGY_UNVERIFIED_SERIALIZATION' }))
+          return
+        }
+        // Observe but never adopt AGY's summary into DSH's authoritative
+        // surface. Finish the current safe tool/prompt boundary before replay.
+        this.#conversation.nativeCompacted = true
+        return
+      }
       case 'usage_update': {
         if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used >= 0) {
           this.#contextTokens = update.used
@@ -1635,6 +2595,7 @@ export class AgyBridgeHost {
         const waiter = [...this.#announcementWaiters].find((w) => w.name === name)
         if (waiter) waiter.finish(true)
         else this.#announced.set(name, (this.#announced.get(name) ?? 0) + 1)
+        if (this.#collecting) this.#scheduleBatchFlush(this.#collecting)
         return
       }
       default:
@@ -1653,7 +2614,8 @@ export class AgyBridgeHost {
     }
     const lineStart = text.lastIndexOf('\n') + 1
     const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length
-    const warnIdx = TRAILING_WARNING_RE.exec(text)?.index ?? text.length
+    const previous = emitter?.blocks.at(-1)
+    const warnIdx = trailingWarningIndex(text, previous?.type === kind && previous.text)
     const visible = text.slice(0, Math.min(retryStart, warnIdx))
     if (visible.length < text.length) this.#held = { kind, text: text.slice(visible.length) }
     if (visible) this.#emit(emitter, kind, visible)
@@ -1677,11 +2639,11 @@ export class AgyBridgeHost {
     this.#cancelTurn().then(fail, fail)
   }
 
-  #turnEnded(turn, response) {
+  async #turnEnded(turn, response) {
     if (this.#turn !== turn || turn.cancelling) return
     this.#turn = undefined
     const step = this.#step
-    if (!step || step.emitter.done || this.#pending) {
+    if (!step || step.emitter.done || this.#pending || this.#collecting) {
       this.#fail(new Error('Antigravity CLI ended a turn while its tool was still parked'))
       return
     }
@@ -1689,7 +2651,22 @@ export class AgyBridgeHost {
       this.#fail(new Error('Antigravity CLI cancelled the request'))
       return
     }
+    step.assertCurrent?.()
+    if (step.summaryOnly && !['end_turn', 'max_tokens'].includes(response?.stopReason)) {
+      this.#fail(new Error('AGY failed to confirm completion of the summary request'))
+      return
+    }
     const emitter = step.emitter
+    const apiError = response?.stopReason === 'end_turn' && this.#held?.kind === 'text' && finalApiError(this.#held.text)
+    if (apiError) {
+      this.#held = undefined
+      const stepUsage = this.#resolveStepUsage(turn.conversationId, {
+        responseUsage: response?.usage, hadToolCalls: Boolean(turn.hadToolCalls), final: true,
+      })
+      emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
+      this.#fail(apiError)
+      return
+    }
     const exhausted = this.#held && quotaNotice(FINAL_NOTICE_RE, this.#held.text)
     if (exhausted) {
       this.#fail(Object.assign(new Error(`Antigravity CLI rate limited: ${exhausted}`), { dshCode: 'RATE_LIMIT' }))
@@ -1705,26 +2682,49 @@ export class AgyBridgeHost {
       return
     }
 
-    emitter.usage(this.#contextTokens, response?.usage)
+    const stepUsage = this.#resolveStepUsage(turn.conversationId, {
+      responseUsage: response?.usage, hadToolCalls: Boolean(turn.hadToolCalls), final: true,
+    })
+    const boundary = stepUsage.boundary
+    const hasNewBoundaryCheckpoint = boundary?.classification === 'checkpoint' &&
+      !matchesAcceptedCheckpoint(this.#conversation?.acceptedCheckpoint, turn.conversationId, boundary)
+    if (!step.summaryOnly && (this.#conversation?.nativeCompacted === true || hasNewBoundaryCheckpoint)) {
+      const decision = await this.#resolveNativeCheckpointDecision(turn.conversationId, boundary, this.#conversation?.model, step)
+      if (this.#step !== step || step.emitter.done || step.aborted) return
+      if (decision === 'keep-agy') {
+        this.#conversation.nativeCompacted = false
+        const accepted = makeAcceptedCheckpoint(turn.conversationId, boundary)
+        this.#conversation.acceptedCheckpoint = accepted
+        this.#saveState(step, null, turn.conversationId, { acceptedCheckpoint: accepted })
+      } else {
+        this.#conversation.nativeCompacted = true
+        this.#conversation.acceptedCheckpoint = undefined
+        this.#ledger = undefined
+        this.#contextDirty = true
+        this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
+        this.#fail(this.#nativeCheckpointRecompactError())
+        return
+      }
+    }
+    emitter.usage(stepUsage.contextTokens, stepUsage.turnUsage)
     const assistantMsg = emitter.assembledMessage()
     const transcript = [...step.messages, assistantMsg]
     const digest = transcriptDigest(transcript)
-    let checkpoint
-    if (response?.stopReason === 'end_turn') {
-      try {
-        checkpoint = this.#options.readCheckpoint(this.#geminiDir, turn.conversationId, digest, this.#appDataDir)
-      } catch {
-        /* no local SQLite checkpoint (e.g. mock transport); live continuation stays active */
-      }
-    }
+    const nativeCompacted = this.#conversation?.nativeCompacted === true
+    const checkpoint =
+      response?.stopReason === 'end_turn'
+        ? this.#recordCheckpoint(turn.conversationId, digest, step)
+        : undefined
     const payload = {
       type: 'antigravityCli',
       conversationId: turn.conversationId,
       digest,
+      ...(nativeCompacted ? { nativeCompacted: true } : {}),
       ...(checkpoint ? { checkpoint } : {}),
     }
+    if (!this.#retainReply(step, turn.conversationId)) return
     emitter.finish(response?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop', payload)
-    this.#ledger = { entries: ledgerEntries(transcript) }
+    this.#ledger = nativeCompacted ? undefined : { entries: ledgerEntries(transcript) }
     step.done.resolve()
   }
 

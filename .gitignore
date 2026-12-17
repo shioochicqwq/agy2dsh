@@ -2,3 +2,8 @@ node_modules/
 *.tgz
 .DS_Store
 *.tmp
+PROJECT.md
+DECISIONS.md
+decision.md
+research/
+docs/research/

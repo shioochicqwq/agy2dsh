@@ -13,8 +13,10 @@ import { homedir } from 'node:os'
 import * as path from 'node:path'
 import { openAgyAcp } from './agy-acp.mjs'
 import { resolveAgyBinary } from './agy-binary.mjs'
+import { AGY2DSH_VERSION } from '../version.mjs'
+import { DEFAULT_APP_DATA_DIR } from '../config.mjs'
 
-export const DEFAULT_APP_DATA_DIR = 'antigravity-cli'
+export { DEFAULT_APP_DATA_DIR }
 export const NATIVE_TOKEN_FILENAME = 'antigravity-oauth-token'
 
 function asRecord(value) {
@@ -119,7 +121,7 @@ export async function probeAgyAuthMethods({ executable, geminiDir, connect = ope
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+        clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
       },
       15_000,
     )
@@ -136,11 +138,11 @@ export async function probeAgyAuthMethods({ executable, geminiDir, connect = ope
 /**
  * Launch AGY's official interactive terminal Google login (`agy acp --login`).
  */
-export async function runNativeAgyLogin({ executable, geminiDir, spawnChild = spawn } = {}) {
+export async function runNativeAgyLogin({ executable, geminiDir, spawnChild = spawn, signal } = {}) {
   const bin = executable || (await resolveAgyBinary())
   const args = ['acp', '--login', ...(geminiDir ? ['--gemini-dir', geminiDir] : [])]
   return await new Promise((resolve, reject) => {
-    const child = spawnChild(bin, args, { stdio: 'inherit', shell: false })
+    const child = spawnChild(bin, args, { stdio: 'inherit', shell: false, ...(signal ? { signal } : {}) })
     child.once('error', reject)
     child.once('close', (code) => {
       if (code === 0) resolve({ ok: true, code: 0 })
@@ -161,7 +163,7 @@ export async function logoutAgy({ executable, geminiDir, connect = openAgyAcp } 
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'agy2dsh', version: '0.2.0' },
+        clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
       },
       15_000,
     )

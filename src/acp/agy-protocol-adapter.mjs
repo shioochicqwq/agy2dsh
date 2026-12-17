@@ -4,7 +4,7 @@
 //
 // Quota/503 soft-error line filtering is adapted from patlux/pi-antigravity-thin-client
 // (MIT, commit 5b5df0287d5e592c3e766bc4ece4efdd98dedaeb, src/stream/event-mapper.ts).
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
@@ -19,6 +19,46 @@ export function isCompatibleAgyAgent(hello) {
 	const patch = Number(match[3]);
 	if (major !== 1) return false;
 	return minor > 5 || (minor === 5 && patch >= 20);
+}
+
+// AGY can report a failed generation as a last-line warning followed by a
+// successful ACP end_turn. A chunk boundary alone does not start a new line.
+export function trailingWarningIndex(text, previous) {
+	const index = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/.exec(text)?.index;
+	if (index === undefined || (index === 0 && previous && !previous.endsWith('\n'))) return text.length;
+	return text.slice(0, index).trim() ? index : 0;
+}
+
+// Only canonical RPC status names in AGY's HTTP error format qualify. Ordinary
+// warnings and intermediate "API error (attempt N)" lines remain model output.
+const RPC_ERRORS = new Set([
+	'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS',
+	'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE',
+	'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED',
+]);
+const API_NOTICE = /^⚠\uFE0F?[ \t]*([A-Z_]+) \(code ([45]\d{2})\):[ \t]*\S[^\r\n]*$/;
+
+export class AgyApiError extends Error {
+	constructor(message, code, status) {
+		super(message);
+		this.code = code;
+		this.status = status;
+	}
+}
+
+export function finalApiError(text) {
+	const line = text?.trim();
+	const match = line && API_NOTICE.exec(line);
+	if (!match || !RPC_ERRORS.has(match[1])) return undefined;
+	const status = Number(match[2]);
+	let code = `HTTP_${status}`;
+	if (status === 429) code = /quota reached|insufficient quota|quota exhausted/i.test(line) ? 'QUOTA' : 'RATE_LIMIT';
+	else if (status === 401) code = 'AUTH';
+	else if (status === 408 || status === 504) code = 'TIMEOUT';
+	else if (status >= 500) code = 'SERVER';
+	else if (status === 400 && /context.{0,20}(window|length).{0,20}(exceed|overflow)/i.test(line)) code = 'CONTEXT_WINDOW_EXCEEDED';
+	const prefix = status === 429 ? 'Antigravity CLI rate limited' : 'Antigravity CLI';
+	return new AgyApiError(`${prefix}: ${line.replace(/^⚠\uFE0F?\s*/, '')}`, code, status);
 }
 
 // ── Quota / 503 soft-error banner filter (adapted from pi-antigravity-thin-client, MIT) ──
@@ -85,6 +125,15 @@ const KNOWN_EFFORT_NAMES = {
 	xhigh: 'Extra High',
 	max: 'Max',
 };
+
+/** The active AGY model acknowledgement; absent when an older reply omits
+ * config options. Do not treat a different reported value as successful. */
+export function currentAgyModel(configOptions) {
+	const option = Array.isArray(configOptions)
+		? configOptions.find((entry) => entry?.category === 'model' || entry?.id === 'model')
+		: undefined;
+	return typeof option?.currentValue === 'string' ? option.currentValue : undefined;
+}
 
 export function normalizeConfigOptions(rawOptions, rawModes) {
 	const result = [];
@@ -282,6 +331,14 @@ const KIND_TOOL_MAP = {
 	fetch: 'web_fetch',
 };
 
+// Known synchronous result producers. Task launchers, interaction tools and
+// opaque third-party calls stay with their original prompt.
+const nativeResultTools = new Set(['read_file', 'write_file', 'edit_file', 'search_web']);
+
+export function supportsNativeResult(name) {
+	return nativeResultTools.has(name);
+}
+
 function parseInputObject(raw) {
 	if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
 	if (typeof raw === 'string' && raw.trim().startsWith('{')) {
@@ -308,7 +365,7 @@ export function extractDiffsFromContent(content) {
 		if (item?.type !== 'diff') continue;
 		if (typeof item.path !== 'string' || typeof item.newText !== 'string') continue;
 		diffs.push({
-			path: clip(item.path, 500),
+			path: item.path,
 			oldText: typeof item.oldText === 'string' ? item.oldText : null,
 			newText: item.newText,
 		});
@@ -344,7 +401,7 @@ export function extractTextFromContent(content, rawOutput) {
 function normalizeToolName(u) {
 	const rawName = typeof u?.name === 'string' ? u.name.trim() : '';
 	if (rawName && Object.hasOwn(AGY_TOOL_MAP, rawName)) return AGY_TOOL_MAP[rawName];
-	if (rawName) return clip(rawName, 120);
+	if (rawName) return rawName;
 	const kind = typeof u?.kind === 'string' ? u.kind.trim() : '';
 	if (kind && Object.hasOwn(KIND_TOOL_MAP, kind)) return KIND_TOOL_MAP[kind];
 	return clip(u?.title, 300) || clip(kind, 100) || 'AGY tool';
@@ -423,15 +480,71 @@ function matchKeyOf(kind, args, locations) {
 	return { kind: kind || '', target: path || cmd || '' };
 }
 
-function clampMiddle(text, max) {
-	if (typeof text !== 'string' || text.length <= max) return text;
-	const head = Math.floor(max * 0.65);
-	const tail = Math.max(0, max - head - 48);
-	return `${text.slice(0, head)}\n…(${text.length - head - tail} chars omitted)…\n${text.slice(-tail)}`;
+function unwrapResult(item) {
+	return item?.type === 'content' ? item.content : item;
+}
+
+function resultBlocks(content) {
+	const blocks = [];
+	for (const item of Array.isArray(content) ? content : []) {
+		const part = unwrapResult(item);
+		if (!part) continue;
+		if (part.type === 'text' && typeof part.text === 'string') {
+			blocks.push({ type: 'text', text: part.text });
+		} else if (part.type === 'image') {
+			// Even malformed image blocks must reach batch admission. Serializing
+			// them as text would expose their bytes and admit only part of a result.
+			const mediaType = part.mimeType ?? part.mediaType;
+			blocks.push({ type: 'image', ...(part.data !== undefined ? { data: part.data } : {}),
+				...(mediaType !== undefined ? { mediaType } : {}) });
+		} else {
+			blocks.push({ type: 'text', text: JSON.stringify(part) });
+		}
+	}
+	return blocks;
+}
+
+/** ACP tool result content is canonical data, not a display preview. */
+export function nativeToolResultParts(content, rawOutput, structured = false) {
+	let blocks = resultBlocks(content);
+	// An MCP result can arrive in rawOutput alone, or alongside the same ACP
+	// content. Preserve the original in meta.agy, never JSON-encode its images
+	// into model text. Distinct occurrences within one source remain distinct.
+	const rawParts = Array.isArray(rawOutput?.content) ? rawOutput.content : Array.isArray(rawOutput) ? rawOutput : [rawOutput];
+	if (rawParts.some(item => unwrapResult(item)?.type === 'image')) {
+		const original = blocks.slice();
+		let missing = [];
+		for (const part of resultBlocks(rawParts)) {
+			const match = original.findIndex(block => block.type === part.type && (part.type === 'image'
+				? block.mediaType === part.mediaType && block.data === part.data : block.text === part.text));
+			if (match === -1) { missing.push(part); continue; }
+			const [anchor] = original.splice(match, 1);
+			// A text-only ACP mirror can omit images between two text blocks.
+			if (missing.length) {
+				const index = blocks.indexOf(anchor);
+				blocks = blocks.slice(0, index).concat(missing, blocks.slice(index));
+				missing = [];
+			}
+		}
+		blocks = blocks.concat(missing);
+		const rest = rawOutput.content === rawParts ? { ...rawOutput } : {};
+		delete rest.content;
+		rawOutput = Object.keys(rest).length ? rest : undefined;
+	}
+	if (structured && rawOutput != null) {
+		// Preserve all structured fields, including ones absent from the display label.
+		const text = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput);
+		if (text && !blocks.some(part => part.type === 'text' && part.text === text)) blocks.push({ type: 'text', text });
+	} else if (blocks.length === 0) {
+		const text = extractTextFromContent(undefined, rawOutput);
+		if (text) blocks.push({ type: 'text', text });
+	}
+	return blocks;
 }
 
 export function createToolTracker() {
 	const calls = new Map(); // callId -> record
+	let stableIds = true;
 	const permissionHints = []; // OMP #17950 fallback when permission toolCallId != execution toolCallId
 	const findMatchingHint = (kind, args, locations) => {
 		const key = matchKeyOf(kind, args, locations);
@@ -442,11 +555,12 @@ export function createToolTracker() {
 	};
 	return {
 		size: () => calls.size,
+		hasStableIds: () => stableIds,
 		allSettled: () => [...calls.values()].every((c) => c.settled),
 		get: (callId) => calls.get(callId),
 		recordPermission(toolCall) {
 			if (!toolCall || typeof toolCall !== 'object') return;
-			const callId = clip(toolCall.toolCallId, 256);
+			const callId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '';
 			const diffs = extractDiffsFromContent(toolCall.content);
 			const name = normalizeToolName(toolCall);
 			const args = normalizeToolArguments(name, toolCall);
@@ -478,9 +592,16 @@ export function createToolTracker() {
 			if (hint) hint.rejected = true;
 		},
 		accept(u, now = Date.now()) {
-			const callId = clip(u?.toolCallId, 256);
+			const callId = typeof u?.toolCallId === 'string' ? u.toolCallId : '';
+			if (!callId.trim()) stableIds = false;
 			if (!callId) return {};
 			let record = calls.get(callId);
+			// Preserve the ordinary display path for incomplete or ambiguous streams,
+			// but never transfer ownership based on an orphan, alias or repeated id.
+			if (record) {
+				if (record.settled || u.sessionUpdate !== 'tool_call_update' || (u.name != null && u.name !== record.rawName)) stableIds = false;
+			} else if (u.sessionUpdate !== 'tool_call' || !u.name) stableIds = false;
+			if (u.content != null && !Array.isArray(u.content)) stableIds = false;
 			let emitCall;
 			let emitResult;
 			const incomingDiffs = extractDiffsFromContent(u.content);
@@ -494,10 +615,11 @@ export function createToolTracker() {
 					callId,
 					name,
 					rawName: typeof u.name === 'string' ? u.name : undefined,
-					title: clip(u.title, 300) || undefined,
+					title: typeof u.title === 'string' ? u.title : undefined,
 					kind: typeof u.kind === 'string' ? u.kind : undefined,
 					args: mergedArgs,
 					argsRaw,
+					emittedArgsRaw: argsRaw,
 					diffs: incomingDiffs.length > 0 ? incomingDiffs : (hint?.diffs ?? []),
 					state: u.status ?? 'in_progress',
 					startedAt: now,
@@ -508,12 +630,12 @@ export function createToolTracker() {
 				emitCall = {
 					callId,
 					name: record.name,
-					...(argsRaw ? { arguments: clampMiddle(argsRaw, 12_000), fullArguments: argsRaw } : {}),
+					...(argsRaw ? { arguments: argsRaw, fullArguments: argsRaw } : {}),
 					...(record.title ? { title: record.title } : {}),
 				};
 			} else {
 				if (incomingDiffs.length > 0) record.diffs = incomingDiffs;
-				if (!record.args) {
+				if (u.rawInput !== undefined || !record.args) {
 					const args = normalizeToolArguments(record.name, u);
 					if (args) {
 						record.args = args;
@@ -522,23 +644,45 @@ export function createToolTracker() {
 				}
 				if (typeof u.status === 'string') record.state = u.status;
 			}
+			if (Array.isArray(u.content)) record.content = u.content;
+			if (u.rawOutput != null) record.rawOutput = u.rawOutput;
 			const terminal = ['completed', 'failed', 'cancelled'].includes(u.status);
 			if (terminal && !record.settled) {
 				record.settled = true;
 				record.finishedAt = now;
-				const fullText = extractTextFromContent(u.content, u.rawOutput) ||
-					(u.status === 'failed' && record.rejected ? 'Permission rejected by user' : '');
-				const clippedText = clampMiddle(fullText, 12_000);
+				const structured = supportsNativeResult(record.rawName);
+				const parts = nativeToolResultParts(record.content, record.rawOutput, structured);
+				// ACP can leave a progress label in content and put the actual
+				// command output only in rawOutput. DSH replays message parts, not meta.
+				const output = record.rawOutput?.output;
+				if (record.rawName === 'run_command' && Number.isSafeInteger(record.rawOutput?.exit_code) &&
+					typeof output === 'string' && output && !parts.some(part => part.type === 'text' && part.text.includes(output))) {
+					parts.push({ type: 'text', text: output });
+				}
+				if (record.argsRaw && record.argsRaw !== record.emittedArgsRaw) {
+					parts.unshift({ type: 'text', text: 'Final ACP tool arguments: ' + record.argsRaw });
+				}
+				if (!parts.length && u.status === 'failed' && record.rejected) {
+					parts.push({ type: 'text', text: 'Permission rejected by user' });
+				}
+				const fullText = parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
 				const diffs = record.diffs;
 				const primaryPath = record.args?.file_path ?? record.args?.path ?? diffs[0]?.path;
-				const meta = diffs.length > 0
-					? { diffs, ...(primaryPath ? { path: primaryPath } : {}) }
-					: undefined;
+				const meta = {
+					...(diffs.length ? { diffs } : {}),
+					...(primaryPath ? { path: primaryPath } : {}),
+					agy: {
+						status: u.status,
+						...(record.rawName ? { name: record.rawName } : {}),
+						...(record.argsRaw ? { arguments: record.argsRaw } : {}),
+						...(record.rawOutput !== undefined ? { rawOutput: record.rawOutput } : {}),
+					},
+				};
 				emitResult = {
 					callId,
 					name: record.name,
-					text: clippedText,
-					...(fullText.length > clippedText.length ? { textLength: fullText.length, fullText } : {}),
+					text: fullText,
+					parts,
 					isError: u.status === 'failed' || u.status === 'cancelled',
 					...(u.status === 'cancelled' ? { errorCode: 'interrupted' } : {}),
 					...(u.status === 'failed' && record.rejected ? { errorCode: 'rejected' } : {}),
@@ -784,25 +928,13 @@ export function normalizeAcpUsage(raw, modelId) {
 	const totalTokens = totalReported > 0 ? totalReported : (uncachedInput + cacheRead + cacheWrite + output + reasoning);
 	if (totalTokens === 0 && rawInput === 0 && output === 0) return undefined;
 	return {
-		// DSH assistant/message.usage keys:
-		messageUsage: {
-			inputTokens: uncachedInput,
-			outputTokens: output,
-			cacheReadTokens: cacheRead,
-			cacheWriteTokens: cacheWrite,
-			reasoningTokens: reasoning,
-		},
-		// DSH turn/end.tokenUsage keys (read by TurnUsageButton / turnUsageDialog):
-		turnUsage: {
-			uncachedInputTokens: uncachedInput,
-			cacheReadTokens: cacheRead,
-			cacheWriteTokens: cacheWrite,
-			outputTokens: output,
-			...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
-			totalTokens,
-			...(modelId ? { routes: [{ provider: 'agy', model: modelId }] } : {}),
-		},
-		promptTokens: uncachedInput + cacheRead + cacheWrite,
+		// DSH TokenUsage: counts are disjoint; inputTokens is uncached input.
+		inputTokens: uncachedInput,
+		outputTokens: output,
+		cacheReadTokens: cacheRead,
+		cacheWriteTokens: cacheWrite,
+		reasoningTokens: reasoning,
+		totalTokens,
 	};
 }
 
@@ -852,37 +984,50 @@ export function formatSessionStatsResponse(s) {
 // ── Read-only Native Background Task Inspector (graceful empty fallback) ──
 const NATIVE_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
 
-export function inspectNativeBackgroundTasks(nativeId, { geminiDir } = {}) {
-	if (typeof nativeId !== 'string' || !NATIVE_ID_PATTERN.test(nativeId)) return [];
+export function inspectNativeBackgroundTasks(nativeId, { geminiDir, appDataDir = 'antigravity-cli', strict = false } = {}) {
+	const incomplete = () => {
+		if (strict) throw new Error('AGY background task state is unreadable; cannot safely move this session');
+		return [];
+	};
+	if (typeof nativeId !== 'string' || !NATIVE_ID_PATTERN.test(nativeId)) return incomplete();
 	const root = geminiDir || join(homedir(), '.gemini');
-	if (!isAbsolute(root)) return [];
-	const tasksDir = join(root, 'antigravity-cli', 'brain', nativeId, '.system_generated', 'tasks');
-	if (!existsSync(tasksDir)) return [];
+	if (!isAbsolute(root)) return incomplete();
+  const tasksDir = isAbsolute(appDataDir)
+    ? join(appDataDir, 'brain', nativeId, '.system_generated', 'tasks')
+    : join(root, appDataDir, 'brain', nativeId, '.system_generated', 'tasks');
 	const jobs = [];
+	let entries;
 	try {
-		for (const entry of readdirSync(tasksDir, { withFileTypes: true })) {
-			if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-			try {
-				const doc = JSON.parse(readFileSync(join(tasksDir, entry.name), 'utf8'));
-				if (!doc || typeof doc !== 'object') continue;
-				const id = clip(String(doc.id ?? doc.taskId ?? entry.name.replace(/\.json$/, '')), 120);
-				const rawStatus = String(doc.status ?? doc.state ?? 'running').toLowerCase();
-				const status = rawStatus === 'done' || rawStatus === 'finished' ? 'completed'
-					: ['running', 'stopping', 'completed', 'failed', 'killed'].includes(rawStatus) ? rawStatus
-					: rawStatus === 'cancelled' || rawStatus === 'canceled' ? 'killed'
-					: 'running';
-				jobs.push({
-					id,
-					kind: clip(String(doc.kind ?? doc.type ?? 'task'), 60),
-					label: clip(String(doc.label ?? doc.description ?? doc.command ?? id), 200),
-					status,
-					...(typeof doc.progress === 'string' ? { progress: clip(doc.progress, 200) } : {}),
-					...(typeof doc.detail === 'string' ? { detail: clip(doc.detail, 200) } : {}),
-					...(Number.isFinite(doc.startedAt) ? { startedAt: doc.startedAt } : {}),
-					...(Number.isFinite(doc.finishedAt) ? { finishedAt: doc.finishedAt } : {}),
-				});
-			} catch { /* ignore unreadable/partial task files */ }
-		}
-	} catch { /* ignore */ }
+		entries = readdirSync(tasksDir, { withFileTypes: true });
+	} catch (error) {
+		return error?.code === 'ENOENT' ? [] : incomplete();
+	}
+	for (const entry of entries) {
+		if (strict && entry.isSymbolicLink() && entry.name.endsWith('.json')) return incomplete();
+		if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+		try {
+			const doc = JSON.parse(readFileSync(join(tasksDir, entry.name), 'utf8'));
+			if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+				if (strict) return incomplete();
+				continue;
+			}
+			const id = clip(String(doc.id ?? doc.taskId ?? entry.name.replace(/\.json$/, '')), 120);
+			const rawStatus = String(doc.status ?? doc.state ?? 'running').toLowerCase();
+			const status = rawStatus === 'done' || rawStatus === 'finished' ? 'completed'
+				: ['running', 'stopping', 'completed', 'failed', 'killed'].includes(rawStatus) ? rawStatus
+				: rawStatus === 'cancelled' || rawStatus === 'canceled' ? 'killed'
+				: 'running';
+			jobs.push({
+				id,
+				kind: clip(String(doc.kind ?? doc.type ?? 'task'), 60),
+				label: clip(String(doc.label ?? doc.description ?? doc.command ?? id), 200),
+				status,
+				...(typeof doc.progress === 'string' ? { progress: clip(doc.progress, 200) } : {}),
+				...(typeof doc.detail === 'string' ? { detail: clip(doc.detail, 200) } : {}),
+				...(Number.isFinite(doc.startedAt) ? { startedAt: doc.startedAt } : {}),
+				...(Number.isFinite(doc.finishedAt) ? { finishedAt: doc.finishedAt } : {}),
+			});
+		} catch { if (strict) return incomplete(); }
+	}
 	return jobs;
 }

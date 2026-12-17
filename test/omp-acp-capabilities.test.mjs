@@ -4,7 +4,7 @@
  *   2. Native Google auth read-only inspection (never copies plaintext tokens) & guidance
  *   3. Loopback TCP NDJSON McpBridge (`--ide-mcp-port`)
  *   4. WAL-safe `node:sqlite` conversation checkpoints & `VACUUM INTO` copy-on-rewind forks
- *   5. DSH transcript reconciliation (digest, planTurn, replay budget, >8 KiB & image split, late tool result)
+ *   5. DSH transcript reconciliation (digest, planTurn, replay budget, >10 KiB & image split, late tool result)
  *   6. Stateful AgyBridgeHost lifecycle (streaming, tool parking, sibling queue, 165s hold detach,
  *      model + thought_level + effort-suffixed switching, SQLite rewind restore, compaction reseed,
  *      quota 429 & auth failure classification, cancel, and auxiliary one-shot isolation).
@@ -12,11 +12,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fixture, hello } from './fixtures/sqlite-seed.mjs'
+import { one } from '../src/acp/protobuf.mjs'
 
 import {
   AGY_MANIFEST_BASE_URL,
@@ -36,6 +38,7 @@ import {
   deleteConversation,
   forkConversation,
   readConversationCheckpoint,
+  readStoreSnapshot,
 } from '../src/acp/conversation-store.mjs'
 import {
   REPLAY_TEXT_LIMIT,
@@ -43,6 +46,7 @@ import {
   lateToolResultPrompt,
   ledgerEntries,
   planTurn,
+  planCompactionHandoff,
   replayPrompt,
   toolResultDelivery,
   transcriptDigest,
@@ -50,6 +54,7 @@ import {
 } from '../src/acp/reconcile.mjs'
 import {
   AgyBridgeHost,
+  BRIDGE_AGENT_NAME,
   classifyDshFailure,
   formatDeferredMcpPromptSection,
   LAZY_MCP_SERVER_NAME,
@@ -92,6 +97,8 @@ test('agy-binary respects pre-installed binaries, verifies SHA-512, and rejects 
     assert.equal(await agyPlatformKey('linux', 'x64', { fileExists: () => false }), 'linux_amd64')
     assert.equal(await agyPlatformKey('linux', 'arm64', { fileExists: () => true }), 'linux_arm64_musl')
     assert.equal(await agyPlatformKey('darwin', 'arm64'), 'darwin_arm64')
+    assert.equal(await agyPlatformKey('win32', 'x64'), 'windows_amd64')
+    assert.equal(await agyPlatformKey('android', 'arm64'), 'android_arm64')
 
     // Missing binary fails with clear guidance when autoInstall is false
     await assert.rejects(
@@ -107,8 +114,7 @@ test('agy-binary respects pre-installed binaries, verifies SHA-512, and rejects 
     )
 
     // Pre-installed executable via explicit config is respected without touching managed dir
-    const localFake = join(dir, 'existing-agy')
-    writeFileSync(localFake, '#!/bin/sh\necho 1.5.25\n', { mode: 0o755 })
+    const localFake = process.execPath
     const inspected = await inspectAgyBinary({
       executable: localFake,
       managedDir: join(dir, 'managed'),
@@ -117,7 +123,21 @@ test('agy-binary respects pre-installed binaries, verifies SHA-512, and rejects 
     assert.equal(inspected.found, true)
     assert.equal(inspected.source, 'config')
     assert.equal(inspected.path, localFake)
-    assert.equal(inspected.version, '1.5.25')
+    assert.equal(inspected.version, process.version)
+
+    // Official Windows installer default, used only when PATH did not resolve agy.
+    const localAppData = join(dir, 'LocalAppData')
+    const officialWindows = join(localAppData, 'agy', 'bin', 'agy.exe')
+    mkdirSync(join(localAppData, 'agy', 'bin'), { recursive: true })
+    writeFileSync(officialWindows, 'fixture', { mode: 0o755 })
+    const windows = await inspectAgyBinary({
+      managedDir: join(dir, 'managed-windows'),
+      env: { PATH: '', LOCALAPPDATA: localAppData },
+      homeDir: join(dir, 'windows-home'),
+      platform: 'win32',
+      readVersion: false,
+    })
+    assert.deepEqual([windows.found, windows.source, windows.path], [true, 'user-local', officialWindows])
 
     // SHA-512 verified managed install from official Google manifest
     const binaryBytes = Buffer.from('#!/bin/sh\necho 1.5.99\n', 'utf8')
@@ -592,7 +612,185 @@ test('conversation-store reads WAL-safe node:sqlite checkpoints, forks with VACU
   }
 })
 
-test('reconcile handles digest, planTurn, replay budget, >8KiB/image toolResultDelivery, and schema validation', async () => {
+test('conversation-store retries an unopenable store on a private snapshot and names a sidecar failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-snapshot-'))
+  try {
+    const sourceId = randomUUID()
+    const storePath = createFakeAgySqliteDb(dir, sourceId, { steps: 2, generations: 1, executions: 1 })
+    const conversations = dirname(storePath)
+
+    // The live store refuses the connection; the snapshot of the same bytes reads.
+    const seen = []
+    const rows = readStoreSnapshot(storePath, (file) => {
+      seen.push(file)
+      if (file === storePath) {
+        throw Object.assign(new Error('unable to open database file'), { errcode: 14 })
+      }
+      const db = new DatabaseSync(file, { readOnly: true })
+      try {
+        return db.prepare('SELECT count(*) AS c FROM steps').get().c
+      } finally {
+        db.close()
+      }
+    })
+    assert.equal(rows, 2, 'snapshot must expose the same rows')
+    assert.equal(seen.length, 2)
+    assert.notEqual(seen[1], storePath)
+    assert.equal(existsSync(seen[1]), false, 'snapshot is removed after the read')
+    assert.equal(existsSync(storePath), true, 'the live store is never moved or rewritten')
+
+    // A real non-openable connection is not retried into a wrong answer.
+    assert.throws(
+      () => readStoreSnapshot(storePath, () => {
+        throw new Error('Antigravity CLI conversation identity mismatch')
+      }),
+      /identity mismatch/,
+      'a non-open failure must surface unchanged',
+    )
+
+    // Refusing to record the digest->fingerprint sidecar is reported by name,
+    // because a later restore cannot verify a fork without it.
+    chmodSync(conversations, 0o500)
+    try {
+      assert.throws(
+        () => readConversationCheckpoint(dir, sourceId, createHash('sha256').update('sidecar').digest('hex')),
+        /checkpoint sidecar is not writable/,
+      )
+    } finally {
+      chmodSync(conversations, 0o700)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a parked tool call records a checkpoint so a host lost mid-turn restores instead of replaying', () => checkParkedRestore(false))
+test('an AGY 404 after a tool result fails the step and resumes from the parked checkpoint', () => checkParkedRestore(true))
+
+async function checkParkedRestore(failAfterTool) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-park-cp-'))
+  try {
+    const prompts = []
+    const loadedIds = []
+    const startTransport = async (opts) => {
+      let currentSid = null
+      let resolveExited
+      const exited = new Promise((r) => { resolveExited = r })
+      const connection = {
+        async initialize() {
+          return { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' } }
+        },
+        async newSession() {
+          currentSid = randomUUID()
+          createFakeAgySqliteDb(dir, currentSid, { steps: 2, generations: 1, executions: 1 })
+          return {
+            sessionId: currentSid,
+            configOptions: [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }],
+          }
+        },
+        async loadSession(params) {
+          loadedIds.push(params.sessionId)
+          currentSid = params.sessionId
+          return {
+            configOptions: [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }],
+          }
+        },
+        async closeSession() { return {} },
+        async setSessionConfigOption() { return { configOptions: [] } },
+        async cancel() {},
+        prompt(params) {
+          const text = params.prompt.map((b) => b.text || '').join('\n')
+          prompts.push(text)
+          return new Promise((resolve) => {
+            queueMicrotask(async () => {
+              if (text.includes('USE_TOOL')) {
+                opts.onUpdate({
+                  sessionId: currentSid,
+                  update: { sessionUpdate: 'tool_call', title: 'mcp_ide-tools_acme_calc' },
+                })
+                const reply = await opts
+                  .onCall('acme_calc', { a: 1, b: 2 }, currentSid)
+                  .catch(() => ({ content: [{ text: 'dropped' }] }))
+                opts.onUpdate({
+                  sessionId: currentSid,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: failAfterTool
+                    ? '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' : `RESULT=${reply.content[0].text}` } },
+                })
+              } else {
+                opts.onUpdate({
+                  sessionId: currentSid,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RESUMED' } },
+                })
+              }
+              resolve({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } })
+            })
+          })
+        },
+      }
+      return { connection, exited, close() { resolveExited(0) } }
+    }
+    const tools = [
+      { name: 'acme_calc', description: 'Add two numbers', parameters: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } } },
+    ]
+    const collect = async (stream) => {
+      const out = []
+      for await (const c of stream) out.push(c)
+      return out
+    }
+
+    const hostA = new AgyBridgeHost({ geminiDir: dir, startTransport })
+    const u1 = { role: 'user', content: [{ type: 'text', text: 'USE_TOOL' }] }
+    const s1 = await collect(hostA.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1], tools }))
+    const finish1 = s1.at(-1)
+    assert.equal(finish1.reason.kind, 'tool-calls')
+    // The parked message is the last one DSH commits, so it must carry the
+    // checkpoint: a turn that dies afterwards has no end_turn message to anchor on.
+    assert.deepEqual(finish1.replayState?.response?.checkpoint, { steps: 2, generations: 1, executions: 1 })
+    const conversationId = finish1.replayState.response.conversationId
+
+    const tc = s1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const a1 = {
+      role: 'assistant',
+      // Exactly the blocks the bridge emitted: the digest binds DSH's transcript
+      // to the checkpoint, so an invented extra block would break the match.
+      content: [tc],
+      source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-neon', replayState: finish1.replayState },
+    }
+    const tr1 = { role: 'tool', toolCallId: tc.id, isError: false, content: [{ type: 'text', text: '3' }] }
+    const u2 = { role: 'user', content: [{ type: 'text', text: 'continue after the host died' }] }
+
+    if (failAfterTool) {
+      const failed = await collect(hostA.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, tr1], tools }))
+      assert.equal(failed.at(-1).reason.kind, 'error')
+      assert.equal(failed.at(-1).reason.failure.code, 'HTTP_404')
+      assert.equal(failed.at(-1).reason.failure.status, 404)
+      assert.match(failed.at(-1).reason.failure.message, /NOT_FOUND .*Requested entity was not found/)
+      assert.equal(failed.at(-1).replayState, undefined)
+      assert.ok(!failed.some(c => c.type === 'text-delta' && c.text.trim()))
+      assert.equal(failed.find(c => c.type === 'usage')?.usage.totalTokens, 15)
+    }
+    await hostA.dispose({ deleteOwned: false })
+
+    const hostB = new AgyBridgeHost({ geminiDir: dir, startTransport })
+    const s2 = await collect(
+      hostB.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, tr1, u2], tools }),
+    )
+    assert.equal(s2.at(-1).reason.kind, 'stop')
+    assert.equal(loadedIds.length, 1, 'the parked checkpoint must be forked, not reopened as a new session')
+    assert.notEqual(loadedIds[0], conversationId, 'a fork is a new conversation UUID')
+    const resumed = prompts.at(-1)
+    // The fork carries the history; only the tools result and the new input go
+    // over the wire, so the 150 KB replay budget is never reached.
+    assert.ok(!resumed.includes('USE_TOOL'), 'the forked checkpoint already holds the earlier history')
+    assert.ok(resumed.length < 1000, `replayed suffix stays tiny, got ${resumed.length} bytes`)
+    assert.ok(resumed.includes('continue after the host died'), 'only the new input is sent')
+    await hostB.dispose({ deleteOwned: false })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('reconcile handles digest, planTurn, replay budget, >10KiB/image toolResultDelivery, and schema validation', async () => {
   const m1 = { role: 'user', content: [{ type: 'text', text: 'hi' }] }
   const a1Base = { role: 'assistant', content: [{ type: 'text', text: 'hello' }], source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-neon' } }
   const digest1 = transcriptDigest([m1, a1Base])
@@ -608,6 +806,10 @@ test('reconcile handles digest, planTurn, replay budget, >8KiB/image toolResultD
   // Live resume when ledger matches
   const ledger = { entries: ledgerEntries([m1, a1]) }
   assert.equal(planTurn([m1, a1, m2], ledger).kind, 'resume')
+  const originalTool = { role: 'tool', toolCallId: 'stable', content: [{ type: 'text', text: 'before pruning' }] }
+  const toolLedger = { entries: ledgerEntries([m1, originalTool]) }
+  assert.equal(planTurn([m1, originalTool, m2], toolLedger).kind, 'resume')
+  assert.equal(planTurn([m1, { ...originalTool, content: [{ type: 'text', text: 'after pruning' }] }, m2], toolLedger).kind, 'fresh')
 
   // Checkpoint restore when no live ledger (e.g. after restart/fork/rewind)
   const restored = planTurn([m1, a1, m2], undefined)
@@ -625,13 +827,23 @@ test('reconcile handles digest, planTurn, replay budget, >8KiB/image toolResultD
     /above the 150000-byte limit/,
   )
 
-  // >8 KiB text & multimodal image splitting for MCP toolResultDelivery
+  // >10 KiB text & multimodal image splitting for MCP toolResultDelivery
+  const exactInline = await toolResultDelivery({
+    role: 'tool',
+    toolCallId: 'call_exact',
+    isError: false,
+    content: [{ type: 'text', text: 'B'.repeat(10 * 1024) }],
+  })
+  assert.equal(exactInline.mcp.content.length, 1)
+  assert.equal(exactInline.mcp.content[0].text.length, 10 * 1024)
+  assert.equal(exactInline.prompt.length, 0)
+
   const bigToolRes = {
     role: 'tool',
     toolCallId: 'call_1',
     isError: false,
     content: [
-      { type: 'text', text: 'A'.repeat(9000) },
+      { type: 'text', text: 'A'.repeat(11000) },
       { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
     ],
   }
@@ -662,6 +874,7 @@ test('AgyBridgeHost covers streaming, tool parking, hold-limit detach, model/eff
   const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-bridge-host-'))
   try {
     let promptCalls = 0
+    let rejectCandidate = false
     const configSets = []
     const loadedIds = []
     const newSessionMetas = []
@@ -693,6 +906,7 @@ test('AgyBridgeHost covers streaming, tool parking, hold-limit detach, model/eff
         },
         async newSession(params) {
           newSessionMetas.push(params._meta)
+          if (rejectCandidate) throw new Error('fixture candidate creation failed')
           currentSid = randomUUID()
           createFakeAgySqliteDb(dir, currentSid, { steps: 2, generations: 1, executions: 1 })
           return {
@@ -921,10 +1135,179 @@ test('AgyBridgeHost covers streaming, tool parking, hold-limit detach, model/eff
     assert.equal(authFail.code, 'AUTH')
     assert.match(authFail.message, /agy acp --login/)
 
+    // Cancel a live continuation while the attachment service still owns the
+    // image read. A late resolution must never produce another ACP prompt.
+    const reading = Promise.withResolvers()
+    const image = Promise.withResolvers()
+    const abort = new AbortController()
+    const beforeCancel = promptCalls
+    const pending = collect(host.stream({
+      provider: 'antigravity-acp', model: 'gemini-4-hydrogen', reasoningEffort: 'high',
+      system: 'Custom DSH system prompt', tools, signal: abort.signal,
+      messages: [u1, a1, tr1, a2, u2, { role: 'assistant', content: [s3.find(c => c.type === 'block-end').block] },
+        { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'fixture' } }] }],
+    }, { resolveImage() { reading.resolve(); return image.promise } }))
+    await reading.promise
+    abort.abort()
+    await new Promise(resolve => setImmediate(resolve))
+    const busy = host.hasPendingTurn
+    image.resolve({ data: 'AQIDBA==', mimeType: 'image/png' })
+    assert.equal((await pending).at(-1).reason.kind, 'aborted')
+    assert.equal(busy, false, 'aborting a live resume must release the DSH step before the image read settles')
+    assert.equal(promptCalls, beforeCancel)
+
+    // After a tool step the DSH surface is authoritative even when creating
+    // the replacement fails. Repeating the same history must only replay data.
+    const base = { provider: 'antigravity-acp', model: 'gemini-4-neon', tools }
+    const parked = await collect(host.stream({ ...base, messages: [u1] }))
+    const call = parked.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+    const compressed = { ...base, messages: [
+      { role: 'user', content: [{ type: 'text', text: 'DSH summary' }] },
+      { role: 'assistant', content: [call] }, { ...tr1, toolCallId: call.id },
+    ] }
+    const beforeFailure = promptCalls
+    rejectCandidate = true
+    assert.equal((await collect(host.stream(compressed))).at(-1).reason.kind, 'error')
+    assert.equal(promptCalls, beforeFailure)
+    rejectCandidate = false
+    assert.equal((await collect(host.stream(compressed))).at(-1).reason.kind, 'stop')
+    assert.equal(promptCalls, beforeFailure + 1)
+
     assert.ok(transportCount >= 2)
     await host.dispose({ deleteOwned: true })
     await hostAfterFork.dispose({ deleteOwned: true })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('DSH ACP bridge aborts before inference when the acknowledged model differs', { timeout: 3000 }, async () => {
+  let prompts = 0
+  let sets = 0
+  const { promise: exited, resolve: exit } = Promise.withResolvers()
+  const requestedModel = 'claude-sonnet-5-5'
+  const advertised = [{
+    id: 'model', category: 'model', currentValue: 'gemini-4-neon',
+    options: [{ value: 'gemini-4-neon' }, { value: requestedModel }],
+  }]
+  const host = new AgyBridgeHost({
+    startTransport: async () => ({
+      pid: 77445,
+      exited,
+      close() { exit(0) },
+      sessionMcpServers: [],
+      hasEagerBridge: false,
+      hasLazyBridge: false,
+      connection: {
+        initialize: async () => ({ protocolVersion: 1 }),
+        newSession: async () => ({ sessionId: randomUUID(), configOptions: advertised }),
+        setSessionConfigOption: async () => { sets++; return { configOptions: advertised } },
+        prompt: async () => { prompts++; return { stopReason: 'end_turn' } },
+      },
+    }),
+  })
+  try {
+    const chunks = []
+    for await (const chunk of host.stream({
+      provider: 'antigravity-acp', model: requestedModel,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'bounded fixture input' }] }],
+    })) chunks.push(chunk)
+    assert.equal(sets, 1)
+    assert.equal(prompts, 0)
+    assert.equal(chunks.findLast((chunk) => chunk.type === 'finish')?.reason?.kind, 'error')
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('compaction imports exactly the selected range despite matching old checkpoints and a longer live tail', async (t) => {
+  const { cwd: dir, seed, withDb } = fixture(t)
+  const id = randomUUID()
+  const original = createFakeAgySqliteDb(dir, id)
+  const prefix = { role: 'user', content: [{ type: 'text', text: 'X'.repeat(200000) }] }
+  const tail = { role: 'assistant', content: [{ type: 'text', text: 'latest state' }] }
+  const live = [prefix, tail]
+  const digest = transcriptDigest(live)
+  const checkpoint = readConversationCheckpoint(dir, id, digest)
+  tail.source = { replayState: { response: { type: 'antigravityCli', conversationId: id, digest, checkpoint } } }
+  const instruction = { role: 'user', content: [{ type: 'text', text: 'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a checkpoint.' }] }
+  const options = { provider: 'antigravity-acp', model: 'gemini-4-neon', purpose: 'compaction', messages: [prefix, instruction] }
+  const session = { deriveMessages: () => live }
+  const handoff = planCompactionHandoff(options, session)
+  assert.equal(handoff.kind, 'selected')
+  assert.deepEqual(handoff.plan, { kind: 'fresh', replay: [prefix, instruction] })
+  const unknown = { ...options, messages: [tail, { role: 'user', content: [{ type: 'text', text: 'Custom summarizer' }] }] }
+  const custom = planCompactionHandoff(unknown, session)
+  assert.equal(custom.plan.kind, 'fresh')
+  assert.deepEqual(custom.plan.replay.map(m => m.content), unknown.messages.map(m => m.content))
+  assert.equal(custom.plan.replay[0].source.replayState, undefined)
+  assert.equal(planCompactionHandoff({ ...options, messages: [...live, instruction] }, session).plan.kind, 'fresh')
+  const nativeLive = [prefix, { ...tail, source: undefined }]
+  const nativeState = { nativeId: id, nativeCheckpoint: { conversationId: id, digest, checkpoint } }
+  assert.deepEqual(planCompactionHandoff(options, { deriveMessages: () => nativeLive }, nativeState).plan, handoff.plan)
+  assert.equal(planCompactionHandoff({ ...options, purpose: 'title' }, session), undefined)
+  let loadedId
+  let sent
+  let imported
+  let forks = 0
+  const configOptions = [{ id: 'model', type: 'select', currentValue: options.model, options: [{ value: options.model }] }]
+  const before = readFileSync(original)
+  const host = new AgyBridgeHost({
+    geminiDir: dir,
+    forkStore() { forks++; return id },
+    startTransport: async (opts) => {
+      let exit
+      return {
+        exited: new Promise(r => { exit = r }),
+        close() { exit(0) },
+        connection: {
+          async initialize() { return hello },
+          async loadSession(params) {
+            loadedId = params.sessionId
+            assert.notEqual(loadedId, id)
+            assert.ok(existsSync(conversationStorePath(dir, loadedId)))
+            imported = withDb(loadedId, db => {
+              assert.equal(db.prepare('SELECT count(*) n FROM gen_metadata').get().n, 0)
+              return db.prepare('SELECT step_type, step_payload FROM steps ORDER BY idx').all()
+            })
+            return { sessionId: loadedId, configOptions }
+          },
+          async newSession() { return { sessionId: seed(BRIDGE_AGENT_NAME) } },
+          async setSessionConfigOption({ value }) { assert.equal(value, options.model); return { configOptions } },
+          async closeSession() {},
+          async cancel() {},
+          async prompt(params) {
+            sent = params.prompt
+            opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'handoff summary' } } })
+            return { stopReason: 'end_turn', usage: { inputTokens: 100000, outputTokens: 10 } }
+          },
+        },
+      }
+    },
+  })
+  try {
+    const chunks = []
+    for await (const chunk of host.stream(options, { handoff, cwd: dir })) chunks.push(chunk)
+    assert.equal(chunks.at(-1).reason.kind, 'stop', chunks.at(-1).reason.failure?.message)
+    assert.equal(forks, 0)
+    assert.deepEqual(imported.map(r => r.step_type), [14, 14])
+    const body = imported.map(r => one(one(r.step_payload, 19), 2).toString().replace(/^\[agy2dsh:[^\n]+\]\n/, '')).join('')
+    assert.equal(body, prefix.content[0].text)
+    assert.deepEqual(sent, instruction.content)
+    // Even an exact replayState match may have an old start_step_index.
+    // The adapter-independent Bridge entry must ignore it as well.
+    const first = loadedId
+    const exact = await Array.fromAsync(host.stream({ ...options, messages: [...live, instruction] }, { cwd: dir }))
+    assert.equal(exact.at(-1).reason.kind, 'stop', exact.at(-1).reason.failure?.message)
+    assert.equal(forks, 0)
+    assert.notEqual(loadedId, first)
+    assert.deepEqual(imported.map(r => r.step_type), [14, 14, 15])
+    assert.equal(one(one(imported[2].step_payload, 20), 1).toString(), 'latest state')
+    assert.deepEqual(sent, instruction.content)
+  } finally {
+    await host.dispose({ deleteOwned: true })
+  }
+  assert.ok(loadedId)
+  assert.equal(existsSync(conversationStorePath(dir, loadedId)), false)
+  assert.deepEqual(readFileSync(original), before)
 })

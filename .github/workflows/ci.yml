@@ -1,0 +1,50 @@
+name: Offline CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Install pinned DSH runtime without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/dsh-runtime"
+          mkdir -p "$runtime" "$RUNNER_TEMP/home" "$RUNNER_TEMP/tmp"
+          npm_config_cache="$RUNNER_TEMP/npm-cache" \
+          npm_config_userconfig="$RUNNER_TEMP/npm-user.conf" \
+          npm_config_globalconfig="$RUNNER_TEMP/npm-global.conf" \
+          npm install --prefix "$runtime" --no-audit --no-fund --ignore-scripts @deepseek-ai/dsh@0.3.0-rc.2
+      - name: Check package metadata, exports and packed contents
+        run: |
+          set -euo pipefail
+          node scripts/check-package.mjs
+          node scripts/generate-presets.mjs "$RUNNER_TEMP/dsh-runtime/node_modules/@deepseek-ai/dsh-web-app" --check
+      - name: Run credential-free offline tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/agy2dsh-test"
+          mkdir -p "$work/home" "$work/dsh" "$work/tmp"
+          export HOME="$work/home" DSH_HOME="$work/dsh" TMPDIR="$work/tmp"
+          export DSH_INSTALL_DIR="$RUNNER_TEMP/dsh-runtime/node_modules/@deepseek-ai/dsh"
+          export AGY2DSH_DSH_DIR="$RUNNER_TEMP/dsh-runtime"
+          export AGY2DSH_DISABLE_LIVE_PROBE=1 DSH_TELEMETRY_DISABLED=1
+          unset DSH_PROFILE_DIR
+          node --test --test-concurrency=1 --test-reporter=spec \
+            --test-skip-pattern='real local AGY|real DSH 0.3.0-rc.2 install|real local agy ACP protocol probe' \
+            test/*.test.mjs

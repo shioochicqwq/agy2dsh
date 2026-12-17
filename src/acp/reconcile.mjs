@@ -1,5 +1,5 @@
 /**
- * Maps DSH 0.2.3-alpha.3 conversation messages onto a stateful AGY ACP session.
+ * Maps DSH 0.3.0-rc.2 conversation messages onto a stateful AGY ACP session.
  *
  * Adapted from Oh My Pi (`can1357/oh-my-pi` @ 0ccf0de6d7a5766a464e1987cb825b541eb26795,
  * `packages/ai/src/providers/antigravity-cli/reconcile.ts`, MIT) for DSH's canonical
@@ -11,16 +11,144 @@
  *     vs `fresh` replay (compaction/rewrite)
  *   - System prompt extraction (leading system message + `options.system` + mid-history updates)
  *   - 150 KB replay budget guard (prevents AGY's ~152 KB silent truncation)
- *   - >8 KiB text & multimodal image splitting for MCP tool results
+ *   - >10 KiB (`McpToolConfig.MaxOutputBytes = 10240`) text & multimodal image splitting/spilling for MCP tool results
  *   - Late tool result prompts after a 165s MCP hold-limit detach
  *   - Lightweight JSON-schema argument validation + diagnostic formatting
  */
 import { createHash } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
+import { mkdir, open } from 'node:fs/promises'
+import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { AGY_PROVIDER_ID } from '../config.mjs'
 
 /** agy 1.5.25 truncates replay around 152,227 chars; guard under that bound. */
 export const REPLAY_TEXT_LIMIT = 150_000
-/** agy offloads MCP tool text over 10 KiB to files that the bridge agent cannot read. */
-export const MCP_INLINE_TEXT_BYTES = 8 * 1024
+/**
+ * Exact verified AGY 1.5.28 MCP inline text ceiling (`McpToolConfig.MaxOutputBytes = 0x2800`).
+ * AGY joins MCP text content blocks with `\n` and checks `len(joinedUtf8) > 10240` (raw UTF-8
+ * bytes, excluding JSON-RPC wrapping). Keeping inline MCP text <= 10240 bytes prevents AGY from
+ * truncating the output and pointing to its unreadable `.system_generated/steps/<step>/output.txt`.
+ */
+export const MCP_INLINE_TEXT_BYTES = 10 * 1024
+
+/** Exact UTF-8 byte length AGY measures across joined MCP text blocks. */
+export function joinedMcpTextBytes(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return 0
+  let bytes = 0
+  let textCount = 0
+  for (const part of blocks) {
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      bytes += Buffer.byteLength(part.text, 'utf8')
+      textCount++
+    }
+  }
+  return textCount > 1 ? bytes + (textCount - 1) : bytes
+}
+
+/** Count lines in a UTF-8 string (matches `wc -l` + trailing partial line semantics). */
+export function countTextLines(text) {
+  if (typeof text !== 'string' || text.length === 0) return 0
+  let lines = 1
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines++
+  }
+  if (text.endsWith('\n')) lines--
+  return Math.max(1, lines)
+}
+
+/**
+ * Slice a prefix of `text` whose UTF-8 byte length is `<= maxBytes` without
+ * splitting a UTF-8 codepoint or UTF-16 surrogate pair. When `preferLineBreak`
+ * is true and a newline exists in the second half of the prefix, trims to that
+ * complete line boundary.
+ */
+export function utf8HeadSlice(text, maxBytes, { preferLineBreak = true } = {}) {
+  if (typeof text !== 'string' || text.length === 0 || maxBytes <= 0) return ''
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    let mid = (lo + hi + 1) >> 1
+    if (mid > 0 && mid < text.length) {
+      const prev = text.charCodeAt(mid - 1)
+      if (prev >= 0xd800 && prev <= 0xdbff) mid--
+    }
+    if (mid <= lo) break
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) lo = mid
+    else hi = mid - 1
+  }
+  if (lo > 0) {
+    const prev = text.charCodeAt(lo - 1)
+    if (prev >= 0xd800 && prev <= 0xdbff) lo--
+  }
+  let slice = text.slice(0, lo)
+  if (preferLineBreak) {
+    const nl = slice.lastIndexOf('\n')
+    if (nl > 0 && nl >= Math.floor(slice.length / 2)) {
+      slice = slice.slice(0, nl + 1)
+    }
+  }
+  return slice
+}
+
+function safeSpillFileName(toolName) {
+  const base = String(toolName || 'tool').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'tool'
+  return `${base.slice(0, 48)}.txt`
+}
+
+/**
+ * Persist oversized text-only tool output to a DSH-readable private spill file
+ * (0700 dir, 0600 file, matching `@deepseek-ai/dsh-spill-local` conventions).
+ */
+export async function spillToolTextToFile({ dir, toolName, text }) {
+  const content = typeof text === 'string' ? text : ''
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const filename = `${randomBytes(6).toString('hex')}-${safeSpillFileName(toolName)}`
+  const filePath = join(dir, filename)
+  const handle = await open(filePath, 'wx', 0o600)
+  try {
+    await handle.writeFile(content, 'utf8')
+  } finally {
+    await handle.close()
+  }
+  return {
+    path: filePath,
+    totalBytes: Buffer.byteLength(content, 'utf8'),
+    totalLines: countTextLines(content),
+  }
+}
+
+/**
+ * Format a head preview + DSH-style spill notice strictly within `maxBytes`
+ * UTF-8 bytes so AGY delivers it verbatim without triggering its private
+ * `.system_generated/steps/<step>/output.txt` truncation.
+ */
+export function formatSpilledToolPreview({ text, path, totalBytes, totalLines, maxBytes = MCP_INLINE_TEXT_BYTES }) {
+  const fullText = typeof text === 'string' ? text : ''
+  const bytes = Number.isFinite(totalBytes) ? totalBytes : Buffer.byteLength(fullText, 'utf8')
+  const lines = Number.isFinite(totalLines) ? totalLines : countTextLines(fullText)
+  const buildFooter = (shownLines, shownBytes) =>
+    `\n\n[Output truncated for inline MCP delivery: showed first ${shownLines} of ${lines} lines (${shownBytes} of ${bytes} bytes). Full output saved to: ${path}. Use the \`read\` tool with \`offset\` and \`limit\` (or \`grep\`) on this file path to inspect the remaining content.]`
+
+  const worstFooterBytes = Buffer.byteLength(buildFooter(lines, bytes), 'utf8')
+  let budget = Math.max(0, maxBytes - worstFooterBytes)
+  let preview = budget > 0 ? utf8HeadSlice(fullText, budget, { preferLineBreak: true }) : ''
+  let shownLines = countTextLines(preview)
+  let shownBytes = Buffer.byteLength(preview, 'utf8')
+  let footer = buildFooter(shownLines, shownBytes)
+  let out = preview ? `${preview}${footer}` : footer.trimStart()
+  while (Buffer.byteLength(out, 'utf8') > maxBytes && preview.length > 0) {
+    const excess = Buffer.byteLength(out, 'utf8') - maxBytes
+    budget = Math.max(0, Buffer.byteLength(preview, 'utf8') - excess - 4)
+    preview = budget > 0 ? utf8HeadSlice(fullText, budget, { preferLineBreak: false }) : ''
+    shownLines = countTextLines(preview)
+    shownBytes = Buffer.byteLength(preview, 'utf8')
+    footer = buildFooter(shownLines, shownBytes)
+    out = preview ? `${preview}${footer}` : footer.trimStart()
+  }
+  return out
+}
 
 export function stableStringify(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -89,7 +217,7 @@ function canonicalBlock(block) {
       if (block.offloaded === true) {
         return { type: 'image-offloaded', id: block.attachment?.attachmentId ?? 'unknown' }
       }
-      if (block.attachment?.attachmentId) {
+      if (block.attachment?.attachmentId && typeof block.data !== 'string') {
         return {
           type: 'image',
           id: block.attachment.attachmentId,
@@ -128,6 +256,9 @@ function canonicalMessage(message) {
     return {
       role: 'tool',
       toolCallId: String(message.toolCallId ?? message.source?.callId ?? ''),
+      ...(message.toolName ? { toolName: String(message.toolName) } : {}),
+      ...(message.source?.callId && message.toolCallId && message.source.callId !== message.toolCallId
+        ? { sourceCallId: message.source.callId } : {}),
       isError: Boolean(message.isError),
       content,
     }
@@ -149,6 +280,17 @@ export function isInputMessage(message) {
   return message?.role === 'user' || message?.role === 'developer' || message?.role === 'system'
 }
 
+// A completed tool at the end of the surface can be the wakeup for the
+// next generation after a worker was lost. Project that pair together. Never
+// issue the old arguments again or flatten a partial checkpoint suffix.
+export function projectionBoundary(messages) {
+  const last = messages.at(-1)
+  if (last?.role === 'tool') return { history: messages, input: [{ role: 'user',
+    content: 'Continue the current task from the recorded tool results. Do not repeat completed calls.' }] }
+  if (!isInputMessage(last)) throw new Error('AGY needs new input or a completed tool result')
+  return { history: messages.slice(0, -1), input: [last] }
+}
+
 export function ledgerEntries(messages) {
   return messages.map((message) => {
     const payload = extractAgyReplayPayload(message)
@@ -156,35 +298,19 @@ export function ledgerEntries(messages) {
       digest: transcriptDigest([message]),
       role: message.role,
       turnDigest: payload?.digest,
-      toolResult:
-        message.role === 'tool'
-          ? {
-              id: String(message.toolCallId ?? message.source?.callId ?? ''),
-              isError: Boolean(message.isError),
-            }
-          : undefined,
     }
   })
 }
 
 function entryMatchesMessage(entry, message) {
-  if (!entry || !message || entry.role !== message.role) return false
-  if (entry.digest === transcriptDigest([message])) return true
-  // Allow locally pruned tool results when toolCallId still matches (DSH tool-result-pruner).
-  if (
-    message.role === 'tool' &&
-    entry.toolResult &&
-    String(message.toolCallId ?? message.source?.callId ?? '') === entry.toolResult.id
-  ) {
-    return true
-  }
-  return false
+  // A stable tool ID is not proof that the native worker saw the same result.
+  return entry && message && entry.role === message.role && entry.digest === transcriptDigest([message])
 }
 
 /**
  * Decide how to reconcile DSH's current derived conversation messages with
  * AGY's stateful ACP conversation:
- *   - `resume`: prefix matches live ledger; send only new toolResult + input tail.
+ *   - `resume`: prefix matches live ledger; send only new toolResult(s) + input tail.
  *   - `restore`: prefix matches a durable checkpoint stored in an assistant message's
  *     `source.replayState`; fork SQLite store at that checkpoint and replay only suffix.
  *   - `fresh`: no matching live prefix or checkpoint (new session, compaction, edit before checkpoint).
@@ -196,21 +322,49 @@ export function planTurn(messages, ledger) {
     ledger.entries.every((entry, idx) => entryMatchesMessage(entry, messages[idx]))
   ) {
     const tail = messages.slice(ledger.entries.length)
-    const first = tail[0]
-    const toolResult =
-      ledger.pendingToolCallId !== undefined &&
-      first?.role === 'tool' &&
-      String(first.toolCallId ?? first.source?.callId ?? '') === ledger.pendingToolCallId
-        ? first
-        : undefined
-    const input = toolResult ? tail.slice(1) : tail
-    if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
-      return { kind: 'resume', toolResult, input }
+    const expectedIds = Array.isArray(ledger.pendingToolCallIds)
+      ? ledger.pendingToolCallIds
+      : ledger.pendingToolCallId !== undefined
+        ? [ledger.pendingToolCallId]
+        : []
+    if (expectedIds.length === 0) {
+      if (tail.every(isInputMessage)) {
+        return { kind: 'resume', toolResult: undefined, toolResults: [], input: tail }
+      }
+    } else if (tail.length >= expectedIds.length) {
+      const expectedSet = new Set(expectedIds)
+      const seen = new Set()
+      const candidateResults = tail.slice(0, expectedIds.length)
+      let allMatched = true
+      for (const msg of candidateResults) {
+        if (msg?.role !== 'tool') {
+          allMatched = false
+          break
+        }
+        const callId = String(msg.toolCallId ?? msg.source?.callId ?? '')
+        if (!expectedSet.has(callId) || seen.has(callId)) {
+          allMatched = false
+          break
+        }
+        seen.add(callId)
+      }
+      const input = tail.slice(expectedIds.length)
+      if (allMatched && seen.size === expectedIds.length && input.every(isInputMessage)) {
+        return {
+          kind: 'resume',
+          toolResult: candidateResults.length === 1 ? candidateResults[0] : undefined,
+          toolResults: candidateResults,
+          input,
+        }
+      }
     }
   }
 
   for (let i = messages.length - 1; i >= 0; i--) {
     const payload = extractAgyReplayPayload(messages[i])
+    // A native AGY compaction invalidates the execution context, not the DSH
+    // transcript. Do not rewind into a prefix of that changed native context.
+    if (payload?.nativeCompacted === true) return { kind: 'fresh', replay: [...messages] }
     if (!payload?.conversationId || !payload?.checkpoint || !payload?.digest) continue
     if (transcriptDigest(messages.slice(0, i + 1)) !== payload.digest) continue
     return {
@@ -223,6 +377,166 @@ export function planTurn(messages, ledger) {
   }
 
   return { kind: 'fresh', replay: [...messages] }
+}
+
+function selectionChanged() {
+  throw Object.assign(new Error('AGY compaction input changed. Retry with the current session.'), { code: 'AGY_STATE_CONFLICT' })
+}
+
+// Only portable content belongs in a fresh import or a cross-provider retry.
+// In particular, never give the new worker an old replay/continuation token.
+function summaryMessages(messages) {
+  return structuredClone(messages.flatMap(message => {
+    if (message.role !== 'assistant') return [message]
+    const { source, content } = message
+    const visible = Array.isArray(content) ? content.filter(block => block.type !== 'reasoning').map(block => {
+      if (block.type === 'text') return { type: 'text', text: block.text }
+      if (block.type === 'tool-call') return { type: 'tool-call', id: block.id, name: block.name, arguments: block.arguments }
+      return block
+    }) : content
+    if (Array.isArray(visible) && !visible.length && content.length) return []
+    return [{ ...message, content: visible, ...(source && {
+      source: { kind: source.kind, provider: source.provider, model: source.model },
+    }) }]
+  }))
+}
+
+function checkSummaryMedia(messages) {
+  let head = true
+  for (const message of messages) {
+    if (message.role !== 'system') head = false
+    if (!Array.isArray(message.content)) continue
+    if (head && message.content.some(block => block.type !== 'text')) {
+      throw new Error('AGY summary requires a text-only system prompt. The input was retained.')
+    }
+    if (message.content.some(block => block.type === 'image' && block.offloaded === true)) {
+      throw new Error('AGY cannot summarize offloaded media as a text placeholder. Restore the attachment before retrying.')
+    }
+  }
+}
+
+const resultId = message => message.toolCallId ?? message.source?.callId
+
+// A third party may intentionally select only one half of a settled pair.
+// Never import the other half to satisfy SQLite's pair invariant. Verify the
+// original against the active branch, then represent the selected half as
+// tagged model text, with no function call or new user instruction.
+function selectedToolData(messages, session) {
+  const calls = message => message.role === 'assistant' && Array.isArray(message.content)
+    ? message.content.filter(p => p.type === 'tool-call') : []
+  const pairs = new Map()
+  const invalid = () => { throw new Error('AGY cannot verify a unique, settled tool pair for this compaction selection') }
+  for (const message of messages) {
+    for (const call of calls(message)) {
+      if (!call.id || pairs.has(call.id)) invalid()
+      pairs.set(call.id, { call, message })
+    }
+    if (message.role === 'tool') {
+      const id = resultId(message)
+      const pair = pairs.get(id) ?? {}
+      if (!id || pair.result || (message.source?.callId && id !== message.source.callId)) invalid()
+      pair.result = message
+      pairs.set(id, pair)
+    }
+  }
+  const single = new Set([...pairs].filter(([, pair]) => !pair.call || !pair.result).map(([id]) => id))
+  if (!single.size) return messages
+  const surface = session?.deriveMessages?.()
+  if (!surface) invalid()
+  let pending = 0
+  for (const message of surface) {
+    if (pending && (message.role === 'user' || message.role === 'system' ||
+        (message.role === 'assistant' && !calls(message).length))) invalid()
+    for (const call of calls(message)) {
+      if (!single.has(call.id)) continue
+      const pair = pairs.get(call.id)
+      if (pair.original || (pair.call && (pair.message.id !== message.id || call.name !== pair.call.name ||
+          call.arguments !== pair.call.arguments))) invalid()
+      pair.original = call
+      pair.source = message.source
+      pending++
+    }
+    if (message.role !== 'tool' || !single.has(resultId(message))) continue
+    const pair = pairs.get(resultId(message))
+    if (!pair.original || pair.closed || (message.toolName && message.toolName !== pair.original.name) ||
+        (message.source?.callId && message.source.callId !== pair.original.id)) invalid()
+    if (pair.result && (message.id !== pair.result.id || message.toolName !== pair.result.toolName ||
+        Boolean(message.isError) !== Boolean(pair.result.isError) ||
+        !isDeepStrictEqual(message.content, pair.result.content))) invalid()
+    pair.closed = true
+    pending--
+  }
+  for (const id of single) if (!pairs.get(id).closed) invalid()
+  const data = item => ({ type: 'text', text: `[agy2dsh:history]\n${JSON.stringify(item)}\n` })
+  return messages.map(message => {
+    if (message.role === 'tool' && single.has(resultId(message))) {
+      if (Array.isArray(message.content) && message.content.some(part => part.type !== 'text')) {
+        throw new Error('AGY cannot preserve unpaired tool attachments in a text-only history step. Select the complete pair.')
+      }
+      const source = pairs.get(resultId(message)).source
+      return {
+        role: 'assistant', id: message.id, source: { kind: 'model', provider: source?.provider, model: source?.model },
+        content: [data({ role: 'tool', toolCallId: resultId(message),
+          toolName: message.toolName, isError: Boolean(message.isError), content: message.content })],
+      }
+    }
+    if (!calls(message).some(call => single.has(call.id))) return message
+    return { ...message, content: message.content.map(part => part.type === 'tool-call' && single.has(part.id)
+      ? data({ role: 'assistant', ...part }) : part) }
+  })
+}
+
+/**
+ * A checkpoint digest identifies stored bytes, not the effective input after
+ * native checkpoint substitution or start_step_index. Rebuild exactly the
+ * caller's selection, including non-prefix ranges and custom instructions.
+ * The live surface supplies a version only. It never expands this selection.
+ */
+export function planCompactionHandoff(options, session, nativeState, current = () => ({ session, nativeState })) {
+  if (options.purpose !== 'compaction') return undefined
+  const messages = summaryMessages(options.messages)
+  const { sessionId, provider, model, system } = options
+  if (provider === AGY_PROVIDER_ID) checkSummaryMedia(messages)
+  const version = () => [session?.seq, session?.surface?.replaceGeneration, session?.surface?.contentGeneration,
+    session?.surface?.nodes?.length, session?.seq === undefined && session?.deriveMessages ? transcriptDigest(session.deriveMessages()) : null]
+  const captured = version()
+  const revision = nativeState?.revision
+  return {
+    kind: 'selected', sessionId, provider, model, system, messages,
+    plan: { kind: 'fresh', replay: splitSystemAndConversation({ messages }).messages },
+    selectedToolData: projected => selectedToolData(projected, session),
+    assertCurrent() {
+      options.signal?.throwIfAborted()
+      const owner = current()
+      if (owner.session !== session || owner.nativeState?.revision !== revision || !isDeepStrictEqual(version(), captured)) selectionChanged()
+    },
+  }
+}
+
+// rc.2 projects files into handles and strips developer updates before it
+// dispatches AGY. Restore only those updates which were explicitly selected,
+// retaining the order and validating each remaining projected message.
+export function reconcileCompactionMessages(selection, options) {
+  if (selection.sessionId !== options.sessionId || selection.provider !== options.provider ||
+      selection.model !== options.model || selection.system !== options.system) selectionChanged()
+  const projected = summaryMessages(options.messages)
+  let index = 0
+  const result = selection.messages.map(selected => {
+    const actual = projected[index]
+    if (selected.role === 'developer' && (actual?.role !== 'developer' || selected.id !== actual.id)) return selected
+    index++
+    if (!actual || selected.role !== actual.role || selected.id !== actual.id ||
+        selected.toolCallId !== actual.toolCallId || selected.isError !== actual.isError) selectionChanged()
+    if (!isDeepStrictEqual(selected.content, actual.content)) {
+      // File handles are the public rc.2 representation on every adapter.
+      if (!Array.isArray(selected.content) || actual.content?.length !== selected.content.length ||
+          selected.content.some((part, i) => part.type === 'file' ? actual.content[i]?.type !== 'text' :
+            !isDeepStrictEqual(part, actual.content[i]))) selectionChanged()
+    }
+    return actual
+  })
+  if (index !== projected.length) selectionChanged()
+  return selection.selectedToolData(result)
 }
 
 /** Resolve tool name for a DSH ToolResultMessage by inspecting prior assistant tool-call blocks. */
@@ -263,8 +577,10 @@ export async function toAcpContentBlocks(content, resolveImage) {
         if (resolved?.data) {
           out.push({ type: 'image', data: resolved.data, mimeType: resolved.mimeType || 'image/png' })
         } else {
-          out.push({ type: 'text', text: `[Image attachment ${block.attachment.attachmentId ?? ''} unavailable]` })
+          throw new Error('Cannot resolve retained image attachment ' + (block.attachment.attachmentId ?? '') + '; please retry.')
         }
+      } else {
+        throw new Error('Cannot resolve retained image attachment; please retry.')
       }
     } else if (block.type === 'tool-addition') {
       out.push({ type: 'text', text: `[Tool added: ${block.toolName}]` })
@@ -288,9 +604,10 @@ export async function inputBlocks(message, resolveImage) {
  * by trailing user/developer inputs. Enforces REPLAY_TEXT_LIMIT so AGY never silently
  * truncates the prompt tail.
  */
-export async function replayPrompt(replay, { allMessages = replay, resolveImage } = {}) {
-  let split = replay.length
-  while (split > 0 && isInputMessage(replay[split - 1])) split--
+export async function replayPrompt(replay, { allMessages = replay, resolveImage, historyLength } = {}) {
+  let split = historyLength ?? replay.length
+  if (historyLength === undefined) while (split > 0 && isInputMessage(replay[split - 1])) split--
+  if (!Number.isInteger(split) || split < 0 || split > replay.length) throw new Error('Invalid ACP replay boundary')
   const blocks = []
 
   if (split > 0) {
@@ -329,8 +646,12 @@ export async function replayPrompt(replay, { allMessages = replay, resolveImage 
               blocks.push(...resolved)
               break
             }
-            default:
+            case 'tool-addition':
+            case 'tool-removal':
+              blocks.push({ type: 'text', text: JSON.stringify(part) })
               break
+            default:
+              throw new Error('Unsupported retained ACP content block: ' + part?.type + '; please retry.')
           }
         }
       }
@@ -359,14 +680,14 @@ export async function replayPrompt(replay, { allMessages = replay, resolveImage 
 
 /**
  * Split a DSH ToolResultMessage between its MCP reply and ACP prompt blocks so
- * oversized text (>8 KiB) and multimodal images are never offloaded by AGY into
+ * oversized text (>10 KiB, verified `McpToolConfig.MaxOutputBytes = 10240`) and multimodal images are never offloaded by AGY into
  * unreadable files.
  */
-export async function toolResultDelivery(toolMessage, { allMessages = [], resolveImage } = {}) {
+export async function toolResultDelivery(toolMessage, { allMessages = [], resolveImage, resultBlocks } = {}) {
   const callId = String(toolMessage.toolCallId ?? toolMessage.source?.callId ?? '')
   const toolName = findToolName(allMessages, callId)
   const isError = Boolean(toolMessage.isError)
-  const resolved = await toAcpContentBlocks(toolMessage.content, resolveImage)
+  const resolved = resultBlocks ?? await toAcpContentBlocks(toolMessage.content, resolveImage)
 
   const texts = []
   const images = []
@@ -379,7 +700,8 @@ export async function toolResultDelivery(toolMessage, { allMessages = [], resolv
       textBytes += Buffer.byteLength(part.text, 'utf8')
     }
   }
-  const whole = textBytes > MCP_INLINE_TEXT_BYTES
+  const joinedBytes = texts.length > 1 ? textBytes + (texts.length - 1) : textBytes
+  const whole = joinedBytes > MCP_INLINE_TEXT_BYTES
   if (!whole && images.length === 0) {
     return {
       mcp: { content: texts.length ? texts : [{ type: 'text', text: '' }], isError },
@@ -400,11 +722,11 @@ export async function toolResultDelivery(toolMessage, { allMessages = [], resolv
 }
 
 /** Deliver a delayed tool result after AGY's prior turn was cancelled at the 165s hold limit. */
-export async function lateToolResultPrompt(toolMessage, { allMessages = [], resolveImage } = {}) {
+export async function lateToolResultPrompt(toolMessage, { allMessages = [], resolveImage, resultBlocks } = {}) {
   const callId = String(toolMessage.toolCallId ?? toolMessage.source?.callId ?? '')
   const toolName = findToolName(allMessages, callId)
   const isError = Boolean(toolMessage.isError)
-  const blocks = await toAcpContentBlocks(toolMessage.content, resolveImage)
+  const blocks = resultBlocks ?? await toAcpContentBlocks(toolMessage.content, resolveImage)
   return [
     {
       type: 'text',

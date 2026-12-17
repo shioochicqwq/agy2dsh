@@ -4,7 +4,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -290,6 +290,59 @@ test('AgyBridgeHost unified 1.5.26+ mode formats dsh-tools prompt, parks mcp_dsh
   host.close()
 })
 
+test('real stdio bridge cancels unsolicited ACP permission instead of leaving prompt blocked', {
+  timeout: 5_000, skip: process.platform === 'win32',
+}, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-acp-permission-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const child = join(dir, 'acp.mjs')
+  const executable = join(dir, 'agy')
+  const quote = value => "'" + value.replace(/'/g, "'\\''") + "'"
+  writeFileSync(executable, '#!/bin/sh\nexec ' + quote(process.execPath) + ' ' + quote(child) + '\n', { mode: 0o700 })
+  writeFileSync(child, `
+import assert from 'node:assert/strict'
+import readline from 'node:readline'
+const io = readline.createInterface({ input: process.stdin })
+const send = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }))
+let prompt
+for await (const line of io) {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1 } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'fixture-session' } })
+  } else if (msg.method === 'session/prompt') {
+    prompt = msg.id
+    send({ id: 'fixture-permission', method: 'session/request_permission', params: {
+      sessionId: 'fixture-session', options: [{ optionId: 'native-allow', kind: 'allow_once' }],
+    } })
+    send({ id: 'fixture-fs', method: 'fs/read_text_file', params: { path: '/not-touched' } })
+  } else if (msg.id === 'fixture-permission') {
+    assert.deepEqual(msg.result, { outcome: { outcome: 'cancelled' } })
+  } else if (msg.id === 'fixture-fs') {
+    assert.equal(msg.error?.code, -32601)
+    send({ id: prompt, result: { stopReason: 'end_turn' } })
+  } else {
+    assert.fail('unexpected ACP frame')
+  }
+}
+`)
+  const transport = await startDefaultBridgeTransport({
+    executable, geminiDir: join(dir, 'gemini'), cwd: dir, mcpChannelMode: 'unified', turnTimeoutMs: 1_000,
+    onCall: async () => assert.fail('native ACP permission must never run any DSH tool'),
+    onUpdate: () => {},
+  })
+  try {
+    await transport.connection.initialize({ protocolVersion: 1 })
+    const { sessionId } = await transport.connection.newSession({ cwd: dir, mcpServers: [] })
+    assert.deepEqual(await transport.connection.prompt({ sessionId, prompt: [{ type: 'text', text: 'fixture' }] }),
+      { stopReason: 'end_turn' })
+  } finally {
+    transport.close()
+    await transport.exited
+  }
+})
+
 test('real local AGY 1.5.26+ startDefaultBridgeTransport uses unified dsh-tools channel (zero nc / --ide-mcp-port) and live list_changed', { timeout: 60_000 }, async (t) => {
   const agyBin = process.env.AGY_BIN || 'agy'
   if (!existsSync(agyBin)) {
@@ -353,6 +406,8 @@ test('real local AGY 1.5.26+ startDefaultBridgeTransport uses unified dsh-tools 
     await transport.connection.closeSession({ sessionId: created.sessionId })
   } finally {
     transport?.close()
+    // Windows keeps the worker's current directory locked until process exit.
+    await transport?.exited
     rmSync(workDir, { recursive: true, force: true })
   }
 })
@@ -415,7 +470,7 @@ test('createAgyLlmAdapter reads optional Cordis services via ctx.get() without t
   assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'strict-ok')
   const byName = new Map((capturedOptions?.tools ?? []).map((t) => [t.name, t]))
   assert.equal(byName.get('read')?.deferLoading, undefined)
-  assert.equal(byName.get('web_search')?.deferLoading, true, 'Standard preset defers known non-core builtin')
+  assert.equal(byName.get('web_search')?.deferLoading, undefined, 'tool name alone does not identify the registering plugin')
   assert.equal(byName.get('plugin_deferred')?.deferLoading, true, 'Registry deferLoading rehydrated via ctx.get("tools")')
   adapter.close?.()
 })

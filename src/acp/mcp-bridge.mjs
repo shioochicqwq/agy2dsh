@@ -17,6 +17,7 @@
  */
 import net from 'node:net'
 import { StringDecoder } from 'node:string_decoder'
+import { AGY2DSH_VERSION } from '../version.mjs'
 
 const PROTOCOL_VERSION = '2025-06-18'
 const MAX_FRAME_BYTES = 32 * 1024 * 1024
@@ -262,7 +263,7 @@ export class McpBridge {
               tools: { listChanged: true },
               ...(this.#exposeResources ? { resources: { listChanged: true } } : {}),
             },
-            serverInfo: { name: this.#serverName, version: '0.2.0' },
+            serverInfo: { name: this.#serverName, version: AGY2DSH_VERSION },
           },
         })
         return
