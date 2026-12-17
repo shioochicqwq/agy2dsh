@@ -80,6 +80,28 @@ test('the last generation separates the local budget from usage and distinguishe
   assert.equal(generation(8, 4).classification, 'unexpected')
 })
 
+test('readNativeBoundary parses cacheWrite and reasoning without double-counting reasoning in total', async t => {
+  const f = fixture(t)
+  const nativeId = f.seed()
+  const ctx = { ...f.context, nativeId }
+  f.withDb(nativeId, db => {
+    const usage = proto([2, 100], [3, 30], [4, 5], [5, 20], [9, 12], [10, 18])
+    const window = proto([1, 68], [4, 512000])
+    const chat = proto([1, 0], [10, window])
+    const header = proto([1, 'system'], [3, 1465], [8, 'tool'], [9, chat], [17, proto([2, usage])])
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(proto([1, header], [3, proto([6, 65536])]))
+  })
+  const boundary = readNativeBoundary(ctx)
+  assert.deepEqual(boundary.usage, {
+    input: 100,
+    output: 30,
+    cacheRead: 20,
+    total: 155,
+    cacheWrite: 5,
+    reasoning: 12,
+  })
+})
+
 test('visible bodies, structured calls, errors and child sources retain their original roles and identities', async t => {
   const f = await scenario(t, [user, request, { ...output, isError: true }, assistant])
   f.extra(17, [24, proto([3, proto([2, 'explicit error'], [7, 429])])], 7)

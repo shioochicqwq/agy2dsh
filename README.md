@@ -1,34 +1,47 @@
 # agy2dsh
 
-将 Antigravity CLI（AGY）以原生插件组合包的形式接入 DeepSeek Harness（DSH）`0.3.0-rc.2`：既可保留 DSH 原生预设与第三方插件生态并将推理交给 AGY，也可使用完整的 AGY Native 预设。
+通过 Antigravity CLI 提供的官方 ACP 接入 DeepSeek Harness（DSH），将其转化为标准 DSH `LlmAdapter`，把上下文压缩、前端交互、工具调度、权限模式与系统提示词交由 DSH 及其插件生态自由掌控。
+
+架构边界与历史预设说明见 [架构定位与职责边界](docs/architecture-scope.md)。
 
 ---
 
 ## 安装
 
-支持 **DSH `0.3.0-rc.2`**、**Linux x64（glibc）与 Windows x64** 宿主、Node `^24.22.3` 或 `>=26.13.1`。插件会自动准备并校验 AGY `1.5.28` 兼容运行环境，无需手工修改 AGY 版本或配置外部网关。
+### 运行环境
+
+支持：
+
+- Linux x64（glibc）
+- Windows x64
+- Node ^24.22.3 或 >=26.13.1
+
+DSH 版本兼容性以对应 [Release](https://github.com/shioochicqwq/agy2dsh/releases) 的说明为准。
+
+插件会自动准备兼容版本的 AGY，无需手工修改 AGY 版本或配置外部网关。
 
 ### 从 GitHub Releases 安装（推荐）
 
-从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`（例如 `agy2dsh-0.3.3.tgz`）：
+从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`：
 
-1. **登录 AGY**（使用运行 DSH 的同一宿主用户；已登录可跳过）：
+1. **登录 AGY**：
 
    ```sh
    agy acp --login
    ```
 
-2. **安装组合包**：
+2. **安装插件包**：
    - **DSH Web / CLI**：
 
      ```sh
-     curl -fLO https://github.com/shioochicqwq/agy2dsh/releases/download/v0.3.3/agy2dsh-0.3.3.tgz
-     dsh plugin --profile web add ./agy2dsh-0.3.3.tgz
+     dsh plugin --profile web add "./agy2dsh-<version>.tgz"
      ```
 
-   - **DSH Desktop**：将 `agy2dsh-0.3.3.tgz` 解压到固定目录（如 `tar -xzf agy2dsh-0.3.3.tgz` 得到 `package/`），在 **插件 → 添加插件 → 安装第三方插件** 填入解压后目录的绝对路径并点击 **立即启用**。
+     将 `<version>` 替换为下载的插件版本号。
 
-3. **开始使用**：在模型选择器选择 **Antigravity (ACP)** 下的模型即可（仅使用 AGY 时无需配置其他模型或 API Key）。使用 **AGY Native** 前，在 **设置 → Agent 预设** 中将其设为「新任务默认」再新建会话；Standard、PTC、Minimal、Creator 等 DSH 原生预设可直接选择 AGY 模型。
+   - **DSH Desktop**：将 `agy2dsh-<version>.tgz` 解压到固定目录，在 **插件 → 添加插件 → 安装第三方插件** 填入解压后 `package/` 目录的绝对路径并点击 **立即启用**。
+
+3. **开始使用**：在模型选择器中选择 **Antigravity (ACP)** 下的模型即可。
 
 ### 开发 / 调试时使用
 
@@ -39,45 +52,53 @@ npm install
 dsh plugin --profile web add "$(pwd)"
 ```
 
-更多安装、升级、回退与卸载细节见 [安装说明](docs/install.md)，配置项说明见 [插件设置与宿主操作](docs/host-actions.md)，平台与预设边界见 [兼容范围](docs/compatibility.md)。
+更多安装、升级、回退与卸载细节见 [安装说明](docs/install.md)，配置项与导入说明见 [插件设置与宿主操作](docs/host-actions.md)，平台边界见 [兼容范围](docs/compatibility.md)。
 
 ---
 
-## 主要功能
+## 核心功能
 
-### 1. DSH 压缩器与步级上下文接管
-- 由 DSH 压缩器主导历史压缩，取代 AGY 黑盒原生截断；纯 AGY 压缩超窗时按仿 Codex 策略仅由大到小收缩纯文本工具输出并在单次调用内完成，亦支持配置可选的非 AGY 压缩回退模型。
-- 通过 `--gemini-dir` 挂载隔离临时视图注入 `config/hooks.json`，注册官方 `PreInvocation` / `PostToolUse` / `Stop` 钩子（Unix Socket / Windows Named Pipe）逐轮逐工具校验上下文预算，不改写宿主全局钩子配置。
-- 默认保持原版 AGY 二进制不变（保留原始哈希与 Windows 数字签名），结合按模型隔离的先验表、持久化实测上限与安全余量让 DSH 主动压缩抢先触发；偶发触发原生自动检查点时通过 DSH 原生审批 `ctx.userQuestions.ask`（`intent: { kind: 'approval' }`）交由用户决定保留并对齐边界或交回 DSH 压缩器重压缩（非交互环境自动回退 DSH 重压缩），同时保留可选 `dsh-guarded` 硬阻断拦截开关。
+### 1. 走出 AGY
 
-### 2. 直接读写 SQLite 会话库
-- 使用 Node 24 内置 `node:sqlite`（`DatabaseSync`）只读解析 `gen_metadata` / `steps` / `executor_metadata`，获取真实单步 `usage`、模型本地 `maxContextTokens` 与裁剪边界。
-- 压缩重建、历史重写与会话分叉全部在 SQLite `VACUUM INTO` 生成的独立快照副本上写入 `steps` / `parent_references` / `gen_metadata` 并分配新会话 UUID，绝不原地改写活动库。
-- 支持只读扫描本机 `~/.gemini/<appDataDir>/conversations/*.db` 原生 AGY 旧会话并通过 `VACUUM INTO` 派生隔离副本导入为 DSH 会话（默认 `agy-native` 无损 `session/load` 续跑，亦可选 `standard` / `ptc` / `minimal` / `cordis` 桥接模式），原 AGY 数据库字节保持不变并自动标记源 UUID 防止重复导入。
-- 插件会话映射、已确认检查点边界与按模型隔离的 `model_limits` 持久化在独立 `AgyStateStore`（SQLite），并按引用自动回收已删除会话的自有副本。
+- 通过 Antigravity ACP 接入 DSH，复用 AGY 登录状态，自动发现可用模型及推理档位，无需 API Key 或反代服务。
+- 通过官方 `--agent agy2dsh-bridge` 参数加载 `config/agents/agy2dsh-bridge.md`，声明 `tools: []` 与 `excludeDefaultComponents: true`，剥离 AGY 官方提示词与内置工具，由 DSH 完整掌控系统提示词。
+- 在 `antigravity-acp` 出站边界过滤 DSH 默认系统提示词头 **You are an AI agent powered by DeepSeek Harness.** 和 `harness-dev-context`，使用 AGY 原生 Identity，避免因 DSH 默认身份触发上游 429，不影响其他提供商与自定义身份。
 
-### 3. 提示词接管
-- 通过官方 `--agent agy2dsh-bridge` 参数加载 `config/agents/agy2dsh-bridge.md`，声明 `tools: []` 与 `excludeDefaultComponents: true`，不改二进制即可关闭 AGY 内置工具与默认系统提示词组件，由 DSH 完整接管提示词。
-- DSH 原生预设通过 AGY 推理时按需替换精确匹配的默认身份并剥离与 AGY 上游路由不兼容的 Web 开发上下文；AGY Native 预设则保留 AGY 原生身份与提示词。
+### 2. 使用你喜欢的 Agent Loop / 工具 / 提示词
 
-### 4. 工具接管与并发调度
-- 通过 ACP `newSession({ mcpServers })` 统一 MCP 通道暴露 DSH 原生与插件工具（AGY `< 1.5.26` 自动兼容 `--ide-mcp-port` 双通道）。
-- 使用 `_meta["antigravity/alwaysLoad"]: true` 区分常驻与按需懒加载工具，通过 `notifications/tools/list_changed` 在同一进程内动态热更新工具列表。
-- 同轮并发工具调用单批聚合交付 DSH 真并行执行（165 秒挂起保护到期时先行交付已完成快工具并独立 detach 慢工具）；超过 10 KiB（10,240 UTF-8 字节）纯文本输出自动落盘至私有临时目录并返回头部预览与 `read`/`grep` 定位路径（热会话 0 重建），多模态图片工具结果经统一 SQLite 历史重建无损传递。
+- 默认支持 DSH 原生四种 Agent 预设。
+- 支持并行工具调用、工具懒加载、动态工具更新及多模态工具结果，优化提示词缓存与超长工具输出处理。
+- 兼容 DSH 插件生态，可搭配第三方插件使用，自由修改 Agent Loop、提示词及工具集等。
 
-### 5. 权限模式与进程沙箱
-- 将 `read-only` / `workspace-write` 映射到 `--sandbox`，将 `danger-full-access` 映射到 `--dangerously-skip-permissions`（需显式确认）。
+### 3. 接管上下文
+
+- 使用 DSH 压缩器，避免 AGY 静默截断历史，自动适应不同模型的实际上下文容量。
+- 针对 AGY ACP 的输入限制，自动将超过 10 KiB 的纯文本工具输出保存为文件并提供预览，支持超长单段文本拆分输入。
+- 当压缩器使用 `antigravity-acp` 模型且输入超过 ACP 限制时，自动收缩超长纯文本工具输出，并支持配置可选的非 AGY 压缩回退模型。
+- 支持通过官方钩子实现步级上下文管理，避免在轮次中途上下文超限。
+- 基于 AGY 的 SQLite 重建历史，支持会话内切换 AGY / 非 AGY 模型、回退、分叉及跨模型续接。
+- 使用原版 AGY 时，官方自动压缩机制仍有小概率被触发。开启 `dsh-guarded` 硬阻断开关即可禁止 AGY 原生自动检查点，但此方法会修改官方二进制文件，带来不可预测的风险，因此默认关闭，请自行考量风险利弊。
+
+### 4. 数据显示
+
+- Token 统计：读取 AGY 实际用量，分别统计输入、输出、缓存读写及推理 Token。
+- 额度探测：在 DSH 内查看 AGY 实时额度（*）。
+
+### 5. 权限模式
+
+- 统一使用 DSH 官方三档权限模式，摆脱 AGY 复杂的权限审批。
 - Linux 宿主支持可选 bubblewrap（`bwrap`）进程级文件系统隔离，在 `read-only` 缺少可用隔离时拒绝启动。
-- AGY Native 的 ACP 权限与计划评审请求全部路由至 DSH 原生审批服务。
 
-### 6. 前端与 DSH 插件生态
-- 以标准 DSH `LlmAdapter`（`antigravity-acp`）接入并附带独立 AGY Native（`agy-native`）Agent 预设，支持 Standard、PTC、Minimal、Creator 及第三方预设、工具与压缩器无缝协同。
-- 内置标准 DSH 插件设置页、原生 AGY 会话导入面板与宿主状态诊断面板，完整复用 DSH Web / Desktop、`dsh-Go` 远程客户端及第三方 DSH 插件生态。
+### 6. 原生会话导入
+
+- 在插件 WebUI 设置页提供「导入原生 AGY 会话」入口，只读扫描 `~/.gemini/<appDataDir>/conversations/*.db`。
+- 导入时通过 `VACUUM INTO` 创建独立副本，将对话历史与原生工具结果摘要导入 DSH，不修改原始会话数据库。
 
 ---
 
 ## 文档导航
 
+- [架构定位与职责边界](docs/architecture-scope.md)
 - [安装、升级与卸载](docs/install.md)
 - [插件设置与宿主操作](docs/host-actions.md)
 - [平台与版本兼容范围](docs/compatibility.md)

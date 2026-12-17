@@ -1,61 +1,56 @@
 # 插件设置与宿主操作
 
-在 DSH `0.3.0-rc.2` 的 **插件 → 已安装 → AGY2DSH** 打开设置。完成 AGY 登录并[安装组合包](install.md)后即可使用。只使用 AGY 时，在模型选择器选择 **Antigravity (ACP)** 下的模型即可，不需要额外配置非 AGY 模型或 API Key；插件会自行注册提供商、发现模型并准备运行副本，默认摘要也可以沿用 AGY。若还要跨提供商切换或使用非 AGY 的压缩回退，再在 DSH 中配置相应模型和凭据。DSH 会保留既有全局默认模型，首次手动选择 AGY 模型是正常操作。以下设置均为可选项。修改后点「保存」。只读部署无法在此修改。若提示设置已变更或保存失败，重新打开页面核对后再试。
+在 DSH `0.3.0-rc.2` 的 **插件 → 已安装 → AGY2DSH** 打开设置。完成 AGY 登录并[安装插件](install.md)后即可使用。只使用 AGY 时，在模型选择器选择 **Antigravity (ACP)** 下的模型即可，不需要额外配置非 AGY 模型或 API Key；插件会自行注册提供商、发现模型并准备运行副本。以下设置均为可选项，修改后点击「保存」。只读部署无法在此修改。
 
-**AGY Native 的选择时机**　在 DSH 的 **设置 → Agent 预设** 中把 AGY Native 设为「新任务默认」，然后新建会话。DSH rc.2 在创建会话时决定 Agent 循环；已创建的标准空白会话改选 AGY Native 会被拒绝并提示先设默认、再新建会话。AGY Native 保留 AGY 原生身份，不附加 DSH 默认 coding-agent persona；组合包禁用了与 AGY 上游路由不兼容的 Web 开发上下文。
+`agy2dsh` 是纯 Provider 插件，不内置预设，也不替换 DSH 内置或第三方 Agent Loop、编辑工具与压缩器。历史配置中遗留的预设/编辑后端/压缩作用域键会被安全忽略。详见[架构定位与职责边界](architecture-scope.md)。
 
-## 压缩器
+## 模型提供商
 
 | 设置 | 默认行为 | 何时调整 |
 |---|---|---|
-| 压缩模型 | 「继承」。AGY Native 和恢复的 Preview 会话默认按 DSH 规则选择摘要模型。只使用 AGY 时默认摘要可沿用 AGY，无需另配压缩模型。DSH 原生和第三方预设沿用各自的压缩器 | 可从模型目录指定模型。原生工具结算、旧请求停稳后也能用同一个 AGY 模型在独立会话生成摘要 |
-| 压缩模型作用域 | 「仅 AGY Native（`agy-native`）」。指定压缩模型仅作用于 AGY Native 会话 | 选「全部模式（`all`）」可将指定压缩模型同步应用于所有使用 `antigravity-acp` 的 DSH 模式（Standard、PTC、Minimal、Creator 与 AGY Native），不劫持非 AGY 提供商 |
-| 启用压缩回退 | 开启。AGY 摘要整段超出重放预算或确认会裁掉前文、且尚未产出内容时尝试一次 | 关闭后不会发送回退请求，保留此前选择的回退模型；纯 AGY 压缩在超出当前模型本地窗口时会通过单次工具输出收缩尝试一次 |
-| 压缩回退模型 | 「宿主默认模型」。回退时查找非 AGY 的宿主默认模型；宿主默认模型为空或仍为 AGY 时没有可用的默认回退 | 需要跨提供商回退或限定谁可接收历史时，选择可用的非 AGY 模型 |
-| 强制硬阻断 AGY 自动检查点（`dsh-guarded`） | **关闭（推荐，低风险原版优先）**。使用未修改的原版 AGY 1.5.28，保留原始哈希与 Windows 数字签名；通过按模型先验表 + SQLite 实测窗口持久化、90% 安全余量（headroom）与官方钩子让 DSH 主动压缩优先触发 | 仅当需要绝对禁止 AGY 原生自动检查点与静默前缀裁剪时开启。开启后新会话启用独立 `dsh-guarded` 副本，**Windows 副本原签名失效** |
-| AGY 原生检查点触发策略（`compactor.nativeCheckpointPolicy`） | **「弹窗询问（`ask`）」**。仅在原版 AGY 模式（未开启硬阻断）下生效。若 AGY 原生自动检查点意外漏网触发，调用 DSH 原生审批窗口（固定提示「检测到 AGY 原生自动检查点已触发，可能已按 10 KiB 截断历史或当轮用户消息」），提供固定二选一：「使用 DSH 重新压缩」（作废 AGY 会话、保留 DSH 完整原始历史并由 DSH 压缩后重建 SQLite）或「沿用本次 AGY 检查点」（继续热会话并在 DSH 侧登记已确认边界，避免下一轮重复重建） | 无人值守或希望固定策略时，可改为「使用 DSH 重新压缩（`dsh-recompact`）」或「沿用本次 AGY 检查点（`keep-agy`）」。在 `ask` 下遇到 headless、定时任务、Remote Coding MCP、`approval.policy === 'never'` 或子代理等无交互前端场景时，会自动回退到 `dsh-recompact` |
+| MCP 通道（`acp.mcpChannelMode`） | `auto`。兼容的 AGY 1.5.28 自动使用统一单通道 `dsh-tools`（支持 `_meta["antigravity/alwaysLoad"]` 与热更新），旧版 `< 1.5.26` 自动回退双通道。改动在新的 ACP 进程生效 | 仅排障或兼容旧版 AGY 时强制指定 `unified` 或 `dual` |
+| Antigravity 默认身份（`prompt.identity.enabled`） | 开启。出站经 `antigravity-acp` 推理时，将精确匹配的 DSH 默认身份替换为 Antigravity 身份，并自动过滤不兼容的 Web 开发上下文（`harness-dev-context`）；保留 Creator 附加说明、自定义身份及其他提供商的提示词 | 希望保留原始 DSH 默认身份文本时关闭 |
 
-**「继承」与「宿主默认模型」的区别**　压缩器若已为当前模型指定摘要策略，优先按该策略处理。没有指定策略或摘要模型时，DSH 内置压缩器优先沿用最后一条助手消息的提供商和模型，其次检查最近请求，再查会话启动选项。刚切换主模型、尚未收到新回答时，手动压缩仍可能使用上一模型。回退时则查询宿主新会话的默认模型。选回「继承」或「宿主默认模型」会同时清除对应的提供商和模型覆盖值。
+## 压缩器协同
 
-回退会把同一份待摘要历史交给另一提供商。请确认该提供商可以处理这些数据。回退只影响本次摘要，不改会话主模型，也不会单独启用同轮钩子。普通推理、登录失败或配额错误不会触发此回退。「启用压缩回退」默认开启，但只有配置并选定可用的非 AGY 模型后才会发生跨提供商回退；仅使用 AGY 时没有这类回退不构成配置缺失，也不影响正常 AGY-only 首用。
+`agy2dsh` 默认**绝不抢占**内置压缩器或第三方压缩器的模型选择。当压缩器产出任意新的 `messages` 历史后，`AgyBridgeHost` 会自动通过 SQLite `VACUUM INTO` 独立快照副本重建并无缝续跑。以下选项仅用于当压缩请求经由 `antigravity-acp` 发出或原版 AGY 触发自动检查点时的保护行为：
+
+| 设置 | 默认行为 | 何时调整 |
+|---|---|---|
+| 启用压缩回退（`compactor.fallbackEnabled`） | 开启。当压缩器使用 `antigravity-acp` 模型且整段待摘要历史超出 AGY 重放上限、尚未产出内容时，允许尝试一次非 AGY 摘要回退 | 关闭后绝不发送回退请求，保留此前选择的回退模型；纯 AGY 压缩在超出当前模型本地窗口时会先按由大到小策略收缩超长纯文本工具输出并重试一次 |
+| 压缩回退模型（`compactor.fallbackProvider` / `fallbackModel`） | 「宿主默认模型」。仅在宿主默认模型为非 AGY 模型时生效；宿主默认模型为空或仍为 AGY 时不发生跨提供商回退 | 需要指定特定非 AGY 模型承接超窗摘要回退时显式选择 |
+| 强制硬阻断 AGY 自动检查点（`compactor.interceptNativeAutoCheckpoint`） | **关闭（推荐，低风险原版优先）**。使用未修改的原版 AGY 1.5.28，保留原始哈希与 Windows 数字签名；通过按模型先验表 + SQLite 实测窗口持久化、90% 安全余量（headroom）与官方钩子让 DSH 主动压缩优先触发 | 仅当需要绝对禁止 AGY 原生自动检查点与静默前缀裁剪时开启。开启后新会话启用独立 `dsh-guarded` 副本，**Windows 副本原签名失效** |
+| AGY 原生检查点触发策略（`compactor.nativeCheckpointPolicy`） | **「弹窗询问（`ask`）」**。仅在原版 AGY 模式（未开启硬阻断）下生效。若 AGY 原生自动检查点意外漏网触发，调用 DSH 原生 `ctx.userQuestions.ask` 审批弹窗提供固定二选一：「使用 DSH 重新压缩」（作废 AGY 会话、保留 DSH 完整原始历史并由 DSH 压缩后重建 SQLite）或「沿用本次 AGY 检查点」（继续热会话并在 DSH 侧登记已确认边界） | 无人值守或希望固定策略时，改为「使用 DSH 重新压缩（`dsh-recompact`）」或「沿用本次 AGY 检查点（`keep-agy`）」。在 `ask` 下遇到 headless、定时任务、Remote Coding MCP、`approval.policy === 'never'` 或子代理等无交互场景时，自动回退 `dsh-recompact` |
+
+回退只影响本次超窗摘要，不改变会话主模型；普通推理、登录失败或配额错误不会触发回退。
 
 ## 失败后继续
 
-- **单步过长**　兼容的 SQLite 导入会自动拆分正文，合并校验后只发起一次生成。遇到 `AGY_STEP_TOO_LARGE` 时，可查看出错角色、字节数、上限和原因，检查运行副本是否支持导入，或缩小不可拆的工具参数和并行调用批次。该错误不会触发摘要回退。
-- **前文无法完整发送**　`AGY_PREFIX_TRIM` 表示预算检查或原生回执确认了危险，`AGY_UNVERIFIED_SERIALIZATION` 表示无法核实原生失败。保留请求，先处理未完成任务或缺失材料，再压缩旧历史或缩小输入。请先核对已有工具结果，避免重复提交操作。
-- **摘要失败**　查看错误中的模型、状态和原因。宿主默认模型为空或仍为 AGY 时没有可用的默认回退。回退调用抛错时，宿主记录原因并保留原超限错误。修复模型可用性或选用可处理该历史的模型后再试。
-- **摘要已保存，恢复 AGY 会话失败**　保留旧会话，等在途任务结束并排除报错原因。AGY Native 重试 `/compact` 时会先尝试加载已经提交的摘要，恢复成功后无需再生成一次。下一轮输入也会检查尚未应用的摘要。
-- **切换模型失败**　在原 DSH 会话中选择可用模型再继续。若有原生后台任务，先用原模型完成收尾。切换不会搬迁运行中的命令。
+- **单步过长**：兼容的 SQLite 导入会自动拆分正文，合并校验后只发起一次生成。遇到 `AGY_STEP_TOO_LARGE` 时，可查看出错角色、字节数、上限和原因，检查运行副本是否支持导入，或缩小不可拆的工具参数和并行调用批次。该错误不会触发摘要回退。
+- **前文无法完整发送**：`AGY_PREFIX_TRIM` 表示预算检查或原生回执确认了危险，`AGY_UNVERIFIED_SERIALIZATION` 表示无法核实原生失败。保留请求，压缩旧历史或缩小输入后再试。
+- **摘要失败**：查看错误中的模型、状态和原因。宿主默认模型为空或仍为 AGY 时没有可用的默认回退。修复模型可用性或选用可处理该历史的模型后再试。
 
-## 适配器
+## 导入原生 AGY 会话
 
-| 设置 | 作用范围 |
-|---|---|
-| 适配器回退模式 | 未指定预设时的插件回退值，默认为 AGY Native。DSH 全局选择保留。旧 Preview 和 E2 默认值读成 `agy-native` |
-| MCP 通道 | 默认 `auto`，兼容的 1.5.28 使用单通道。改动在新的 ACP 进程生效 |
-| 文件编辑后端 | Standard、PTC、Creator 及其旧别名默认使用 Pi 批量编辑。可选 DSH 原生 `edit`，或选「第三方 edit」让同作用域的插件独立注册。重载配置后生效。三种选择都保留 `apply_patch`，Minimal 与独立第三方预设不变 |
-| Standard 渐进披露 | 默认按需加载能确认来源的次要内置工具。第三方同名工具不自动继承此策略。工具显式声明的 `deferLoading` 优先 |
-| Antigravity 默认身份 | DSH 通过 `antigravity-acp` 推理时，替换精确匹配的上游默认身份。保留 Creator 附加说明、自定义身份及其他提供商的提示词。AGY Native 保留原生身份，不附加 DSH 默认 coding-agent persona；Web 开发上下文由组合包禁用 |
+插件设置页提供「导入原生 AGY 会话」区块，用于将本机原版 Antigravity CLI 产生的历史会话安全导入到 DSH：
+
+- **只读扫描**：点击「扫描会话」仅以只读模式（含 WAL 快照回退）枚举 `~/.gemini/<appDataDir>/conversations/*.db` 中合法 UUID 命名的普通文件，提取标题/首句预览、脱敏工作目录标签、步数、最近活跃时间及最近一次生成的 Token 用量与上下文上限，按最近活跃时间倒序展示。损坏库、0 步空会话、schema 不兼容库、符号链接、插件内部代理会话（如 `agy2dsh-bridge`）及已由 `AgyStateStore` 追踪的副本会自动跳过。
+- **隔离副本与纯 Provider 投影**：点击「导入」始终通过 SQLite `VACUUM INTO` 派生带有全新 UUID 的独立副本并仅在副本上重绑轨迹与步骤标识，**绝不修改原 AGY `.db` 文件**；随后将可读对话、检查点摘要与原生工具调用/结果摘要投影为 DSH format v4 事件流写入新建的 DSH 会话（模型设为 `antigravity-acp`，运行在用户当前默认 DSH 预设与 Agent Loop 上）。
+- **去重与生命周期回收**：源 UUID 登记在 `AgyStateStore` 的 `imported_sources` 表中并标记为「已导入」，防止重复导入。删除导入出的 DSH 会话后，派生的自有副本自动回收，源 UUID 标记随之释放且原 AGY 库保持完整。
 
 ## 宿主 CLI 与管理权限
 
-### 导入原生 AGY 会话
+「宿主 CLI」区域显示只读诊断：CLI 版本、AGY 运行副本状态、Google 登录缓存状态、ACP 模型探测来源、上下文窗口实测/估计统计、上次 AGY 模型调用结果与预计 MCP 通道。
 
-插件设置页提供「导入原生 AGY 会话」区块，用于将本机原版 Antigravity CLI 产生的历史会话安全接管进 DSH：
+插件在 DSH 已认证浏览器连接上挂载 `POST /api/agy2dsh.host-actions`，强制校验 `X-Agy2dsh-Action: 1`、`Content-Type: application/json`、`Sec-Fetch-Site !== 'cross-site'`、512 字节请求体上限与严格字段白名单，不暴露凭据或宿主机绝对路径：
 
-- **只读扫描**：点击「扫描会话」仅以只读模式（含 WAL 快照回退）枚举配置目录下合法 UUID 命名的 `~/.gemini/<appDataDir>/conversations/*.db`，提取标题/首句预览、脱敏工作目录标签、步数、最近活跃时间及最近一次生成的 Token 用量与上下文上限，按最近活跃时间倒序展示。损坏库、0 步空会话、schema 不兼容库、符号链接、插件内部代理会话（如 `agy2dsh-bridge`）及已由 `AgyStateStore` 追踪的副本会自动跳过。
-- **隔离副本接管**：点击「导入」始终通过 SQLite `VACUUM INTO` 派生带有全新 UUID 的独立副本并仅在副本上重绑轨迹与步骤标识，**绝不修改原 AGY `.db` 文件**。源 UUID 会登记在 `AgyStateStore` 中并标记为「已导入」，防止重复导入（删除导入出的 DSH 会话后，派生的自有副本自动回收，源 UUID 标记随之释放且原 AGY 库保持完整）。
-- **目标预设选择**：
-  - **AGY Native（`agy-native`，默认）**：将用户消息、助手回复、工具调用与工具结果无损投影写入新建 DSH 会话事件流，并在 `AgyStateStore` 中登记派生副本与检查点摘要边界；首轮发言直接走 `session/load` 续跑并纳入 DSH 压缩器与步级钩子管理。
-  - **DSH 桥接模式（`standard`、`ptc`、`minimal`、`cordis`）**：将可读对话与原生工具执行摘要投影写入新建 DSH 会话并绑定 `antigravity-acp` 模型选择，下一轮直接切入 DSH 提示词与 MCP 工具集继续。
-- **安全与权限边界**：列出与导入请求均位于 DSH 已认证浏览器连接与 `X-Agy2dsh-Action: 1` / 同站校验之内；导入动作仅接受白名单 UUID 与目标预设，不接受调用方传入任何路径或参数，不返回完整宿主机路径、凭据或 Token，且在只读部署（`writable: false`）下禁用并拒绝导入。
+- 常规动作：`status`、`list-native-sessions`、`import-native-session`（只读部署拒绝导入并返回 `403 read-only-deployment`）。
+- 高权限管理动作（`version`、`install`、`update`、`login`）默认全部关闭，仅当宿主管理员显式配置 `AGY2DSH_WEB_ACTION_ORIGIN`（精确浏览器 Origin，仅限 HTTPS 或回环 HTTP）与 `AGY2DSH_WEB_ACTIONS` 白名单时才会开放。
 
-「宿主 CLI」分别显示系统程序、兼容副本、登录缓存、MCP 通道、目录探测、模型窗口来源和最近调用结果。「刷新」更新诊断信息。登录缓存和目录可见性无法证明某个模型的在线权限或额度。目录探测失败时，选择器标注「备用 · 未验证」，主动发现会报告失败。成功目录缓存五分钟，登录或配置变化后会重新探测。窗口优先采用该模型的实测值，目录内部分已知系列使用估值，缺少依据时不填。
+## 进程权限与沙箱（宿主配置）
 
-**自动准备运行副本与浏览器管理操作相互独立。** 宿主加载插件后会自动准备兼容副本。浏览器触发的版本探测、托管 CLI 安装、更新和交互登录默认关闭，不影响自动准备。宿主若已授权这些操作，页面只显示当前条件允许的按钮。
+`permission` 属于宿主级引导配置（通过 `cordis.patch.yml` 配置，不开放浏览器表单修改）：
 
-- `version` 只运行已发现的 CLI 的 `--version`。`install` 只在没有 CLI 时可用，`update` 只更新插件管理的 CLI。两者按 Google 官方清单校验下载，不替换系统程序，也不会改变兼容副本锁定的版本。
-- `login` 需要宿主已连接交互终端。Google 登录过程、授权链接和设备码留在宿主终端。浏览器不接收凭据、账号、凭据路径或子进程原始输出。
-- 管理策略由宿主端的 `AGY2DSH_WEB_ACTIONS` 与 `AGY2DSH_WEB_ACTION_ORIGIN` 限定。只有已认证的连接、明确授权的操作与完全匹配的浏览器来源才可执行。来源须为 HTTPS 或回环 HTTP，不能含路径或通配符。请求只接受固定动作，不能指定程序、参数、目录或下载地址。共享宿主上的授权适用于该来源下所有获准访问的用户。
-
-实现见[设置表单](../src/webui/client.js)、[宿主操作](../src/webui/host-actions.mjs)和[摘要回退](../src/dsh-plugin/llm-provider.mjs)。
+- `permission.defaultPreset`：`workspace-write`（默认）/`read-only` / `danger-full-access`，映射至官方 `--sandbox` 或 `--dangerously-skip-permissions`。
+- `permission.sandbox.enabled`（Linux）：开启后对非 `danger-full-access` 模式启用 `bubblewrap`（`bwrap`）进程级文件系统隔离；`read-only` 缺少可用 `bwrap` 时拒绝启动。
+- `acp.nativeInvocationHooks`：可选开启基于隔离 `--gemini-dir` 临时视图的 `PreInvocation` / `PostToolUse` / `Stop` 步级钩子，不改写宿主 `~/.gemini/config/hooks.json`。

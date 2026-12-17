@@ -20,7 +20,6 @@ import {
   scanNativeSessions,
 } from '../src/acp/native-import.mjs'
 import { proto } from '../src/acp/protobuf.mjs'
-import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 import { createHostActionHandler, hostActionPolicy } from '../src/webui/host-actions.mjs'
 import { normalizeConfig } from '../src/config.mjs'
 import { fixture } from './fixtures/sqlite-seed.mjs'
@@ -236,7 +235,7 @@ test('scanNativeSessions extracts metadata read-only, sorts by activity, and ski
   assert.equal(sha256File(newer.filePath), newerShaBefore)
 })
 
-test('agy-native import isolates via VACUUM INTO, preserves source SHA-256, passes DSH format v4 validation, resumes via session/load, and cleans up on delete', async (t) => {
+test('pure Provider import isolates via VACUUM INTO, preserves source SHA-256, projects DSH format v4 history on default preset, blocks duplicates, and cleans up on delete', async (t) => {
   const f = fixture(t)
   const stateFile = join(f.cwd, 'state', 'sessions.json')
   const store = new AgyStateStore(stateFile)
@@ -249,39 +248,28 @@ test('agy-native import isolates via VACUUM INTO, preserves source SHA-256, pass
     acp: { geminiDir: f.cwd, executable: '/bin/true' },
   })
 
-  const { connect, calls } = createFakeAcpConnector()
   let liveSession
-  let liveAgent
   let validateLogFn
 
   const imported = await importNativeSession({
     config,
     stateStore: store,
     sourceNativeId: src.nativeId,
-    presetId: 'agy-native',
     createSession: async ({ cwd, presetId }) => {
-      const created = await createRealDshSession({ cwd: cwd || f.cwd, presetId })
+      assert.equal(presetId, undefined, 'default import should delegate preset choice to DSH default preset')
+      const created = await createRealDshSession({ cwd: cwd || f.cwd, presetId: 'standard' })
       liveSession = created.session
       validateLogFn = created.validateSessionLog
-      liveAgent = new AgyAcpAgent({
-        ctx: { get: () => undefined },
-        agentCtx: { get: () => undefined },
-        session: liveSession,
-        config,
-        stateStore: store,
-        presetId,
-        connect,
-      })
-      return { session: liveSession, agent: liveAgent, sessionId: created.sessionId }
+      return { session: liveSession, agent: null, sessionId: created.sessionId, presetId: 'standard' }
     },
   })
 
   // Source DB SHA-256 is byte-identical
   assert.equal(sha256File(src.filePath), sourceShaBefore)
-  assert.equal(imported.presetId, 'agy-native')
-  assert.equal(imported.mode, 'agy-native')
+  assert.equal(imported.presetId, 'standard')
+  assert.equal(imported.mode, 'dsh-bridge')
   assert.notEqual(imported.adoptedNativeId, src.nativeId)
-  assert.equal(imported.projectedMessages, 4)
+  assert.equal(imported.projectedMessages, 2)
 
   // Cloned DB exists and is rebound to adoptedNativeId
   const clonedPath = conversationStorePath(f.cwd, imported.adoptedNativeId)
@@ -299,17 +287,19 @@ test('agy-native import isolates via VACUUM INTO, preserves source SHA-256, pass
   const snapshot = liveSession.snapshotEvents()
   validateLogFn(snapshot)
   const derived = liveSession.deriveMessages()
-  assert.equal(derived.length, 4)
+  assert.equal(derived.length, 2)
   assert.equal(derived[0].role, 'user')
   assert.equal(derived[1].role, 'assistant')
-  assert.equal(derived[1].content.some((b) => b.type === 'tool-call' && b.id === 'call_1'), true)
-  assert.equal(derived[2].role, 'tool')
-  assert.equal(derived[2].toolCallId, 'call_1')
-  assert.equal(derived[3].role, 'assistant')
+  const assistantText = derived[1].content.map((b) => b.text).join('\n')
+  assert.match(assistantText, /\[AGY tool: view_file/)
+  assert.match(assistantText, /demo-repo/)
+  assert.match(assistantText, /The repository is demo-repo v1\.0\.0\./)
+  const selectionEvent = snapshot.findLast((e) => e.type === 'model/selection')
+  assert.equal(selectionEvent?.data?.provider, 'antigravity-acp')
 
   // Duplicate import is blocked and scan shows imported badge
   await assert.rejects(
-    () => importNativeSession({ config, stateStore: store, sourceNativeId: src.nativeId, presetId: 'agy-native' }),
+    () => importNativeSession({ config, stateStore: store, sourceNativeId: src.nativeId }),
     (err) => err.code === 'AGY_ALREADY_IMPORTED',
   )
   const scannedAfter = scanNativeSessions({ geminiDir: f.cwd, stateStore: store })
@@ -317,36 +307,8 @@ test('agy-native import isolates via VACUUM INTO, preserves source SHA-256, pass
   assert.equal(scannedAfter[0].nativeId, src.nativeId)
   assert.equal(scannedAfter[0].imported?.dshSessionId, imported.sessionId)
 
-  // Cold-start new AgyAcpAgent instance on the same session: first send() MUST go straight to session/load!
-  const agentErrors = []
-  const coldAgent = new AgyAcpAgent({
-    ctx: { get: () => undefined },
-    agentCtx: { get: () => undefined },
-    session: liveSession,
-    config,
-    stateStore: store,
-    presetId: 'agy-native',
-    connect,
-    emitAgentEvent: (name, payload) => {
-      if (name === 'agent/error') agentErrors.push(payload?.error?.stack || String(payload?.error))
-    },
-  })
-  assert.equal(coldAgent.nativeId, imported.adoptedNativeId)
-  assert.equal(coldAgent.nativeCheckpoint?.conversationId, imported.adoptedNativeId)
-  coldAgent.send('Please continue from where we stopped.')
-  await coldAgent.whenIdle()
-  await coldAgent.dispose()
-  assert.deepEqual(agentErrors, [])
-  assert.ok(calls.some((c) => c.method === 'session/load' && c.params.sessionId === imported.adoptedNativeId),
-    `expected session/load for ${imported.adoptedNativeId}, got: ${JSON.stringify(calls)}, tail=${JSON.stringify(liveSession.snapshotEvents().slice(-4))}`)
-  assert.equal(calls.some((c) => c.method === 'session/new'), false, 'must resume via session/load instead of creating a blank session')
-
-  // Source DB STILL byte-identical after live continuation
-  assert.equal(sha256File(src.filePath), sourceShaBefore)
-
   // Deleting the imported DSH session reclaims the owned clone, frees imported_sources, and leaves source untouched
-  const latestSaved = store.get(imported.sessionId)
-  assert.equal(store.delete(imported.sessionId, { expectedRevision: latestSaved.revision }), true)
+  assert.equal(store.delete(imported.sessionId), true)
   const swept = await collectConversations(store)
   assert.equal(swept.collected, 1)
   assert.equal(existsSync(clonedPath), false, 'owned clone should be removed after session deletion')
@@ -425,12 +387,11 @@ test('checkpointed native AGY conversations project the checkpoint summary and p
     config,
     stateStore: store,
     sourceNativeId: src.nativeId,
-    presetId: 'agy-native',
     createSession: async ({ cwd, presetId }) => {
-      const created = await createRealDshSession({ cwd: cwd || f.cwd, presetId })
+      const created = await createRealDshSession({ cwd: cwd || f.cwd, presetId: presetId || 'standard' })
       liveSession = created.session
       validateLogFn = created.validateSessionLog
-      return { session: liveSession, agent: null, sessionId: created.sessionId }
+      return { session: liveSession, agent: null, sessionId: created.sessionId, presetId: 'standard' }
     },
   })
 
@@ -471,8 +432,8 @@ test('host-actions enforces strict validation, read-only gating, and safe saniti
       importCalls.push({ nativeId, presetId })
       return {
         sessionId: 'ses_created_1',
-        presetId,
-        mode: presetId === 'agy-native' ? 'agy-native' : 'dsh-bridge',
+        presetId: presetId || 'standard',
+        mode: 'dsh-bridge',
         title: 'Test session',
         sourceNativeId: nativeId,
         adoptedNativeId: randomUUID(),
@@ -503,15 +464,16 @@ test('host-actions enforces strict validation, read-only gating, and safe saniti
   assert.equal('secretFieldThatMustBeStripped' in listedBody.sessions[0], false)
   assert.equal(listedBody.sessions[0].cwdLabel, '…/work/project')
 
-  // Reject invalid UUID, path traversal, unknown preset, and unexpected keys
+  // Reject invalid UUID, path traversal, retired/invalid preset, and unexpected keys
   assert.equal((await handler(req({ action: 'import-native-session', nativeId: '../etc/passwd' }))).status, 400)
-  assert.equal((await handler(req({ action: 'import-native-session', nativeId: validId, presetId: 'shell-inject' }))).status, 400)
+  assert.equal((await handler(req({ action: 'import-native-session', nativeId: validId, presetId: 'agy-native' }))).status, 400)
+  assert.equal((await handler(req({ action: 'import-native-session', nativeId: validId, presetId: 'bad preset!' }))).status, 400)
   assert.equal((await handler(req({ action: 'import-native-session', nativeId: validId, geminiDir: '/evil' }))).status, 400)
 
   // Read-only deployment blocks import but allows listing
   writable = false
   assert.equal((await handler(req({ action: 'list-native-sessions' }))).status, 200)
-  const roRes = await handler(req({ action: 'import-native-session', nativeId: validId, presetId: 'agy-native' }))
+  const roRes = await handler(req({ action: 'import-native-session', nativeId: validId }))
   assert.equal(roRes.status, 403)
   assert.equal((await roRes.json()).code, 'read-only-deployment')
   assert.equal(importCalls.length, 0)
@@ -528,7 +490,7 @@ test('host-actions enforces strict validation, read-only gating, and safe saniti
   assert.deepEqual(importCalls, [{ nativeId: validId, presetId: 'ptc' }])
 })
 
-test('WebUI NativeImportSection scans sessions, defaults to agy-native, imports selected session, and disables controls when read-only', async () => {
+test('WebUI NativeImportSection scans sessions, imports on user default preset without preset picker, and disables controls when read-only', async () => {
   const validId = randomUUID()
   const calls = []
   let importedState = null
@@ -599,10 +561,10 @@ test('WebUI NativeImportSection scans sessions, defaults to agy-native, imports 
       }
     }
     if (action === 'import-native-session') {
-      importedState = { dshSessionId: 'ses_new_99', presetId: payload.presetId, importedAt: '2026-06-01T10:01:00.000Z' }
+      importedState = { dshSessionId: 'ses_new_99', presetId: 'standard', importedAt: '2026-06-01T10:01:00.000Z' }
       return {
         ok: true,
-        session: { sessionId: 'ses_new_99', presetId: payload.presetId, mode: 'agy-native', title: 'Legacy AGY chat' },
+        session: { sessionId: 'ses_new_99', presetId: 'standard', mode: 'dsh-bridge', title: 'Legacy AGY chat' },
       }
     }
     return { ok: true, binary: { found: true }, auth: 'authenticated', mcp: { detected: 'unified' }, actions: {} }
@@ -645,7 +607,7 @@ test('WebUI NativeImportSection scans sessions, defaults to agy-native, imports 
 
   // 3. After import: banner displays created sessionId & button is replaced by imported badge
   view = render()
-  assert.ok(calls.some((c) => c.action === 'import-native-session' && c.payload?.nativeId === validId && c.payload?.presetId === 'agy-native'))
+  assert.ok(calls.some((c) => c.action === 'import-native-session' && c.payload?.nativeId === validId && c.payload?.presetId === undefined))
   const banner = findAll(view, (n) => n.type === 'div' && n.props?.role === 'status' && n.children.some((c) => String(c).includes('ses_new_99')))[0]
   assert.ok(banner)
   assert.equal(findAll(view, (n) => n.type === 'Button' && n.children.includes('importButton')).length, 0)
@@ -714,19 +676,19 @@ test('AgyStateStore upgrades cleanly from v3 to v4 and interrupted tool-calls ar
     config,
     stateStore: store,
     sourceNativeId: srcId,
-    presetId: 'agy-native',
     createSession: async ({ cwd, presetId }) => {
-      const created = await createRealDshSession({ cwd: cwd || f.cwd, presetId })
+      const created = await createRealDshSession({ cwd: cwd || f.cwd, presetId: presetId || 'standard' })
       liveSession = created.session
       validateLogFn = created.validateSessionLog
-      return { session: liveSession, agent: null, sessionId: created.sessionId }
+      return { session: liveSession, agent: null, sessionId: created.sessionId, presetId: 'standard' }
     },
   })
 
   validateLogFn(liveSession.snapshotEvents())
   const derived = liveSession.deriveMessages()
-  assert.equal(hasNativeGaps({ messages: derived }), false, 'interrupted tool-call must be closed with a synthetic error tool/result')
-  const syntheticResult = derived.find((m) => m.role === 'tool' && m.toolCallId === 'call_interrupted')
-  assert.ok(syntheticResult)
-  assert.equal(syntheticResult.isError, true)
+  assert.equal(hasNativeGaps({ messages: derived }), false)
+  assert.equal(derived.length, 2)
+  const summaryText = derived[1].content.map((b) => b.text).join('\n')
+  assert.match(summaryText, /run_command/)
+  assert.match(summaryText, /interrupted/)
 })

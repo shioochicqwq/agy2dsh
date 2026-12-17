@@ -5,11 +5,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_APP_DATA_DIR } from './agy-auth.mjs'
 import { inspectNativeBackgroundTasks } from './agy-protocol-adapter.mjs'
 import { conversationStorePath, deleteConversation } from './conversation-store.mjs'
-import { DSH_APP_DATA } from './dsh-generation.mjs'
 import { IMPORT_SCHEMA } from './native-history.mjs'
 import { one } from './protobuf.mjs'
 import { extractAgyReplayPayload } from './reconcile.mjs'
 
+const LEGACY_DSH_APP_DATA = 'agy2dsh/dsh-provider'
 const UUID_DB_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.db$/i
 const OWNED_AGENT_NAME_RE = /^(?:agy2dsh-|agy-optimized-)/
 const DEFAULT_ORPHAN_GRACE_MS = 15 * 60_000
@@ -56,7 +56,7 @@ export async function sweepOwnedOrphanConversations(
   store,
   {
     geminiDir,
-    appDataDirs = [DEFAULT_APP_DATA_DIR, DSH_APP_DATA],
+    appDataDirs = [DEFAULT_APP_DATA_DIR, LEGACY_DSH_APP_DATA],
     graceMs = DEFAULT_ORPHAN_GRACE_MS,
     now = Date.now(),
     remove = deleteConversation,
@@ -97,7 +97,7 @@ export async function sweepOwnedOrphanConversations(
         skipped++
         continue
       }
-      const ownedByPath = appDataDir === DSH_APP_DATA
+      const ownedByPath = appDataDir === LEGACY_DSH_APP_DATA
       const ownedByReceipt = !ownedByPath && hasImportedCheckpointMarker(dbFile)
       const agentName = (!ownedByPath && !ownedByReceipt) ? readAgentNameFromDb(dbFile) : ''
       const ownedByAgent = OWNED_AGENT_NAME_RE.test(agentName)

@@ -19,29 +19,14 @@ window.__ModuleLoader__.load({
     const slot = 'plugins.bundle.config'
 
     const en = {
-      sectionAdapter: 'Adapter',
+      sectionAdapter: 'Provider',
       sectionCompactor: 'Compactor',
       sectionImport: 'Import native AGY sessions',
       sectionHost: 'Host CLI',
-      mode: 'Adapter fallback preset',
-      modeHelp: 'Fallback preset used when a session does not explicitly select one.',
       channel: 'MCP channel',
       channelHelp: 'Applies to new ACP hosts. auto selects automatically; unified or dual forces a mode.',
-      stockDshMode: 'Use stock DSH mode',
-      stockDshModeHelp: 'Keep stock DSH behavior for all sessions by default. Turn off for Custom Mode to enable AGY-only enhancements (such as Pi batch edit and Standard progressive disclosure); non-AGY sessions always remain stock DSH.',
-      piEdit: 'File edit backend',
-      piEditHelp: 'Applies to AGY sessions when stock DSH mode is off. External leaves edit to another plugin while keeping stock apply_patch (reload required for external).',
-      pi: 'Pi batch edit',
-      stock: 'Stock DSH edit',
-      external: 'Third-party edit',
-      disclosure: 'Standard progressive disclosure',
-      disclosureHelp: 'Defers tool definitions on demand for AGY sessions in Standard mode when stock DSH mode is off. Applies on the next invocation.',
       identity: 'Antigravity default identity',
-      provider: 'Summary model',
-      summaryScope: 'Summary model scope',
-      summaryScopeHelp: 'Choose whether the summary model applies only to AGY Native or to all modes (Standard, PTC, Minimal, Creator, and AGY Native).',
-      summaryScopeAgyNative: 'AGY Native only',
-      summaryScopeAll: 'All modes',
+      identityHelp: 'Replaces exact stock DSH default persona with the Antigravity identity at the antigravity-acp boundary without modifying other providers or custom personas.',
       fallbackEnabled: 'Enable compaction fallback',
       fallbackEnabledHelp: 'If the full history exceeds the AGY replay limit, another model can summarize it. Turning this off keeps your selection and stops fallback requests.',
       fallback: 'Compaction fallback model',
@@ -112,9 +97,7 @@ window.__ModuleLoader__.load({
       'auth.expired': 'Expired',
       'auth.invalid': 'Unavailable',
       'auth.unknown': 'Unknown',
-      importHelp: 'Reads local Antigravity CLI conversations read-only and adopts an isolated SQLite copy into a new DSH session without modifying the original database.',
-      importPreset: 'Target preset',
-      importPresetHelp: 'AGY Native preserves the native SQLite context and resumes via session/load. DSH modes project readable conversation and tool summaries for DSH prompts and MCP tools.',
+      importHelp: 'Reads local Antigravity CLI conversations read-only, isolates a VACUUM INTO copy without modifying the original database, and projects readable history and tool summaries into a new DSH session on your default preset using antigravity-acp.',
       importScan: 'Scan sessions',
       importScanning: 'Scanning…',
       importHint: 'Click Scan sessions to discover native AGY conversations on this host.',
@@ -129,29 +112,14 @@ window.__ModuleLoader__.load({
     }
 
     const zh = {
-      sectionAdapter: '适配器',
+      sectionAdapter: '模型提供商',
       sectionCompactor: '压缩器',
       sectionImport: '导入原生 AGY 会话',
       sectionHost: '宿主 CLI',
-      mode: '适配器回退模式',
-      modeHelp: '会话未显式指定预设时使用的默认回退模式。',
       channel: 'MCP 通道',
       channelHelp: '在新 ACP 宿主生效。auto 自动匹配，unified 或 dual 强制指定通道模式。',
-      stockDshMode: '使用原版 DSH 模式',
-      stockDshModeHelp: '默认所有会话保持原版 DSH 行为。关闭后进入定制模式，仅对 AGY 会话启用 Pi 批量编辑与 Standard 渐进披露等定制优化；非 AGY 会话始终保持原版 DSH。',
-      piEdit: '文件编辑后端',
-      piEditHelp: '关闭「使用原版 DSH 模式」后仅对 AGY 会话生效。选择第三方时本插件不注册 edit，原生 apply_patch 仍保留（第三方需重载生效）。',
-      pi: 'Pi 批量编辑',
-      stock: 'DSH 原生 edit',
-      external: '第三方 edit',
-      disclosure: 'Standard 渐进披露',
-      disclosureHelp: '关闭「使用原版 DSH 模式」后，在 Standard 模式的 AGY 会话中按需延迟披露工具定义，下次调用生效。',
       identity: 'Antigravity 默认身份',
-      provider: '压缩模型',
-      summaryScope: '压缩模型生效范围',
-      summaryScopeHelp: '选择压缩模型仅对 AGY Native 生效，还是对所有模式（Standard、PTC、Minimal、Creator 与 AGY Native）生效。',
-      summaryScopeAgyNative: '仅 AGY Native',
-      summaryScopeAll: '所有模式',
+      identityHelp: '在 antigravity-acp 边界将精确匹配的 DSH 默认身份替换为 Antigravity 身份，不影响自定义身份与其他模型提供商。',
       fallbackEnabled: '启用压缩回退',
       fallbackEnabledHelp: '整段历史超过 AGY 重放上限时，可由其他模型生成摘要。关闭后保留已选模型，不再发送回退请求。',
       fallback: '压缩回退模型',
@@ -222,9 +190,7 @@ window.__ModuleLoader__.load({
       'auth.expired': '已过期',
       'auth.invalid': '不可用',
       'auth.unknown': '未知',
-      importHelp: '只读扫描本机原生 Antigravity CLI 旧会话，并通过隔离的 SQLite 副本安全接管到新建的 DSH 会话中，绝不修改原 AGY 数据库。',
-      importPreset: '导入目标预设',
-      importPresetHelp: 'AGY Native 无损保留派生 SQLite 副本并通过 session/load 直接续跑；DSH 桥接模式会投影可读对话与工具摘要，以切换至 DSH 提示词与 MCP 工具集继续。',
+      importHelp: '只读扫描本机原生 Antigravity CLI 旧会话，通过 VACUUM INTO 派生隔离副本（绝不修改原库），并将可读对话与工具结果摘要导入为新的 DSH 会话（使用当前默认 DSH 预设与 antigravity-acp 模型）。',
       importScan: '扫描会话',
       importScanning: '扫描中…',
       importHint: '点击「扫描会话」发现本机可导入的原生 AGY 旧会话。',
@@ -746,21 +712,11 @@ window.__ModuleLoader__.load({
     }
 
     function NativeImportSection({ id, call, disabled, t }) {
-      const [presetId, setPresetId] = R.useState('agy-native')
       const [scanState, setScanState] = R.useState({ scanned: false, sessions: [] })
       const [scanning, setScanning] = R.useState(false)
       const [importingId, setImportingId] = R.useState(null)
       const [lastImported, setLastImported] = R.useState(null)
       const [error, setError] = R.useState(null)
-
-      const presetOptions = [
-        { id: 'agy-native', label: 'AGY Native' },
-        { id: 'standard', label: 'DSH Standard' },
-        { id: 'ptc', label: 'PTC' },
-        { id: 'minimal', label: 'Minimal' },
-        { id: 'cordis', label: 'Creator' },
-      ]
-      const presetSelectId = id + '-preset'
 
       const scan = async () => {
         if (scanning) return
@@ -788,7 +744,7 @@ window.__ModuleLoader__.load({
         setError(null)
         setLastImported(null)
         try {
-          const res = await call('import-native-session', { nativeId, presetId })
+          const res = await call('import-native-session', { nativeId })
           if (res?.ok && res.session) {
             setLastImported(res.session)
             const listed = await call('list-native-sessions').catch(() => null)
@@ -834,22 +790,6 @@ window.__ModuleLoader__.load({
             scanning ? t('importScanning') : scanState.scanned ? t('refresh') : t('importScan'),
           ),
         },
-        h(SettingRow, {
-          label: t('importPreset'),
-          labelId: presetSelectId + '-label',
-          htmlFor: presetSelectId,
-          help: t('importPresetHelp'),
-          divider: false,
-          control: h(Picker, {
-            id: presetSelectId,
-            labelId: presetSelectId + '-label',
-            label: t('importPreset'),
-            value: presetId,
-            options: presetOptions,
-            disabled: disabled || importingId !== null,
-            pick: (next) => setPresetId(next),
-          }),
-        }),
         lastImported
           ? h(
               'div',
@@ -970,37 +910,12 @@ window.__ModuleLoader__.load({
       const disabled = saving || !snap.writable
       const inherit = { id: '', label: t('inherit') }
 
-      const modes = {
-        standard: 'DSH Standard',
-        ptc: 'PTC',
-        minimal: 'Minimal',
-        cordis: 'Creator',
-        'agy-native': 'AGY Native',
-      }
-      const fallback = effective('defaultPreset') ?? ''
-      const mode =
-        fallback === 'agy-optimized-e2' || fallback === 'agy-optimized-preview'
-          ? 'agy-native'
-          : fallback.replace(/^agy-dsh-(standard|ptc|minimal|cordis)$/, '$1')
-      const modeOptions = [inherit, ...Object.entries(modes).map(([id, label]) => ({ id, label }))]
-
       const channelOptions = [inherit, ...['auto', 'unified', 'dual'].map((x) => ({ id: x, label: x }))]
-      const editOptions = [
-        { id: 'pi', label: t('pi') },
-        { id: 'stock', label: t('stock') },
-        { id: 'external', label: t('external') },
-      ]
-      const summaryScopeOptions = [
-        { id: 'agy-native', label: t('summaryScopeAgyNative') },
-        { id: 'all', label: t('summaryScopeAll') },
-      ]
       const nativeCheckpointPolicyOptions = [
         { id: 'ask', label: t('nativeCheckpointPolicyAsk') },
         { id: 'dsh-recompact', label: t('nativeCheckpointPolicyDshRecompact') },
         { id: 'keep-agy', label: t('nativeCheckpointPolicyKeepAgy') },
       ]
-      const stockDshMode = effective('enhancements.useStockDshMode') !== false
-      const summaryScope = effective('compactor.summarizationScope') === 'all' ? 'all' : 'agy-native'
       const interceptNativeAutoCheckpoint = effective('compactor.interceptNativeAutoCheckpoint') === true
       const rawCheckpointPolicy = effective('compactor.nativeCheckpointPolicy')
       const nativeCheckpointPolicy = ['ask', 'dsh-recompact', 'keep-agy'].includes(rawCheckpointPolicy)
@@ -1008,17 +923,16 @@ window.__ModuleLoader__.load({
         : 'ask'
 
       const fallbackEnabled = effective('compactor.fallbackEnabled') !== false
-      function modelRow(kind) {
-        const isFallback = kind === 'fallback'
-        const pk = `compactor.${kind}Provider`
-        const mk = `compactor.${kind}Model`
+      function fallbackModelRow() {
+        const pk = 'compactor.fallbackProvider'
+        const mk = 'compactor.fallbackModel'
         const p = effective(pk)
         const m = effective(mk)
         const value = p && m ? JSON.stringify([p, m]) : ''
-        const options = [isFallback ? { id: '', label: t('fallbackAuto') } : inherit]
+        const options = [{ id: '', label: t('fallbackAuto') }]
         let valueLabel = value ? undefined : options[0].label
         for (const g of groups) {
-          if (!g.models?.length || (isFallback && g.id === 'antigravity-acp')) continue
+          if (!g.models?.length || g.id === 'antigravity-acp') continue
           const groupName = g.name || g.id
           options.push({ type: 'label', id: 'provider:' + g.id, text: groupName })
           for (const v of g.models) {
@@ -1031,18 +945,18 @@ window.__ModuleLoader__.load({
         if (value && !valueLabel) {
           valueLabel = p + ' / ' + m
           // Keep a missing route visible without offering AGY as its own fallback.
-          if (!isFallback || p !== 'antigravity-acp') {
+          if (p !== 'antigravity-acp') {
             options.push({ type: 'separator', id: 'sep-current' }, { id: value, label: valueLabel })
           }
         }
-        const id = baseId + '-' + kind
+        const id = baseId + '-fallback'
         const labelId = id + '-label'
-        const label = t(isFallback ? 'fallback' : 'provider')
+        const label = t('fallback')
         return h(SettingRow, {
-          label, labelId, htmlFor: id, divider: isFallback,
-          help: isFallback ? t('fallbackHelp') : undefined,
+          label, labelId, htmlFor: id, divider: true,
+          help: t('fallbackHelp'),
           control: h(Picker, {
-            id, labelId, label, value, valueLabel, options, disabled: disabled || (isFallback && !fallbackEnabled),
+            id, labelId, label, value, valueLabel, options, disabled: disabled || !fallbackEnabled,
             pick: (next) => {
               const [provider, model] = next ? JSON.parse(next) : [null, null]
               change({ [pk]: provider, [mk]: model })
@@ -1051,10 +965,7 @@ window.__ModuleLoader__.load({
         })
       }
 
-      const modeId = baseId + '-mode'
       const channelId = baseId + '-channel'
-      const editId = baseId + '-edit'
-      const summaryScopeId = baseId + '-summary-scope'
       const nativeCheckpointPolicyId = baseId + '-native-checkpoint-policy'
 
       return h(
@@ -1079,26 +990,11 @@ window.__ModuleLoader__.load({
           Section,
           { id: baseId + '-adapter', title: t('sectionAdapter'), first: true },
           h(SettingRow, {
-            label: t('mode'),
-            labelId: modeId + '-label',
-            htmlFor: modeId,
-            help: t('modeHelp'),
-            divider: false,
-            control: h(Picker, {
-              id: modeId,
-              labelId: modeId + '-label',
-              label: t('mode'),
-              value: mode,
-              options: modeOptions,
-              disabled,
-              pick: (id) => change({ defaultPreset: id || null }),
-            }),
-          }),
-          h(SettingRow, {
             label: t('channel'),
             labelId: channelId + '-label',
             htmlFor: channelId,
             help: t('channelHelp'),
+            divider: false,
             control: h(Picker, {
               id: channelId,
               labelId: channelId + '-label',
@@ -1110,42 +1006,8 @@ window.__ModuleLoader__.load({
             }),
           }),
           h(SettingRow, {
-            label: t('stockDshMode'),
-            help: t('stockDshModeHelp'),
-            control: h(Switch, {
-              checked: stockDshMode,
-              disabled,
-              label: t('stockDshMode'),
-              onChange: (v) => change({ 'enhancements.useStockDshMode': v }),
-            }),
-          }),
-          h(SettingRow, {
-            label: t('piEdit'),
-            labelId: editId + '-label',
-            htmlFor: editId,
-            help: t('piEditHelp'),
-            control: h(Picker, {
-              id: editId,
-              labelId: editId + '-label',
-              label: t('piEdit'),
-              value: effective('enhancements.fileEditBackend') ?? 'pi',
-              options: editOptions,
-              disabled: disabled || stockDshMode,
-              pick: (id) => change({ 'enhancements.fileEditBackend': id }),
-            }),
-          }),
-          h(SettingRow, {
-            label: t('disclosure'),
-            help: t('disclosureHelp'),
-            control: h(Switch, {
-              checked: effective('acp.standardAutoDefer') !== false,
-              disabled: disabled || stockDshMode,
-              label: t('disclosure'),
-              onChange: (v) => change({ 'acp.standardAutoDefer': v }),
-            }),
-          }),
-          h(SettingRow, {
             label: t('identity'),
+            help: t('identityHelp'),
             control: h(Switch, {
               checked: effective('prompt.identity.enabled') !== false,
               disabled,
@@ -1157,25 +1019,10 @@ window.__ModuleLoader__.load({
         h(
           Section,
           { id: baseId + '-compactor', title: t('sectionCompactor'), first: false },
-          modelRow('summarization'),
-          h(SettingRow, {
-            label: t('summaryScope'),
-            labelId: summaryScopeId + '-label',
-            htmlFor: summaryScopeId,
-            help: t('summaryScopeHelp'),
-            control: h(Picker, {
-              id: summaryScopeId,
-              labelId: summaryScopeId + '-label',
-              label: t('summaryScope'),
-              value: summaryScope,
-              options: summaryScopeOptions,
-              disabled,
-              pick: (id) => change({ 'compactor.summarizationScope': id }),
-            }),
-          }),
           h(SettingRow, {
             label: t('fallbackEnabled'),
             help: t('fallbackEnabledHelp'),
+            divider: false,
             control: h(Switch, {
               checked: fallbackEnabled,
               disabled,
@@ -1183,7 +1030,7 @@ window.__ModuleLoader__.load({
               onChange: (v) => change({ 'compactor.fallbackEnabled': v }),
             }),
           }),
-          modelRow('fallback'),
+          fallbackModelRow(),
           catalogBad
             ? h(
                 'div',

@@ -3,9 +3,6 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
-import { AgyStateStore } from '../src/acp/state-store.mjs'
-import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
-import { normalizeConfig } from '../src/config.mjs'
 import { forkConversation, importConversation, readConversationCheckpoint, verifyImport } from '../src/acp/conversation-store.mjs'
 import { checkStepBudget, prepareHistory, supportsImport, verifyStep, wrapInput } from '../src/acp/native-history.mjs'
 import { fields, one, proto, replace } from '../src/acp/protobuf.mjs'
@@ -224,83 +221,4 @@ test('schema drift, workspace/agent mismatch and non-empty seeds never publish a
   assert.throws(() => importConversation({ ...context, agent: 'other' }, history, id), /agent mismatch/)
   assert.throws(() => importConversation({ ...context, cwd: '/' }, history, id), /workspace mismatch/)
   assert.throws(() => importConversation(context, history, '../foreign'), /conversation id/)
-})
-
-test('Native compaction rollback, pre-prompt restart and stale receipt rebuild use only one new prompt', async t => {
-  const { cwd, seed, withDb } = fixture(t)
-  const state = join(cwd, 'state.json')
-  const session = { id: 'test', header: { cwd }, snapshotEvents: () => [], deriveMessages: () => surface, append() {} }
-  const prompts = [], loads = []
-  const configOptions = [{ id: 'model', category: 'model', type: 'select', name: 'Model', currentValue: 'gemini-4-neon',
-    options: [{ name: 'Gemini', value: 'gemini-4-neon' }] }]
-  let fault
-  const open = () => new AgyAcpAgent({ ctx: {}, session, stateStore: new AgyStateStore(state), presetId: 'agy-native',
-    config: normalizeConfig({ acp: { executable: '/unused', geminiDir: cwd } }),
-    connect: opts => ({ close() {}, shutdown() {}, async request(method, params) {
-      if (method === 'initialize') return hello
-      if (method === 'session/new') return { sessionId: seed(), configOptions }
-      if (method === 'session/load') {
-        loads.push(params.sessionId)
-        if (fault === 'disconnect') throw new Error('load failed')
-        if (fault === 'abort') controller.abort()
-        return { sessionId: params.sessionId, configOptions: fault === 'config' ? [] : configOptions }
-      }
-      if (method === 'session/prompt') {
-        prompts.push(params)
-        withDb(params.sessionId, db => db.exec('INSERT INTO gen_metadata(idx) VALUES (0); INSERT INTO executor_metadata(idx) VALUES (0)'))
-        opts.onUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } })
-        return { stopReason: 'end_turn' }
-      }
-      return {}
-    } }),
-  })
-  let agent = open()
-  t.after(() => agent.dispose())
-  const conn = await agent._ensureConnected()
-  const old = agent.nativeId
-  agent.nativeContextDirty = true
-  let controller
-  for (fault of ['disconnect', 'config', 'abort']) {
-    controller = new AbortController()
-    await assert.rejects(agent._rebindCompactedSession(conn, controller.signal), /Compacted history/)
-    assert.equal(agent.nativeId, old)
-    assert.equal(new AgyStateStore(state).get(session.id).nativeId, old)
-  }
-  fault = undefined
-  await agent._rebindCompactedSession(conn, new AbortController().signal)
-  const imported = agent.nativeId
-  assert.notEqual(imported, old)
-  await agent.dispose()
-  agent = open()
-  await agent._ensureConnected()
-  assert.equal(loads.at(-1), imported)
-  assert.equal(prompts.length, 0)
-  await agent.dispose()
-  withDb(imported, db => db.exec('UPDATE steps SET status=7 WHERE idx=0'))
-  agent = open()
-  agent.send('next')
-  await agent.whenIdle()
-  assert.notEqual(loads.at(-1), imported)
-  assert.equal(prompts.length, 1)
-  assert.equal(prompts[0].prompt.map(p => p.text).join(''), 'next')
-  agent.nativeContextDirty = true
-  await agent._rebindCompactedSession(agent.conn, new AbortController().signal)
-  const warm = agent.nativeId
-  session.deriveMessages = () => surface.slice(0, 2)
-  agent.send('edited')
-  await agent.whenIdle()
-  assert.notEqual(agent.nativeId, warm)
-  withDb(agent.nativeId, db => assert.equal(db.prepare('SELECT count(*) n FROM steps').get().n, 2))
-  assert.equal(prompts.length, 2)
-  assert.equal(prompts[1].prompt.map(p => p.text).join(''), 'edited')
-  const completed = agent.nativeId
-  assert.equal(agent.nativeImport, null)
-  assert.equal(agent.nativeCheckpoint.digest, transcriptDigest(surface.slice(0, 2)))
-  session.deriveMessages = () => surface
-  agent.send('added while idle')
-  await agent.whenIdle()
-  assert.notEqual(agent.nativeId, completed)
-  withDb(agent.nativeId, db => assert.equal(db.prepare('SELECT count(*) n FROM steps').get().n, 4))
-  assert.equal(prompts.length, 3)
-  assert.equal(prompts[2].prompt.map(p => p.text).join(''), 'added while idle')
 })

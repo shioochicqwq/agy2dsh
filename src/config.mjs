@@ -1,22 +1,21 @@
 /**
- * Centralized orthogonal configuration for agy2dsh.
+ * Centralized configuration for agy2dsh (pure Antigravity ACP LLM Provider).
  *
- * Orthogonal dimensions:
- *   1. Harness selection (2 groups: agy-native, dsh-native:<mode>,
- *      PLUS any third-party / stock DSH preset using the `antigravity-acp` provider)
- *   2. Permission preset & optional OS sandbox (read-only / workspace-write / danger-full-access)
- *   3. Compactor mode (native vs external; DSH Native & third-party presets use DSH `ctx.compaction`)
- *   4. Remote compatibility (upstream ccch1mneyyy/dsh-Go via native dsh web / ds-harness-remote)
+ * Scoped strictly to the `antigravity-acp` Provider boundary:
+ *   1. ACP runtime & MCP tool bridge (`acp`)
+ *   2. AGY process permission mapping & optional Linux bubblewrap sandbox (`permission`)
+ *   3. AGY identity & outbound prompt compatibility (`prompt`)
+ *   4. AGY compaction budget handling, optional fallback & native checkpoint policy (`compactor`)
+ *   5. Remote interoperability metadata (`remote`)
  *
- * Explicitly distinguishes AGY Native's default native baseline from any
- * user-configured orthogonal overrides.
+ * Legacy preset / agent-factory / edit-override fields from older profiles are
+ * safely ignored during normalization so existing configs upgrade cleanly.
  */
 import { isValidPermissionPreset } from './acp/agy-sandbox.mjs'
 import {
   NATIVE_COMPACT_MAX_OVERRIDE,
   isValidAutoCompactOverride,
 } from './acp/agy-pressure-hint.mjs'
-import { DSH_NATIVE_MODES, isValidPresetId, newSessionPresetId, parsePresetId } from './harness-groups.mjs'
 import { DSH_PINNED_VERSION } from './version.mjs'
 
 export { DSH_PINNED_VERSION }
@@ -24,13 +23,10 @@ export const AGY_PROVIDER_ID = 'antigravity-acp'
 export const DEFAULT_APP_DATA_DIR = 'antigravity-cli'
 
 export const PROGRESSIVE_DISCLOSURE_MODES = Object.freeze(['native', 'fallback'])
-export const FILE_EDIT_BACKENDS = Object.freeze(['pi', 'stock', 'external'])
 export const MCP_CHANNEL_MODES = Object.freeze(['auto', 'unified', 'dual'])
-export const SUMMARIZATION_SCOPES = Object.freeze(['agy-native', 'all'])
 export const NATIVE_CHECKPOINT_POLICIES = Object.freeze(['ask', 'dsh-recompact', 'keep-agy'])
 
 export const DEFAULT_CONFIG = Object.freeze({
-  defaultPreset: 'agy-native',
   acp: Object.freeze({
     // When unset, resolved dynamically via agy-binary.mjs (AGY_BIN -> PATH -> ~/.local/bin/agy -> managed dir).
     executable: process.env.AGY_BIN || process.env.PI_AGY_PATH || undefined,
@@ -38,6 +34,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     geminiDir: undefined,
     appDataDir: DEFAULT_APP_DATA_DIR,
     logDir: undefined,
+    // Optional isolated `--gemini-dir` view with PreInvocation / PostToolUse / Stop hooks.
+    nativeInvocationHooks: false,
     // 0 = no default prompt turn/idle timeout (long shell/test/thinking/approval waits are valid).
     // Set an explicit positive ms value only if you want a hard per-turn deadline.
     turnTimeoutMs: 0,
@@ -45,9 +43,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxConcurrentAuxiliary: 2,
     // 'native': delegate lazy tool disclosure to AGY native MCP lazy loading + call_mcp_tool + read_resource
     //           and use notifications/tools/list_changed for same-PID dynamic tool updates.
-    // 'fallback': explicit legacy fallback using DSH discover_tools + filtered eager tools.
+    // 'fallback': explicit legacy fallback keeping tools eager when no discover_tools surface exists.
     progressiveDisclosure: 'native',
-    standardAutoDefer: true,
     // 'auto': AGY >= 1.5.26 uses a single unified ACP MCP server (`dsh-tools`) with per-tool
     //         `_meta["antigravity/alwaysLoad"]` (no `--ide-mcp-port` or `nc` required);
     //         AGY < 1.5.26 falls back to the 1.5.25 dual-channel (`--ide-mcp-port` + `dsh-deferred`).
@@ -62,6 +59,11 @@ export const DEFAULT_CONFIG = Object.freeze({
       extraWritable: Object.freeze([]),
     }),
   }),
+  prompt: Object.freeze({
+    identity: Object.freeze({
+      enabled: true,
+    }),
+  }),
   compactor: Object.freeze({
     // A hint consumed by AGY where supported; not a proven ACP disabler.
     nativeAutoCompactOverride: NATIVE_COMPACT_MAX_OVERRIDE,
@@ -69,12 +71,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     // `true` for the optional `dsh-guarded` hard-block copy.
     interceptNativeAutoCheckpoint: false,
     nativeCheckpointPolicy: 'ask',
-    summarizationProvider: '',
-    summarizationModel: '',
-    summarizationScope: 'agy-native',
     fallbackEnabled: true,
     // Route used to summarize when the AGY replay budget rejects the history.
-    // Empty means "the deployment default model", read from the host.
+    // Empty means "the deployment default model", read from the host (must be non-AGY).
     fallbackProvider: '',
     fallbackModel: '',
   }),
@@ -92,9 +91,6 @@ function clampInt(value, fallback, min, max) {
 
 export function normalizeConfig(raw = {}) {
   const input = raw && typeof raw === 'object' ? raw : {}
-  const defaultPreset = isValidPresetId(input.defaultPreset)
-    ? newSessionPresetId(input.defaultPreset)
-    : DEFAULT_CONFIG.defaultPreset
 
   const rawAcp = input.acp && typeof input.acp === 'object' ? input.acp : {}
   const acp = {
@@ -111,10 +107,7 @@ export function normalizeConfig(raw = {}) {
     logDir: typeof rawAcp.logDir === 'string' && rawAcp.logDir.trim()
       ? rawAcp.logDir.trim()
       : undefined,
-    // Host-only opt-in for a dedicated, keyless, owner-operated Gemini gateway.
-    nativeStepEndpoint: typeof rawAcp.nativeStepEndpoint === 'string' && rawAcp.nativeStepEndpoint.trim()
-      ? rawAcp.nativeStepEndpoint.trim() : undefined,
-    nativeInvocationHooks: rawAcp.nativeInvocationHooks !== false && !rawAcp.nativeStepEndpoint,
+    nativeInvocationHooks: rawAcp.nativeInvocationHooks === true,
     turnTimeoutMs: rawAcp.turnTimeoutMs === 0 || rawAcp.turnTimeoutMs === null
       ? 0
       : clampInt(rawAcp.turnTimeoutMs, DEFAULT_CONFIG.acp.turnTimeoutMs, 10_000, 86_400_000),
@@ -123,7 +116,6 @@ export function normalizeConfig(raw = {}) {
     progressiveDisclosure: PROGRESSIVE_DISCLOSURE_MODES.includes(rawAcp.progressiveDisclosure)
       ? rawAcp.progressiveDisclosure
       : DEFAULT_CONFIG.acp.progressiveDisclosure,
-    standardAutoDefer: rawAcp.standardAutoDefer !== false,
     mcpChannelMode: MCP_CHANNEL_MODES.includes(rawAcp.mcpChannelMode)
       ? rawAcp.mcpChannelMode
       : DEFAULT_CONFIG.acp.mcpChannelMode,
@@ -152,8 +144,6 @@ export function normalizeConfig(raw = {}) {
   const nativeAutoCompactOverride = rawComp.nativeAutoCompactOverride === ''
     ? ''
     : (isValidAutoCompactOverride(rawComp.nativeAutoCompactOverride) ? rawComp.nativeAutoCompactOverride.trim() : DEFAULT_CONFIG.compactor.nativeAutoCompactOverride)
-  const summarizeProvider = typeof rawComp.summarizationProvider === 'string' ? rawComp.summarizationProvider.trim() : ''
-  const summarizeModel = typeof rawComp.summarizationModel === 'string' ? rawComp.summarizationModel.trim() : ''
   const fallbackProvider = typeof rawComp.fallbackProvider === 'string' ? rawComp.fallbackProvider.trim() : ''
   const fallbackModel = typeof rawComp.fallbackModel === 'string' ? rawComp.fallbackModel.trim() : ''
   const compactor = {
@@ -164,11 +154,6 @@ export function normalizeConfig(raw = {}) {
       : DEFAULT_CONFIG.compactor.nativeCheckpointPolicy,
     nativeCheckpointExecutable: typeof rawComp.nativeCheckpointExecutable === 'string' ? rawComp.nativeCheckpointExecutable.trim() : '',
     nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
-    summarizationProvider: summarizeProvider && summarizeModel ? summarizeProvider : '',
-    summarizationModel: summarizeProvider && summarizeModel ? summarizeModel : '',
-    summarizationScope: SUMMARIZATION_SCOPES.includes(rawComp.summarizationScope)
-      ? rawComp.summarizationScope
-      : DEFAULT_CONFIG.compactor.summarizationScope,
     fallbackEnabled: rawComp.fallbackEnabled !== false,
     fallbackProvider: fallbackProvider && fallbackModel ? fallbackProvider : '',
     fallbackModel: fallbackProvider && fallbackModel ? fallbackModel : '',
@@ -188,12 +173,6 @@ export function normalizeConfig(raw = {}) {
 
   return {
     dshPinnedVersion: DSH_PINNED_VERSION,
-    defaultPreset,
-    enhancements: {
-      useStockDshMode: input.enhancements?.useStockDshMode !== false,
-      fileEditBackend: FILE_EDIT_BACKENDS.includes(input.enhancements?.fileEditBackend)
-        ? input.enhancements.fileEditBackend : 'pi',
-    },
     prompt: { identity: { enabled: input.prompt?.identity?.enabled !== false } },
     acp,
     permission,
@@ -210,35 +189,8 @@ export function nativeCheckpointBinary(config) {
     ? { path: nativeCheckpointExecutable, sha256: nativeCheckpointSha256 } : undefined
 }
 
-/**
- * E2 is the frozen experimental entry. Product AGY-backed agents use DSH's
- * compaction and deployed Permission service; only the OS adapter remains here.
- */
-export function resolveEffectiveSessionPolicy(config, { presetId, permissionPreset } = {}) {
-  const parsed = parsePresetId(presetId ?? config.defaultPreset)
-  const frozen = parsed.frozenArm === 'e2'
-  const effectivePermission = isValidPermissionPreset(permissionPreset)
-    ? permissionPreset
-    : config.permission.defaultPreset
-  return {
-    presetId: parsed.presetId,
-    group: parsed.group,
-    dshNativeMode: parsed.dshNativeMode,
-    experimental: parsed.experimental,
-    permissionPreset: effectivePermission,
-    sandbox: config.permission.sandbox,
-    compactor: {
-      mode: frozen ? 'frozen-native' : 'dsh',
-      enabled: !frozen,
-      nativeAutoCompactOverride: frozen ? '' : config.compactor.nativeAutoCompactOverride,
-    },
-  }
-}
-
 /** Production Cordis consumers use the single root config. Direct test/SDK
  * construction can still provide a standalone config without that service. */
 export function resolveSharedConfig(ctx, fallback = {}) {
   return ctx?.get?.('agy2dsh')?.config ?? normalizeConfig(fallback)
 }
-
-export { DSH_NATIVE_MODES }

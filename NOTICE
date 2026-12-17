@@ -24,16 +24,7 @@ preserving their original licenses and attribution:
    License: MIT License
    Reused inside src/acp/agy-protocol-adapter.mjs (`createQuotaErrorFilter`).
 
-3. Pi coding agent (`earendil-works/pi`, formerly `badlogic/pi-mono`)
-   https://github.com/earendil-works/pi
-   Commit: 41ceb4da736e18d7df8b5c0eef7479a23b2cd629 (matching core)
-   License: MIT License, Copyright (c) 2026 Earendil Inc.
-   Vendored files:
-     - src/vendor/pi/edit-matching.mjs
-     - src/vendor/pi/LICENSE
-     - src/vendor/pi/NOTICE.md
-
-4. Remote client & host relay interoperability targets (NOT bundled; unmodified upstream):
+3. Remote client & host relay interoperability targets (NOT bundled; unmodified upstream):
    - ccch1mneyyy/dsh-Go (https://github.com/ccch1mneyyy/dsh-Go, v1.7.0)
    - liguobao/ds-harness-remote (https://github.com/liguobao/ds-harness-remote, 0.6.9, MIT)
 

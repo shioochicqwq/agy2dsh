@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AGY2DSH（Antigravity ACP 插件）",
-    "description": "为 DeepSeek Harness 0.3.0-rc.2 提供 AGY Native。DSH 原生模式与第三方预设可通过模型提供商选择 Antigravity ACP。"
+    "description": "面向 DeepSeek Harness 0.3.0-rc.2 的纯 Antigravity ACP 模型提供商插件，零内置预设、不劫持 Agent Loop，兼容任意内置与第三方预设、工具及压缩器。"
   }
 }

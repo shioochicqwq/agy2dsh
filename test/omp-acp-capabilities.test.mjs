@@ -537,7 +537,7 @@ test('AgyBridgeHost native eager/lazy split, call_mcp_tool parking, same-PID lis
       { name: 'acme_added', description: 'Dynamic tool', parameters: { type: 'object', properties: {} } },
     ]
     const s3 = await collect(host.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, tr1, a2, u2], tools: expandedTools }))
-    assert.equal(s3.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'TOOLS=read,acme_added|web_search')
+    assert.equal(s3.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'TOOLS=acme_added,read|web_search')
     assert.equal(host.processStarts, 1, 'same-PID list_changed refresh must keep processStarts === 1')
     assert.equal(host.processPid, pid1)
     assert.equal(host.listChangedRefreshes, 1)

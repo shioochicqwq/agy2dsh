@@ -217,11 +217,11 @@ export function createHostActionHandler(getConfig, {
       if (typeof importNativeSession !== 'function') {
         return reply(503, { ok: false, code: 'import-unavailable' })
       }
-      const { nativeId, presetId = 'agy-native' } = input
+      const { nativeId, presetId } = input
       if (!isValidNativeUuid(nativeId)) {
         return reply(400, { ok: false, code: 'invalid-native-id' })
       }
-      if (!isAllowedImportPreset(presetId)) {
+      if (presetId !== undefined && (typeof presetId !== 'string' || !isAllowedImportPreset(presetId))) {
         return reply(400, { ok: false, code: 'invalid-preset' })
       }
       if (req.signal.aborted) return reply(409, { ok: false, code: 'cancelled' })
@@ -231,7 +231,7 @@ export function createHostActionHandler(getConfig, {
       }
       importingIds.add(lockKey)
       try {
-        const result = await importNativeSession({ nativeId, presetId })
+        const result = await importNativeSession({ nativeId, ...(presetId ? { presetId } : {}) })
         return reply(200, {
           ok: true,
           session: {

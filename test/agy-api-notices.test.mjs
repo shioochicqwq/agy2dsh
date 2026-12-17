@@ -1,12 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import test from 'node:test'
 import { AgyBridgeHost } from '../src/acp/agy-bridge-host.mjs'
-import { AgyStateStore } from '../src/acp/state-store.mjs'
-import { normalizeConfig } from '../src/config.mjs'
-import { AgyAcpAgent } from '../src/dsh-plugin/acp-agent.mjs'
 
 const notice = '⚠ NOT_FOUND (code 404): Requested entity was not found.'
 const hello = { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' } }
@@ -70,40 +64,3 @@ test('ordinary warnings, inline examples and recovered retries stay visible', as
     assert.deepEqual(await bridge(chunks), { reason: { kind: 'stop' }, text: chunks.join('') })
   }
 })
-
-for (const presetId of ['agy-native', 'agy-optimized-preview']) {
-  test(`${presetId} reports the final 404 without committing the warning as an answer`, async t => {
-    const root = mkdtempSync(join(tmpdir(), 'agy-notice-'))
-    const events = []
-    let chunks = ['⚠ Check the changes.\n', 'Success']
-    const agent = new AgyAcpAgent({
-      ctx: { get: () => undefined }, presetId,
-      config: normalizeConfig({ acp: { geminiDir: root, executable: '/nonexistent' } }),
-      stateStore: new AgyStateStore(join(root, 'state')),
-      session: { id: presetId, header: { cwd: root }, snapshotEvents: () => events,
-        append(type, data) { const event = { seq: events.length, type, data }; events.push(event); return event } },
-      connect: opts => ({
-        async request(method) {
-          if (method === 'initialize') return hello
-          if (method === 'session/new') return session
-          if (method === 'session/prompt') return reply(opts, chunks)
-        },
-        async shutdown() {}, notify() {},
-      }),
-    })
-    t.after(async () => { await agent.dispose(); rmSync(root, { recursive: true, force: true }) })
-    agent.send('ordinary warning')
-    await agent.whenIdle()
-    assert.equal(events.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
-    assert.equal(events.findLast(e => e.type === 'assistant/message').data.message.content[0].text, chunks.join(''))
-    const offset = events.length
-    chunks = ['\n⚠ NOT_', 'FOUND (code 404): Requested entity was not found.\n']
-    agent.send('terminal warning')
-    await agent.whenIdle()
-    const reason = events.findLast(e => e.type === 'turn/end').data.reason
-    assert.equal(reason.kind, 'error')
-    assert.equal(reason.error.code, 'HTTP_404')
-    assert.equal(reason.error.status, 404)
-    assert.ok(!events.slice(offset).some(e => e.type === 'assistant/message'))
-  })
-}
