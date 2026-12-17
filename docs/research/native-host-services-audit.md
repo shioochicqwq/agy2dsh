@@ -1,6 +1,6 @@
 # AGY 与 DSH 的会话、工具和压缩
 
-本文先说明 `agy2dsh 0.3.0` 面向 DSH `0.3.0-rc.2` 的实现，再列出不同版本的实测记录。日常使用见[安装说明](../install.md)和[设置与恢复](../host-actions.md)。
+本文先说明 `agy2dsh 0.3.2` 面向 DSH `0.3.0-rc.2` 的实现，再列出不同版本的实测记录。日常使用见[安装说明](../install.md)和[设置与恢复](../host-actions.md)。
 
 ## 预设和模型各决定什么
 
@@ -20,8 +20,8 @@
 
 | 默认位置 | 用途 |
 |---|---|
-| `$DSH_HOME/agy2dsh/runtime/1.5.28/<平台>/` | `dsh` 副本只关闭自动检查点判断，`original` 副本保留原版行为。修改后的 Windows 副本原签名失效，系统安装不变 |
-| `$DSH_HOME/agy2dsh/sessions.json` | 按 DSH 会话记录 ACP 绑定、代次、导入校验记录和压缩应用进度 |
+| `$DSH_HOME/agy2dsh/runtime/1.5.28/<平台>/` | `original`（默认低风险原版）保留完整原哈希与 Windows 原始签名；`dsh-guarded`（可选硬阻断开关）关闭自动检查点与静默前缀裁剪，修改后的 Windows 副本原签名失效，系统安装不变 |
+| `$DSH_HOME/agy2dsh/sessions.sqlite`（兼容迁移旧 `sessions.json`） | 按 DSH 会话记录 ACP 绑定、代次、导入校验记录、已确认原生检查点边界与压缩应用进度，并在 `model_limits` 表中按模型 ID 持久化实测 `localMaxContextTokens` |
 | AGY 数据根目录下的 `antigravity-cli/` 与 `agy2dsh/dsh-provider/` | 前者沿用 AGY 登录与原生会话，后者隔离 AGY Native 使用外部 DSH 模型时的工作数据。SQLite 副本使用独立 UUID |
 | `config/agents/agy2dsh-bridge.md` | DSH 推理桥维护自己的代理定义，禁用 AGY 默认工具和组件。工具通过当前 ACP 会话的 MCP 通道提供 |
 | `agy2dsh/workers/acp-*` | 按需建立的临时钩子视图。引用现有登录和会话目录，合并已有钩子，仅在视图中生成 `config/hooks.json`。进程关闭时清理视图，不改写全局钩子配置 |
@@ -43,7 +43,7 @@
 
 ## 压缩、同轮续接和恢复
 
-默认由 DSH 接管压缩。关闭开关后，新会话用未修改的 1.5.28，AGY 也可自动生成检查点。若收到原生压缩通知，插件标记原生上下文需要重建，保留 DSH 记录。**自动检查点、DSH 压缩摘要与 SQLite 恢复检查点是三件事。** 禁用第一项不影响后两项。
+默认采用**低风险原版优先**（`compactor.interceptNativeAutoCheckpoint: false`），运行未修改的 AGY 1.5.28：通过按模型 ID 隔离的先验默认表（Gemini 4 系列 `512k`、Claude 系列 `200k`、其余 `256k`）与 `stateStore` 持久化实测 `localMaxContextTokens`、原版模式 `90%` 安全余量（headroom）以及合法官方 `PreInvocation` / `PostToolUse` 钩子，使 DSH 主动压缩抢先于 AGY 原生自动检查点触发。若原版模式下仍漏网触发 AGY 原生自动检查点，由 [native-checkpoint-policy.mjs](../../src/dsh-plugin/native-checkpoint-policy.mjs) 按 `compactor.nativeCheckpointPolicy` 决策：默认 `'ask'` 通过 DSH 原生 `ctx.userQuestions.ask()`（`intent: { kind: 'approval', ... }`）弹出固定文案二选一（「使用 DSH 重新压缩」作废 AGY 会话并基于 DSH 完整历史重建 SQLite；「沿用本次 AGY 检查点」继续热会话并在 DSH 侧登记已确认边界以免下一轮误判分叉），无交互前端或 `approval.policy === 'never'` / `subagent` 自动回退 `'dsh-recompact'`。开启可选硬阻断开关（`compactor.interceptNativeAutoCheckpoint: true`）后，新会话改用 `dsh-guarded` 副本禁用自动检查点并释放全量 `100%` 本地预算。**自动检查点、DSH 压缩摘要与 SQLite 恢复检查点是三件事。**
 
 - **DSH 循环**　预设的引擎在 `agent/pre-step` 检查压力。工具已由 DSH 结算时，即使原 MCP 调用仍挂起，也能以压缩后的历史继续当前 DSH 轮次。辅助摘要、标题等请求使用独立的临时会话。
 - **AGY Native**　[预设作用域](../../src/dsh-plugin/compaction.mjs)已有压缩器时直接使用，否则挂载上游 `BasicCompactionEngine`。在轮次边界检查压力，手动 `/compact` 在空闲时执行。AGY 推理使用独立非 AGY 摘要路由、启用自动压缩且具备持久化能力时，才按需建立[临时钩子视图](../../src/acp/invocation-hooks.mjs)。仅有回退模型不满足此条件。
@@ -53,7 +53,7 @@
 
 ## 工具、权限与交付物
 
-DSH 推理桥默认依据当前预设的实际工具定义生成 `dsh-tools` 单通道。`_meta["antigravity/alwaysLoad"]` 声明立即加载的工具，有延迟项时才补充索引。`notifications/tools/list_changed` 可在原进程刷新列表，新声明从下一个 ACP prompt 生效。无法热刷新时重启进程并恢复。MCP 挂起保护为 165 秒，超过 8 KiB 的文本以及所有图片经对应的 `<tool_result>` 传递。普通推理默认不设固定轮次超时，控制 RPC 仍有期限。
+DSH 推理桥默认依据当前预设的实际工具定义生成 `dsh-tools` 单通道，并将并发 MCP 工具调用聚合为单批交付给 DSH 真并行执行。`_meta["antigravity/alwaysLoad"]` 声明立即加载的工具，有延迟项时才补充索引。`notifications/tools/list_changed` 可在原进程刷新列表，新声明从下一个 ACP prompt 生效；无法热刷新时重启进程并恢复。经 AGY 1.5.28 实测与反汇编确认，`McpToolConfig.MaxOutputBytes = 0x2800`（10240 纯文本 UTF-8 字节，按 `\n` 拼接所有文本块后计数，不含 JSON-RPC 包装）：`<= 10 KiB` 的纯文本结果直接经热 MCP 回执内联返回；`> 10 KiB` 的纯文本结果落盘至会话私有临时目录并返回 `<= 10 KiB` 头部预览与 `read`/`grep` 定位路径，保持热 ACP 会话 0 重建；多模态图片结果统一走 SQLite 历史重建，不向 `<USER_REQUEST>` 注入图片工具块。MCP 挂起保护为 165 秒，到期时对已完成的快工具先行交付并仅将未完成慢工具标记为 detached。普通推理默认不设固定轮次超时，控制 RPC 仍有期限。
 
 [Standard 来源识别](../../src/dsh-native/standard-tool-origins.mjs)核对固定版本的上游注册回调与实际定义。只有确认来源的次要内置工具默认延迟，显式 `deferLoading` 优先。第三方同名定义不继承默认策略，同作用域重复注册仍由 Cordis 拒绝。切换文件编辑后端只影响 Standard、PTC、Creator 及其旧别名。用户层整体替换嵌套插件列表时沿用 Cordis 优先级。
 

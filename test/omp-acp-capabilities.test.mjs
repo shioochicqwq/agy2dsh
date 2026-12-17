@@ -4,7 +4,7 @@
  *   2. Native Google auth read-only inspection (never copies plaintext tokens) & guidance
  *   3. Loopback TCP NDJSON McpBridge (`--ide-mcp-port`)
  *   4. WAL-safe `node:sqlite` conversation checkpoints & `VACUUM INTO` copy-on-rewind forks
- *   5. DSH transcript reconciliation (digest, planTurn, replay budget, >8 KiB & image split, late tool result)
+ *   5. DSH transcript reconciliation (digest, planTurn, replay budget, >10 KiB & image split, late tool result)
  *   6. Stateful AgyBridgeHost lifecycle (streaming, tool parking, sibling queue, 165s hold detach,
  *      model + thought_level + effort-suffixed switching, SQLite rewind restore, compaction reseed,
  *      quota 429 & auth failure classification, cancel, and auxiliary one-shot isolation).
@@ -790,7 +790,7 @@ async function checkParkedRestore(failAfterTool) {
   }
 }
 
-test('reconcile handles digest, planTurn, replay budget, >8KiB/image toolResultDelivery, and schema validation', async () => {
+test('reconcile handles digest, planTurn, replay budget, >10KiB/image toolResultDelivery, and schema validation', async () => {
   const m1 = { role: 'user', content: [{ type: 'text', text: 'hi' }] }
   const a1Base = { role: 'assistant', content: [{ type: 'text', text: 'hello' }], source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-neon' } }
   const digest1 = transcriptDigest([m1, a1Base])

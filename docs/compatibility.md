@@ -1,6 +1,6 @@
 # 平台与版本兼容范围
 
-`agy2dsh 0.3.1` 仅适配 **DSH `0.3.0-rc.2`**。以下按运行 DSH 的宿主判断。远程客户端的操作系统不决定宿主使用哪个 AGY 包。
+`agy2dsh 0.3.2` 仅适配 **DSH `0.3.0-rc.2`**。以下按运行 DSH 的宿主判断。远程客户端的操作系统不决定宿主使用哪个 AGY 包。
 
 ## 当前支持范围
 
@@ -14,7 +14,9 @@
 
 插件在 `$DSH_HOME/agy2dsh/runtime/1.5.28/<平台>/` 下分别管理 `dsh-guarded` 和 `original` 运行副本。旧 `dsh` 缓存不覆盖。已校验的缓存可复用。首次准备优先复制匹配的本机原版。已安装的构建不匹配时，从 Google 固定的历史发行地址下载并核对 SHA-512，再校验原版及目标副本的 SHA-256 和版本。遇到不支持的平台、校验失败或无法执行时会报错，不会覆盖现有 AGY。
 
-「由 DSH 接管压缩」默认开启。`dsh-guarded` 关闭自动检查点并在发送前拒绝未经检查点授权的前缀裁剪。旧的自定义路径和哈希需要清除或更新为[已核验的副本](retention-20261215.md)。**Windows 上修改后的副本不再具有有效的 Google 原始数字签名。** 各平台执行范围见对应候选包的验收记录。关闭后新会话使用 `original` 中未修改的 1.5.28，允许原生自动压缩。两种模式均保留 DSH 的压缩能力。详见[设置与恢复](host-actions.md)。
+插件默认采用**低风险原版优先**（`compactor.interceptNativeAutoCheckpoint: false`）：新会话默认运行 `original` 中未修改的 AGY 1.5.28，完整保留原哈希与 Windows Google 数字签名；通过按模型 ID 隔离的冷启动先验默认表（Gemini 4 系列 `512k`、Claude 系列 `200k`、其余 `256k`）与 `stateStore` 持久化实测 `localMaxContextTokens`、原版模式 `90%` 安全余量（headroom）以及合法官方 `PreInvocation` / `PostToolUse` 钩子，使 DSH 主动压缩优先于 AGY 原生自动检查点触发。若原版模式下仍漏网触发 AGY 原生自动检查点，按 `compactor.nativeCheckpointPolicy` 处理（默认 `ask` 调用 DSH 原生审批窗口固定二选一，无交互前端自动回退 `dsh-recompact`；亦可选 `dsh-recompact` 或 `keep-agy`）。
+
+「强制硬阻断 AGY 自动检查点（`dsh-guarded`）」（`compactor.interceptNativeAutoCheckpoint: true`）保留为可选高级开关。开启后新会话运行 `dsh-guarded` 副本，关闭自动检查点并在发送前拒绝未经检查点授权的前缀裁剪；旧的自定义路径和哈希需要清除或更新为[已核验的副本](retention-20261215.md)。**Windows 上修改后的 `dsh-guarded` 副本不再具有有效的 Google 原始数字签名。** 两种模式均保留 DSH 压缩能力。详见[设置与恢复](host-actions.md)。
 
 ## 预设与第三方接入
 
@@ -30,7 +32,7 @@
 
 - **第三方工具**　通过 `ctx.tools.register` 注册并在预设中启用。Standard、PTC、Creator 的 Pi `edit` 每次最多 32 处修改，冲突时整批拒绝。若第三方插件注册同名工具，可在设置中选择「第三方 edit」。依赖特定厂商 HTTP 请求、私有协议字段或直接将 DSH 工具注入 AGY 原生循环的扩展没有通用兼容保证。
 - **权限和附件**　AGY Native 的原生操作受 AGY 和宿主进程约束。只读启动要求已配置且可用的 Linux bubblewrap，缺少隔离时拒绝启动。图片需要模型支持且附件可读。计划预览不会自动授权工具执行。
-- **历史**　重建时使用独立 SQLite 副本，保留多步消息、工具配对及图片。普通文本按 190,000 个 UTF-8 字节、工具结果按 48,000 字节的物理预算分段。每次调用保留一条原生结果，超长续文在同批结果之后以带工具标记的模型文本传递。模型窗口、工具裁剪和摘要保留范围另计。见[本次验收](audit-20261215.md)和[已发布版本的历史证据](research/native-host-services-audit.md)。
+- **历史与工具输出**　经 AGY 1.5.28 实测与反汇编确认，`McpToolConfig.MaxOutputBytes = 0x2800`（10240 纯文本 UTF-8 字节）。DSH 推理桥对 `<= 10 KiB` 纯文本工具结果热内联交付；`> 10 KiB` 纯文本工具结果落盘至私有临时目录并返回 `<= 10 KiB` 头部预览与 `read`/`grep` 定位路径，保持热 ACP 会话 0 重建；多模态图片结果走统一 SQLite 历史重建。重建时使用独立 SQLite 副本，保留多步消息、并行工具配对及图片；普通文本按 190,000 个 UTF-8 字节、工具结果按 48,000 字节的物理预算分段。模型窗口、工具裁剪和摘要保留范围另计。见[本次验收](audit-20261215.md)和[已发布版本的历史证据](research/native-host-services-audit.md)。
 
 ## 历史验证记录
 

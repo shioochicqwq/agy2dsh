@@ -1,4 +1,4 @@
-# agy2dsh 0.3.1 发布清单
+# agy2dsh 0.3.2 发布清单
 
 目标宿主为 DSH `0.3.0-rc.2`。本次候选聚焦 Linux 和 Windows x64 的实包安装、升级恢复、守卫和有界 Hydrogen 验收。随包清单注明构建时已验证内容，实包哈希及安装后的结果在包外交付记录中单列。未勾选项保留为完整发布时的检查范围。旧版实测见[历史记录](research/native-host-services-audit.md)。
 
@@ -16,7 +16,7 @@
 
 - [ ] 在 Linux x64（glibc）、Windows x64 分别记录实机环境与验证范围。使用已有 AGY 登录与 DSH 模型，按常规方式安装，无手工副本、网关、钩子或额外配置。
 - [ ] 分别核对本机原版匹配、版本不匹配自动下载 Google 历史包、缓存复用、校验失败及恢复。验证固定 AGY 1.5.28，下载包 SHA-512、原版与目标文件 SHA-256 均匹配，系统安装保持原样。
-- [ ] 核对「由 DSH 接管压缩」默认开启，关闭后新会话使用未修改的 1.5.28。分别记录原生自动检查点、手动压缩和历史保留，勿以检查点数推断完整上下文。Windows 单列原件签名、修改后副本签名失效及实际执行结果。
+- [ ] 核对低风险原版优先默认生效（`interceptNativeAutoCheckpoint: false` 使用未修改的 1.5.28，`nativeCheckpointPolicy: 'ask'` 默认弹出 DSH 原生审批二选一且无交互前端自动回退 `dsh-recompact`），以及开启可选 `dsh-guarded` 硬阻断开关后的行为差异。分别记录原生自动检查点、手动压缩和历史保留，勿以检查点数推断完整上下文。Windows 单列原件签名、开启 `dsh-guarded` 后修改副本签名失效及实际执行结果。
 - [ ] 新建入口为 AGY Native、Standard、PTC、Minimal、Creator 及获准的第三方预设。核对宿主 Chat 和编码工具开关。验证 Preview、E2 不能新建或切入，旧默认值读为 `agy-native`，原会话按旧 ID 恢复。核对四个 `agy-dsh-*` 默认映射与旧会话恢复。
 - [ ] 验证 AGY Native 原生工具、ACP 审批和 Markdown 交付物，DSH 原生及第三方预设使用 `antigravity-acp` 时仍走 DSH 工具和审批。覆盖 Pi 批量编辑、第三方 `edit` 互斥、Minimal 原生行为、Standard 渐进披露以及第三方压缩器。
 

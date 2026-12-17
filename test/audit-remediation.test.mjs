@@ -382,7 +382,7 @@ test('AgyBridgeHost delivers parallel tool calls in one batch and routes multimo
             activeTurnResolve = resolve
             queueMicrotask(async () => {
               if (promptsSent.length === 1) {
-                // Emit THREE parallel tool calls in one batch (small + >8 KiB + small)
+                // Emit THREE parallel tool calls in one batch (multimodal >10 KiB + small + small)
                 onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'big.txt' } } })
                 onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_glob', rawInput: { pattern: '*.js' } } })
                 onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_read', rawInput: { path: 'small.txt' } } })
@@ -460,7 +460,7 @@ test('AgyBridgeHost delivers parallel tool calls in one batch and routes multimo
   ])
 })
 
-test('AgyBridgeHost hot-reuses live ACP turn for parallel <=8 KiB tool results (even out-of-order) with accurate single-step usage', async (t) => {
+test('AgyBridgeHost hot-reuses live ACP turn for parallel <=10 KiB tool results (even out-of-order) with accurate single-step usage', async (t) => {
   const f = fixture(t)
   const boundaries = [
     { generation: 0, maxContextTokens: 262_144, usage: { input: 1000, output: 120, cacheRead: 4000, total: 5120 } },

@@ -1,6 +1,6 @@
 # 安装、升级与卸载
 
-`agy2dsh 0.3.1` 适配 DSH `0.3.0-rc.2` 的 Web profile 和保留四个原生编码预设的派生环境。兼容运行环境支持 **Linux x64（glibc）和 Windows x64**。使用远程客户端时，请在运行 DSH 的宿主安装。各客户端的范围见[兼容说明](compatibility.md)。
+`agy2dsh 0.3.2` 适配 DSH `0.3.0-rc.2` 的 Web profile 和保留四个原生编码预设的派生环境。兼容运行环境支持 **Linux x64（glibc）和 Windows x64**。使用远程客户端时，请在运行 DSH 的宿主安装。各客户端的范围见[兼容说明](compatibility.md)。
 
 ## 安装
 
@@ -30,7 +30,7 @@ dsh plugin --profile web add "/absolute/path/agy2dsh.tgz"
 - 新建会话并选择预设：习惯 AGY 工具时用 **AGY Native**；需要 DSH 工具时用 **Standard、PTC、Minimal、Creator** 或相应的第三方预设。使用 AGY Native 前，请在 DSH 的 **设置 → Agent 预设** 中将它设为 **新任务默认**，然后新建会话。DSH rc.2 只会为新建会话选择 Agent 实现，已创建的空白会话不能就地切换到 AGY Native；直接改选时插件会提示先设默认并新建。
 - 在模型选择器中选择 **Antigravity (ACP)** 下的模型即可开始。DSH 会保留既有的全局默认模型，首次使用时手动选择一次 AGY 模型是正常的。选择额外模型只用于跨提供商切换或可选的压缩回退；没有非 AGY 模型时不会产生非 AGY 默认回退，按既有错误处理，不影响正常 AGY-only 首用。Web 关闭编码工具时，PTC 和 Minimal 会按宿主规则隐藏。
 - **AGY Native** 保留 AGY 的原生身份，不会附加 DSH 默认的 coding-agent persona；DSH 原生预设通过 AGY 模型运行时替换精确匹配的 DSH 默认身份。组合包会禁用与 AGY 上游路由不兼容的 Web 开发上下文。
-- 「由 DSH 接管压缩」默认开启。插件修改独立副本，保留已安装的原版。Windows 副本的原始数字签名会失效。若宿主只允许运行原签名有效的程序，可关闭该开关并新建会话，使用未修改的 AGY 1.5.28。
+- 默认采用低风险原版优先（`compactor.interceptNativeAutoCheckpoint: false`），直接运行未修改的原版 AGY 1.5.28，保留原始哈希与 Windows 数字签名；插件通过按模型先验表与 SQLite 实测持久化、90% 安全余量和官方钩子让 DSH 主动压缩抢先触发，并在漏网触发 AGY 原生自动检查点时按 `compactor.nativeCheckpointPolicy`（默认经 DSH 原生审批窗口二选一，非交互自动回退 DSH 重新压缩）处理。如需强制硬阻断，可在设置页开启可选开关「强制硬阻断 AGY 自动检查点（`dsh-guarded`）」（开启后 Windows 修改副本的原始数字签名会失效，已安装的原版不受影响）。
 
 ## 遇到问题
 

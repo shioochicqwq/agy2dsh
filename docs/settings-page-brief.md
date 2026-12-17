@@ -69,15 +69,18 @@ window.__ModuleLoader__.load({id:'agy2dsh',factory(require){
 
 | 键 | 类型 / 默认 | 说明 |
 |---|---|---|
+| `enhancements.useStockDshMode` | boolean，`true` | 默认保持原版 DSH 行为；关闭后进入自定义模式才启用 AGY 专属增强（如 Pi 批量编辑与 Standard 渐进披露） |
 | `defaultPreset` | string，`agy-native` | 适配器回退模式 |
 | `acp.mcpChannelMode` | `auto`\|`unified`\|`dual`，`auto` | MCP 通道 |
-| `acp.standardAutoDefer` | boolean，`true` | Standard 渐进披露 |
+| `acp.standardAutoDefer` | boolean，`true` | Standard 渐进披露（`useStockDshMode: false` 时生效） |
 | `prompt.identity.enabled` | boolean，`true` | AGY 默认身份 |
-| `enhancements.fileEditBackend` | `pi`\|`stock`\|`external`，`pi` | 文件编辑后端 |
+| `enhancements.fileEditBackend` | `pi`\|`stock`\|`external`，`pi` | 文件编辑后端（`useStockDshMode: false` 时生效） |
 | `compactor.summarizationProvider` + `.summarizationModel` | string | **成对提交**，取值来自模型目录的"模型组 / 模型"，不写死模型名 |
+| `compactor.summarizationScope` | `agy-native`\|`all`，`agy-native` | 摘要模型作用域（仅 AGY Native 或全部使用 AGY 的模式） |
 | `compactor.fallbackEnabled` | boolean，`true` | 关闭时保留并禁用回退模型选择器，停止回退请求 |
 | `compactor.fallbackProvider` + `.fallbackModel` | string，空=自动 | AGY 整段文本重放预算拒收摘要历史时使用。空值表示用宿主默认模型（`agentDefaultModel`），选项里**不列** `antigravity-acp` 的模型 |
-| `compactor.interceptNativeAutoCheckpoint` | boolean，`true` | 用补丁副本关闭 AGY 自动 checkpoint |
+| `compactor.interceptNativeAutoCheckpoint` | boolean，`false` | 默认关闭（低风险原版优先）；开启后启用可选 `dsh-guarded` 硬阻断副本并置灰下方触发策略 |
+| `compactor.nativeCheckpointPolicy` | `ask`\|`dsh-recompact`\|`keep-agy`，`ask` | 原版模式下漏网触发 AGY 原生自动检查点时的处理策略；`ask` 复用 DSH 原生审批窗口固定二选一，无交互前端自动回退 `dsh-recompact` |
 
 禁止新增可写键：可执行路径、shell 参数、token 目录、沙箱路径都属于宿主 bootstrap 配置，不能出现在表单里。
 

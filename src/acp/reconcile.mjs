@@ -11,7 +11,7 @@
  *     vs `fresh` replay (compaction/rewrite)
  *   - System prompt extraction (leading system message + `options.system` + mid-history updates)
  *   - 150 KB replay budget guard (prevents AGY's ~152 KB silent truncation)
- *   - >8 KiB text & multimodal image splitting for MCP tool results
+ *   - >10 KiB (`McpToolConfig.MaxOutputBytes = 10240`) text & multimodal image splitting/spilling for MCP tool results
  *   - Late tool result prompts after a 165s MCP hold-limit detach
  *   - Lightweight JSON-schema argument validation + diagnostic formatting
  */
@@ -680,7 +680,7 @@ export async function replayPrompt(replay, { allMessages = replay, resolveImage,
 
 /**
  * Split a DSH ToolResultMessage between its MCP reply and ACP prompt blocks so
- * oversized text (>8 KiB) and multimodal images are never offloaded by AGY into
+ * oversized text (>10 KiB, verified `McpToolConfig.MaxOutputBytes = 10240`) and multimodal images are never offloaded by AGY into
  * unreadable files.
  */
 export async function toolResultDelivery(toolMessage, { allMessages = [], resolveImage, resultBlocks } = {}) {
