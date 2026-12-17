@@ -10,13 +10,13 @@
 | 宿主 | Linux x64（glibc）、Windows x64。Node `^24.22.3` 或 `>=26.13.1`，使用宿主提供的 `node:sqlite`、子进程、标准输入输出和本机回环通信 |
 | AGY 运行环境 | 固定 Google 原版 **1.5.28** 对应平台构建。Linux 历史包为压缩包，使用系统 `tar` 提取。Windows 历史包为可执行文件 |
 | 其他平台 | Linux musl、ARM64、macOS、Android、Termux 与手机 PRoot 不在自动兼容运行环境的支持范围内。其他版本的 AGY 可以留在系统中使用 |
-| 客户端 | 本插件沿用 DSH 协议。Web、Desktop、[DSH Go Remote](research/dsh-go-remote.md) 和 [Go Local](research/dsh-go-local.md) 各有独立的界面与验收范围。RCM 还受其桥接和服务端目录策略约束 |
+| 客户端 | 本插件沿用 DSH 协议。Web、Desktop、DSH Go Remote 和 Go Local 各有独立的界面与验收范围。RCM 还受其桥接和服务端目录策略约束 |
 
 插件在 `$DSH_HOME/agy2dsh/runtime/1.5.28/<平台>/` 下分别管理 `dsh-guarded` 和 `original` 运行副本。旧 `dsh` 缓存不覆盖。已校验的缓存可复用。首次准备优先复制匹配的本机原版。已安装的构建不匹配时，从 Google 固定的历史发行地址下载并核对 SHA-512，再校验原版及目标副本的 SHA-256 和版本。遇到不支持的平台、校验失败或无法执行时会报错，不会覆盖现有 AGY。
 
 插件默认采用**低风险原版优先**（`compactor.interceptNativeAutoCheckpoint: false`）：新会话默认运行 `original` 中未修改的 AGY 1.5.28，完整保留原哈希与 Windows Google 数字签名；通过按模型 ID 隔离的冷启动先验默认表（Gemini 4 系列 `512k`、Claude 系列 `200k`、其余 `256k`）与 `stateStore` 持久化实测 `localMaxContextTokens`、原版模式 `90%` 安全余量（headroom）以及合法官方 `PreInvocation` / `PostToolUse` 钩子，使 DSH 主动压缩优先于 AGY 原生自动检查点触发。若原版模式下仍漏网触发 AGY 原生自动检查点，按 `compactor.nativeCheckpointPolicy` 处理（默认 `ask` 调用 DSH 原生审批窗口固定二选一，无交互前端自动回退 `dsh-recompact`；亦可选 `dsh-recompact` 或 `keep-agy`）。
 
-「强制硬阻断 AGY 自动检查点（`dsh-guarded`）」（`compactor.interceptNativeAutoCheckpoint: true`）保留为可选高级开关。开启后新会话运行 `dsh-guarded` 副本，关闭自动检查点并在发送前拒绝未经检查点授权的前缀裁剪；旧的自定义路径和哈希需要清除或更新为[已核验的副本](retention-20261215.md)。**Windows 上修改后的 `dsh-guarded` 副本不再具有有效的 Google 原始数字签名。** 两种模式均保留 DSH 压缩能力。详见[设置与恢复](host-actions.md)。
+「强制硬阻断 AGY 自动检查点（`dsh-guarded`）」（`compactor.interceptNativeAutoCheckpoint: true`）保留为可选高级开关。开启后新会话运行 `dsh-guarded` 副本，关闭自动检查点并在发送前拒绝未经检查点授权的前缀裁剪；旧的自定义路径和哈希需要清除或更新为已核验的对应副本。**Windows 上修改后的 `dsh-guarded` 副本不再具有有效的 Google 原始数字签名。** 两种模式均保留 DSH 压缩能力。详见[设置与恢复](host-actions.md)。
 
 ## 预设与第三方接入
 
@@ -32,7 +32,7 @@
 
 - **第三方工具**　通过 `ctx.tools.register` 注册并在预设中启用。Standard、PTC、Creator 的 Pi `edit` 每次最多 32 处修改，冲突时整批拒绝。若第三方插件注册同名工具，可在设置中选择「第三方 edit」。依赖特定厂商 HTTP 请求、私有协议字段或直接将 DSH 工具注入 AGY 原生循环的扩展没有通用兼容保证。
 - **权限和附件**　AGY Native 的原生操作受 AGY 和宿主进程约束。只读启动要求已配置且可用的 Linux bubblewrap，缺少隔离时拒绝启动。图片需要模型支持且附件可读。计划预览不会自动授权工具执行。
-- **历史与工具输出**　经 AGY 1.5.28 实测与反汇编确认，`McpToolConfig.MaxOutputBytes = 0x2800`（10240 纯文本 UTF-8 字节）。DSH 推理桥对 `<= 10 KiB` 纯文本工具结果热内联交付；`> 10 KiB` 纯文本工具结果落盘至私有临时目录并返回 `<= 10 KiB` 头部预览与 `read`/`grep` 定位路径，保持热 ACP 会话 0 重建；多模态图片结果走统一 SQLite 历史重建。重建时使用独立 SQLite 副本，保留多步消息、并行工具配对及图片；普通文本按 190,000 个 UTF-8 字节、工具结果按 48,000 字节的物理预算分段。模型窗口、工具裁剪和摘要保留范围另计。见[本次验收](audit-20261215.md)和[已发布版本的历史证据](research/native-host-services-audit.md)。
+- **历史与工具输出**　AGY 1.5.28 的 MCP 纯文本内联上限为 10 KiB（10,240 UTF-8 字节）。DSH 推理桥对 `<= 10 KiB` 纯文本工具结果热内联交付；`> 10 KiB` 纯文本工具结果落盘至私有临时目录并返回 `<= 10 KiB` 头部预览与 `read`/`grep` 定位路径，保持热 ACP 会话 0 重建；多模态图片结果走统一 SQLite 历史重建。重建时使用独立 SQLite 副本，保留多步消息、并行工具配对及图片；普通文本按 190,000 个 UTF-8 字节、工具结果按 48,000 字节的物理预算分段。模型窗口、工具裁剪和摘要保留范围另计。
 
 ## 历史验证记录
 
@@ -40,7 +40,7 @@
 
 | 时间与环境 | 当时的观察 |
 |---|---|
-| 2026-12-14，Linux x64，Node 24.22.3，DSH rc.2，插件 0.2.2 | 隔离 Web 完成安装、预设恢复、第三方扩展、设置读写和卸载。Chromium 检查了桌面与窄屏设置页。另有原版 AGY 1.5.28 的本地回环和独立联网验收，见[研究记录](research/native-host-services-audit.md) |
+| 2026-12-14，Linux x64，Node 24.22.3，DSH rc.2，插件 0.2.2 | 隔离 Web 完成安装、预设恢复、第三方扩展、设置读写和卸载。Chromium 检查了桌面与窄屏设置页。另有原版 AGY 1.5.28 的本地回环和独立联网验收 |
 | 2026-12-13，DSH rc.1，CLI/Web | Linux x64 和 Windows x64 验证过临时 Web、第三方工具、压缩、恢复与卸载。此前两端 1.5.30 的空目录探测完成握手，`session/new` 返回 `agy-auth-required`。握手本身不能验证登录后的推理和 SQLite 格式 |
 | 旧版 CLI 与移动端调查 | 当时默认 `headless`、`sdk`、`sdk-minimal`、`acp` 组合缺少四个 Web 预设。Go Remote 研究覆盖客户端资料、旧 Remote 转发及 `session/modelCatalog` 迁往 `models/catalog` 的差异。Go Local 调查基于 Ubuntu/PRoot 预检 |
 
