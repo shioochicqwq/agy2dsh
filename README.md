@@ -12,13 +12,15 @@
 
 支持：
 
+- DSH `0.3.0-rc.2` 与 `0.3.0-rc.3`（`engines.dsh: ^0.3.0-rc.2`）
 - Linux x64（glibc）
 - Windows x64
+- Android arm64 / Termux（使用 Google 官方 Android NDK arm64 构建）
 - Node ^24.22.3 或 >=26.13.1
 
 DSH 版本兼容性以对应 [Release](https://github.com/shioochicqwq/agy2dsh/releases) 的说明为准。
 
-插件会自动准备兼容版本的 AGY，无需手工修改 AGY 版本或配置外部网关。
+插件会自动准备兼容版本的 AGY（固定 Google 原版 `1.5.28`），无需手工修改 AGY 版本或配置外部网关。Android/Termux arm64 默认运行未修改的原版 `1.5.28` 构建；可选的 `dsh-guarded` 硬阻断（`compactor.interceptNativeAutoCheckpoint: true`）在 ARM64 上不可用。
 
 ### 从 GitHub Releases 安装（推荐）
 

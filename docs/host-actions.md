@@ -1,6 +1,6 @@
 # 插件设置与宿主操作
 
-在 DSH `0.3.0-rc.2` 的 **插件 → 已安装 → AGY2DSH** 打开设置。完成 AGY 登录并[安装插件](install.md)后即可使用。只使用 AGY 时，在模型选择器选择 **Antigravity (ACP)** 下的模型即可，不需要额外配置非 AGY 模型或 API Key；插件会自行注册提供商、发现模型并准备运行副本。以下设置均为可选项，修改后点击「保存」。只读部署无法在此修改。
+在 DSH `0.3.0-rc.2`/`0.3.0-rc.3` 的 **插件 → 已安装 → AGY2DSH** 打开设置。完成 AGY 登录并[安装插件](install.md)后即可使用。只使用 AGY 时，在模型选择器选择 **Antigravity (ACP)** 下的模型即可，不需要额外配置非 AGY 模型或 API Key；插件会自行注册提供商、发现模型并准备运行副本。以下设置均为可选项，修改后点击「保存」。只读部署无法在此修改。
 
 `agy2dsh` 是纯 Provider 插件，不内置预设，也不替换 DSH 内置或第三方 Agent Loop、编辑工具与压缩器。历史配置中遗留的预设/编辑后端/压缩作用域键会被安全忽略。详见[架构定位与职责边界](architecture-scope.md)。
 
@@ -19,7 +19,7 @@
 |---|---|---|
 | 启用压缩回退（`compactor.fallbackEnabled`） | 开启。当压缩器使用 `antigravity-acp` 模型且整段待摘要历史超出 AGY 重放上限、尚未产出内容时，允许尝试一次非 AGY 摘要回退 | 关闭后绝不发送回退请求，保留此前选择的回退模型；纯 AGY 压缩在超出当前模型本地窗口时会先按由大到小策略收缩超长纯文本工具输出并重试一次 |
 | 压缩回退模型（`compactor.fallbackProvider` / `fallbackModel`） | 「宿主默认模型」。仅在宿主默认模型为非 AGY 模型时生效；宿主默认模型为空或仍为 AGY 时不发生跨提供商回退 | 需要指定特定非 AGY 模型承接超窗摘要回退时显式选择 |
-| 强制硬阻断 AGY 自动检查点（`compactor.interceptNativeAutoCheckpoint`） | **关闭（推荐，低风险原版优先）**。使用未修改的原版 AGY 1.5.28，保留原始哈希与 Windows 数字签名；通过按模型先验表 + SQLite 实测窗口持久化、90% 安全余量（headroom）与官方钩子让 DSH 主动压缩优先触发 | 仅当需要绝对禁止 AGY 原生自动检查点与静默前缀裁剪时开启。开启后新会话启用独立 `dsh-guarded` 副本，**Windows 副本原签名失效** |
+| 强制硬阻断 AGY 自动检查点（`compactor.interceptNativeAutoCheckpoint`） | **关闭（推荐，低风险原版优先）**。使用未修改的原版 AGY 1.5.28，保留原始哈希与 Windows 数字签名；通过按模型先验表 + SQLite 实测窗口持久化、90% 安全余量（headroom）与官方钩子让 DSH 主动压缩优先触发 | 仅当需要绝对禁止 AGY 原生自动检查点与静默前缀裁剪时开启。开启后新会话启用独立 `dsh-guarded` 副本，**Windows 副本原签名失效**。Android/Termux arm64 无 `dsh-guarded` 实现，开启会返回 `AGY_GUARDED_UNSUPPORTED` |
 | AGY 原生检查点触发策略（`compactor.nativeCheckpointPolicy`） | **「弹窗询问（`ask`）」**。仅在原版 AGY 模式（未开启硬阻断）下生效。若 AGY 原生自动检查点意外漏网触发，调用 DSH 原生 `ctx.userQuestions.ask` 审批弹窗提供固定二选一：「使用 DSH 重新压缩」（作废 AGY 会话、保留 DSH 完整原始历史并由 DSH 压缩后重建 SQLite）或「沿用本次 AGY 检查点」（继续热会话并在 DSH 侧登记已确认边界） | 无人值守或希望固定策略时，改为「使用 DSH 重新压缩（`dsh-recompact`）」或「沿用本次 AGY 检查点（`keep-agy`）」。在 `ask` 下遇到 headless、定时任务、Remote Coding MCP、`approval.policy === 'never'` 或子代理等无交互场景时，自动回退 `dsh-recompact` |
 
 回退只影响本次超窗摘要，不改变会话主模型；普通推理、登录失败或配额错误不会触发回退。
@@ -52,5 +52,5 @@
 `permission` 属于宿主级引导配置（通过 `cordis.patch.yml` 配置，不开放浏览器表单修改）：
 
 - `permission.defaultPreset`：`workspace-write`（默认）/`read-only` / `danger-full-access`，映射至官方 `--sandbox` 或 `--dangerously-skip-permissions`。
-- `permission.sandbox.enabled`（Linux）：开启后对非 `danger-full-access` 模式启用 `bubblewrap`（`bwrap`）进程级文件系统隔离；`read-only` 缺少可用 `bwrap` 时拒绝启动。
+- `permission.sandbox.enabled`（Linux）：开启后对非 `danger-full-access` 模式启用 `bubblewrap`（`bwrap`）进程级文件系统隔离；`read-only` 缺少可用 `bwrap` 时拒绝启动。Android/Termux 默认没有 `bwrap`，`read-only` 预设不可用。
 - `acp.nativeInvocationHooks`：可选开启基于隔离 `--gemini-dir` 临时视图的 `PreInvocation` / `PostToolUse` / `Stop` 步级钩子，不改写宿主 `~/.gemini/config/hooks.json`。

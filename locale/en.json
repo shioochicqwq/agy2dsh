@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AGY2DSH (Antigravity ACP for DSH)",
-    "description": "Pure Antigravity ACP LLM Provider for DeepSeek Harness 0.3.0-rc.2. Works with any built-in or third-party preset, agent loop, tool, and compactor."
+    "description": "Pure Antigravity ACP LLM Provider for DeepSeek Harness 0.3.0-rc.2/rc.3 with Android/Termux arm64 support. Works with any built-in or third-party preset, agent loop, tool, and compactor."
   }
 }

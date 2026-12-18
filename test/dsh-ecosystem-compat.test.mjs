@@ -24,7 +24,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { normalizeConfig } from '../src/config.mjs'
+import { isSupportedDshVersion, normalizeConfig } from '../src/config.mjs'
 import { McpBridge, mcpSchemaResourceUri } from '../src/acp/mcp-bridge.mjs'
 import { LAZY_MCP_SERVER_NAME } from '../src/acp/agy-bridge-host.mjs'
 import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
@@ -41,7 +41,8 @@ const DSH_ROOT = process.env.AGY2DSH_DSH_DIR
 
 async function loadDshModules() {
   const manifest = join(DSH_ROOT, 'package.json')
-  assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '0.3.0-rc.2')
+  const dshVersion = JSON.parse(readFileSync(manifest, 'utf8')).version
+  assert.equal(isSupportedDshVersion(dshVersion), true, `unsupported DSH ${dshVersion}`)
   // Resolve from the pinned CLI even when the workspace has its own DSH peer.
   const host = createRequire(manifest)
   const load = spec => import(pathToFileURL(host.resolve(spec)).href)

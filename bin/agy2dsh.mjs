@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.2 checks,
+ * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.2/rc.3 checks,
  * official `agy` binary inspection/managed installation, native Google OAuth
  * status/login, and pure Provider profile configuration snippets).
  */
@@ -22,6 +22,8 @@ import {
   AGY_PROVIDER_ID,
   DEFAULT_CONFIG,
   DSH_PINNED_VERSION,
+  DSH_SUPPORTED_RANGE,
+  isSupportedDshVersion,
   normalizeConfig,
 } from '../src/config.mjs'
 import { UPSTREAM_DSH_GO } from '../src/dsh-plugin/remote-compat.mjs'
@@ -70,11 +72,13 @@ async function cmdCheck(flags) {
     providerId: AGY_PROVIDER_ID,
     architecture: 'pure-provider',
     pinnedDshVersion: DSH_PINNED_VERSION,
+    supportedDshRange: DSH_SUPPORTED_RANGE,
     platform: process.platform,
     arch: process.arch,
     detectedDshBin: dshBin,
     detectedDshVersion: dshVer,
     dshVersionExactMatch: dshVer === DSH_PINNED_VERSION,
+    dshVersionSupported: isSupportedDshVersion(dshVer),
     agyBinary: agy,
     agyAuth: auth,
     ncAvailableForBridge: Boolean(ncPath),
@@ -87,8 +91,8 @@ async function cmdCheck(flags) {
     remoteVerifiedRelease: UPSTREAM_DSH_GO.verifiedRelease,
   }
   console.log(JSON.stringify(report, null, 2))
-  if (!report.dshVersionExactMatch) {
-    console.error(`\nNOTE: agy2dsh is pinned to DSH ${DSH_PINNED_VERSION}; detected "${dshVer ?? 'not found'}".`)
+  if (!report.dshVersionSupported) {
+    console.error(`\nNOTE: agy2dsh supports DSH ${DSH_SUPPORTED_RANGE} (tested with ${DSH_PINNED_VERSION}); detected "${dshVer ?? 'not found'}".`)
   }
   if (!agy.found) {
     console.error('\nNOTE: Official `agy` binary not found. Run `agy2dsh install-agy` or set `AGY_BIN`.')
@@ -160,7 +164,7 @@ function cmdPatchSnippet(flags) {
 
 function cmdRemoteGuide() {
   console.log(`Upstream dsh-Go Remote Compatibility (${UPSTREAM_DSH_GO.repo} ${UPSTREAM_DSH_GO.verifiedRelease})
-No custom protocol is required. DSH 0.3.0-rc.2 serves the catalog as models/catalog;
+No custom protocol is required. DSH 0.3.0-rc.2/rc.3 serves the catalog as models/catalog;
 update any client that still calls session/modelCatalog:
 
 Option A — SSH Tunnel to dsh web:
@@ -176,10 +180,10 @@ Option B — DSH Remote (Noise_IK E2EE Relay / WebRTC via ds-harness-remote):
 }
 
 function cmdHelp() {
-  console.log(`agy2dsh v${AGY2DSH_VERSION} — Pure Antigravity ACP Provider (pinned to DSH ${DSH_PINNED_VERSION})
+  console.log(`agy2dsh v${AGY2DSH_VERSION} — Pure Antigravity ACP Provider (DSH ${DSH_SUPPORTED_RANGE})
 
 Usage:
-  agy2dsh check [--dsh-bin ...]         Check DSH 0.3.0-rc.2 pin, agy CLI, Google auth status, nc, and bubblewrap
+  agy2dsh check [--dsh-bin ...]         Check DSH compatibility range, agy CLI, Google auth status, nc, and bubblewrap
   agy2dsh install-agy [--dir ...]       Install official SHA-512-verified agy binary into isolated managed directory
   agy2dsh auth status|login|logout      Inspect native AGY auth metadata or launch official \`agy acp --login\`
   agy2dsh patch-snippet [options]       Print pure Provider cordis.patch.yml override snippet

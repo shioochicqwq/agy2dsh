@@ -176,7 +176,12 @@ const CHECK_INTERVAL = 60_000
 function rootIdentity(root) {
   const info = statSync(root, { bigint: true })
   if (!info.isDirectory()) throw new Error('JSONL root unavailable')
-  return JSON.stringify([realpathSync.native(root), String(info.dev), String(info.ino), String(info.birthtimeNs)])
+  // Android/F2FS may update a directory's birth time when it is renamed and
+  // moved back. Device + inode are the stable identity there; birth time is
+  // still useful inode-reuse protection on other platforms.
+  const identity = [realpathSync.native(root), String(info.dev), String(info.ino)]
+  if (process.platform !== 'android') identity.push(String(info.birthtimeNs))
+  return JSON.stringify(identity)
 }
 
 function missing(path) {

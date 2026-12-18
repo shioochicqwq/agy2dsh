@@ -7,6 +7,8 @@ import { AGY2DSH_VERSION } from '../src/version.mjs'
 import {
   AGY_PROVIDER_ID,
   DSH_PINNED_VERSION,
+  DSH_SUPPORTED_RANGE,
+  isSupportedDshVersion,
   normalizeConfig,
   nativeCheckpointBinary,
 } from '../src/config.mjs'
@@ -32,6 +34,7 @@ test('normalizeConfig normalizes pure Provider settings and safely ignores retir
     },
   })
   assert.equal(cfg.dshPinnedVersion, DSH_PINNED_VERSION)
+  assert.equal(cfg.dshSupportedRange, DSH_SUPPORTED_RANGE)
   assert.equal('defaultPreset' in cfg, false)
   assert.equal('enhancements' in cfg, false)
   assert.equal('standardAutoDefer' in cfg.acp, false)
@@ -66,23 +69,32 @@ test('normalizeConfig normalizes pure Provider settings and safely ignores retir
   )
 })
 
-test('package.json, locale, and cordis.patch.yml pin DSH 0.3.0-rc.2 as a pure Provider plugin', () => {
+test('package.json, locale, and cordis.patch.yml support DSH ^0.3.0-rc.2 as a pure Provider plugin', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.version, AGY2DSH_VERSION)
-  assert.equal(pkg.engines.dsh, '0.3.0-rc.2')
-  assert.equal(pkg.engines.dsh, DSH_PINNED_VERSION)
-  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], DSH_PINNED_VERSION)
+  assert.equal(pkg.engines.dsh, '^0.3.0-rc.2')
+  assert.equal(pkg.engines.dsh, DSH_SUPPORTED_RANGE)
+  assert.equal(DSH_PINNED_VERSION, '0.3.0-rc.2')
+  assert.equal(isSupportedDshVersion('0.3.0-rc.2'), true)
+  assert.equal(isSupportedDshVersion('0.3.0-rc.3'), true)
+  assert.equal(isSupportedDshVersion('0.3.0'), true)
+  assert.equal(isSupportedDshVersion('0.3.0-alpha.1'), false)
+  assert.equal(isSupportedDshVersion('0.2.3-alpha.3'), false)
+  assert.equal(isSupportedDshVersion('0.4.0'), false)
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], DSH_SUPPORTED_RANGE)
   assert.equal(pkg.engines.node, '^24.22.3 || >=26.13.1')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.ok(pkg.files.includes('docs/*.md'))
-  assert.ok(pkg.description.includes(DSH_PINNED_VERSION))
+  assert.ok(pkg.description.includes('0.3.0-rc.2'))
+  assert.ok(pkg.description.includes('rc.3'))
   assert.equal(AGY_PROVIDER_ID, 'antigravity-acp')
   for (const removedExport of ['./agent-factory', './compaction', './compact-command', './profile-fs', './pi-edit', './progressive-tools']) {
     assert.equal(removedExport in pkg.exports, false, `unexpected removed export ${removedExport}`)
   }
   for (const lang of ['en', 'zh']) {
     const { meta } = JSON.parse(readFileSync(join(ROOT, 'locale', lang + '.json'), 'utf8'))
-    assert.ok(meta.description.includes(DSH_PINNED_VERSION), lang)
+    assert.ok(meta.description.includes('0.3.0-rc.2'), lang)
+    assert.ok(meta.description.includes('rc.3'), lang)
     assert.doesNotMatch(meta.description, /AGY Native|Optimized|Experimental|E2/, lang)
   }
 

@@ -16,9 +16,9 @@ import {
   NATIVE_COMPACT_MAX_OVERRIDE,
   isValidAutoCompactOverride,
 } from './acp/agy-pressure-hint.mjs'
-import { DSH_PINNED_VERSION } from './version.mjs'
+import { DSH_PINNED_VERSION, DSH_SUPPORTED_RANGE, isSupportedDshVersion } from './version.mjs'
 
-export { DSH_PINNED_VERSION }
+export { DSH_PINNED_VERSION, DSH_SUPPORTED_RANGE, isSupportedDshVersion }
 export const AGY_PROVIDER_ID = 'antigravity-acp'
 export const DEFAULT_APP_DATA_DIR = 'antigravity-cli'
 
@@ -173,6 +173,7 @@ export function normalizeConfig(raw = {}) {
 
   return {
     dshPinnedVersion: DSH_PINNED_VERSION,
+    dshSupportedRange: DSH_SUPPORTED_RANGE,
     prompt: { identity: { enabled: input.prompt?.identity?.enabled !== false } },
     acp,
     permission,

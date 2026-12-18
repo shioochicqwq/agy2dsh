@@ -5,7 +5,7 @@
  * ZERO new wire protocol is created here:
  *   - A `dsh-Go`-style client connects to DSH Web (`dsh web`) over SSH tunnel OR
  *     through the upstream `ds-harness-remote` Host plugin (Noise_IK E2EE over
- *     Relay / WebRTC), speaking the DSH 0.3.0-rc.2 Typert Remote API.
+ *     Relay / WebRTC), speaking the DSH 0.3.0-rc.2/rc.3 Typert Remote API.
  *     The model catalog is served by the `models` namespace, so the catalog call is
  *     `models/catalog`; clients still calling `session/modelCatalog` need that
  *     one rename before the connection works unchanged.
@@ -32,7 +32,7 @@ export const UPSTREAM_DSH_GO = Object.freeze({
       id: 'ssh-tunnel',
       name: 'SSH Tunnel to dsh web',
       requiresExtraPlugin: false,
-      protocol: 'Official DSH 0.3.0-rc.2 HTTP + WebSocket Typert Remote (/api/<ns>/<method>, launch-token cookie auth)',
+      protocol: 'Official DSH 0.3.0-rc.2/rc.3 HTTP + WebSocket Typert Remote (/api/<ns>/<method>, launch-token cookie auth)',
       // Older clients must use `models/catalog` for this host.
       unmodifiedClientSupported: false,
       catalogRename: 'session/modelCatalog -> models/catalog',
@@ -50,7 +50,7 @@ export const UPSTREAM_DSH_GO = Object.freeze({
 })
 
 /**
- * Verify that a live DSH 0.3.0-rc.2 profile has the services a remote client needs.
+ * Verify that a live DSH 0.3.0-rc.2/rc.3 profile has the services a remote client needs.
  */
 export function inspectDshGoCompatibility(ctx) {
   const checks = {

@@ -7,7 +7,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { apply as applyRoot } from '../src/index.mjs'
-import { AGY_PROVIDER_ID as provider, normalizeConfig } from '../src/config.mjs'
+import { AGY_PROVIDER_ID as provider, isSupportedDshVersion, normalizeConfig } from '../src/config.mjs'
 import { nativeTokenPath } from '../src/acp/agy-auth.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { conversationStorePath } from '../src/acp/conversation-store.mjs'
@@ -285,7 +285,8 @@ const manifest = [process.env.AGY2DSH_DSH_DIR, join(homedir(), '.local/lib/dsh-r
 
 async function createRuntime(t) {
   const host = createRequire(manifest)
-  assert.equal(host(manifest).version, '0.3.0-rc.2')
+  const dshVersion = host(manifest).version
+  assert.equal(isSupportedDshVersion(dshVersion), true, `unsupported DSH ${dshVersion}`)
   const load = module => import(pathToFileURL(host.resolve(`@deepseek-ai/${module}`)).href)
   const { Context } = await load('cordis')
   const { LlmRuntime } = await load('dsh-llm')

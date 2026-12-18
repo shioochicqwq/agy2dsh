@@ -4,7 +4,7 @@
 
 ## 1. 核心职责：将 AGY ACP 合法转为 DSH Provider
 
-`agy2dsh` 是一个**纯模型提供商（Pure LLM Provider）插件**，其核心且唯一的职责是：通过官方 Antigravity CLI（`agy acp`）协议，将 AGY 推理能力以标准 DeepSeek Harness（DSH）`LlmAdapter`（提供商 ID：`antigravity-acp`）的形式接入 DSH `0.3.0-rc.2`。
+`agy2dsh` 是一个**纯模型提供商（Pure LLM Provider）插件**，其核心且唯一的职责是：通过官方 Antigravity CLI（`agy acp`）协议，将 AGY 推理能力以标准 DeepSeek Harness（DSH）`LlmAdapter`（提供商 ID：`antigravity-acp`）的形式接入 DSH `0.3.0-rc.2`/`0.3.0-rc.3`。
 
 Provider 层完整承担以下能力：
 
@@ -12,7 +12,7 @@ Provider 层完整承担以下能力：
 - **ACP MCP 工具透传与并发调度**：通过 `newSession({ mcpServers })`（旧版 `< 1.5.26` 兼容 `--ide-mcp-port` 双通道）透传任意 DSH 内置或第三方工具，支持 `_meta["antigravity/alwaysLoad"]`、`notifications/tools/list_changed` 同进程热更新、单轮并发工具调用批量聚合以及超 10 KiB 纯文本工具输出自动落盘。
 - **步级钩子与隔离视图**：通过 `--gemini-dir` 挂载隔离临时视图注入 `PreInvocation` / `PostToolUse` / `Stop` 步级钩子，不改写宿主全局钩子配置。
 - **基于 `node:sqlite` 的无损历史重建与分叉**：只读解析 AGY SQLite 状态，使用 `VACUUM INTO` 派生独立快照副本重建/分叉历史，绝不原地改写活动库；在 `AgyStateStore` 中按模型持久化实测 `model_limits`。
-- **原版优先与原生检查点治理**：默认运行未修改的原版 AGY 1.5.28（保留原始哈希与 Windows 数字签名），偶发触发原生自动检查点时经 `ctx.userQuestions.ask` 原生审批弹窗决策，同时保留可选 `dsh-guarded` 开关。
+- **原版优先与原生检查点治理**：默认运行未修改的原版 AGY 1.5.28（保留原始哈希与 Windows 数字签名），偶发触发原生自动检查点时经 `ctx.userQuestions.ask` 原生审批弹窗决策，同时保留可选 `dsh-guarded` 开关。Android/Termux arm64 仅支持原版模式，`dsh-guarded` 不可用。
 - **权限映射与进程隔离**：支持 `--sandbox` / `--dangerously-skip-permissions` 映射与 Linux `bubblewrap`（`bwrap`）进程沙箱。
 - **原生 AGY 旧会话只读扫描与隔离导入**：只读扫描 `~/.gemini/<appDataDir>/conversations/*.db`，经 `VACUUM INTO` 派生独立副本（原库零修改）并将可读对话与工具结果摘要投影写入新建的 DSH 会话（绑定 `antigravity-acp`，运行在用户当前默认 DSH 预设与 Agent Loop 上）。
 

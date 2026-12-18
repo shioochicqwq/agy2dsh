@@ -27,6 +27,16 @@ export const BUILDS = Object.freeze({
     dsh: '3117a5cd3db97815b37bdb0f3dbc011bb974a0260937385c019421955e0c208d',
     hooks: 0x1d15060, checkpoint: 0x4477dc0, serialized: 0x1cf9f7b,
   }),
+  // Android/Termux arm64 uses Google's official Android NDK build. The
+  // structured-history bridge (SQLite/protobuf/session-load) is the same as
+  // the verified 1.5.28 x64 releases, but the optional `dsh-guarded` binary
+  // patch has no arm64 implementation, so `interceptNativeAutoCheckpoint`
+  // remains unsupported here and original mode is the supported default.
+  android_arm64: Object.freeze({
+    file: 'agy', url: release + 'android-arm/cli_android_arm64.tar.gz',
+    archive: 'e765b12a254d7e06c1d0c0329ede448347573e6e638cf4c300e60b5733f635537bed6b39e17595f8c9aca6f926e44b9bca8b93c68de2ce2d1e2ba8c329c63d1a',
+    original: 'fb23678bd7e6f6e048cab455c46a6c169bac664cb5865f300819c5303b68d839',
+  }),
 })
 
 async function digest(file, algorithm = 'sha256') {
@@ -225,6 +235,12 @@ export async function prepareRuntime({ executable, intercept = false, signal,
   const platform = await agyPlatformKey()
   const build = BUILDS[platform]
   if (!build) throw Object.assign(new Error(`AGY ${COMPATIBLE_AGY} structured history is not verified for ${platform}`), { code: 'AGY_UNSUPPORTED_PLATFORM' })
+  if (intercept && typeof build.dsh !== 'string') {
+    throw Object.assign(
+      new Error(`AGY ${COMPATIBLE_AGY} dsh-guarded runtime is not available for ${platform}; use compactor.interceptNativeAutoCheckpoint: false`),
+      { code: 'AGY_GUARDED_UNSUPPORTED' },
+    )
+  }
   if (!isAbsolute(dshHome)) throw new Error('AGY requires an absolute DSH home directory')
   const mode = intercept ? 'dsh' : 'original'
   const dir = resolve(dshHome, 'agy2dsh', 'runtime', COMPATIBLE_AGY, platform, mode === 'dsh' ? 'dsh-guarded' : mode)

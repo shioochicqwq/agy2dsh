@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { setImmediate as immediate } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
-import { DSH_PINNED_VERSION } from '../src/config.mjs'
+import { DSH_PINNED_VERSION, isSupportedDshVersion } from '../src/config.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { fixture } from './fixtures/sqlite-seed.mjs'
 
@@ -23,7 +23,8 @@ function integration(title, verify) {
   test(title, { timeout: 15_000 }, async t => {
     if (!cli) return t.skip('Pinned DSH runtime unavailable')
     const host = createRequire(join(cli, 'package.json'))
-    assert.equal(host('./package.json').version, DSH_PINNED_VERSION)
+    assert.equal(isSupportedDshVersion(host('./package.json').version), true,
+      `unsupported DSH ${host('./package.json').version}`)
     const load = name => import(pathToFileURL(host.resolve(`@deepseek-ai/${name}`)).href)
     const { Context } = await load('cordis')
     const { createUserMessage } = await load('dsh-llm')

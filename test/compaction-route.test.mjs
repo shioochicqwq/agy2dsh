@@ -8,7 +8,7 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { AgyBridgeHost, BRIDGE_AGENT_NAME, classifyDshFailure } from '../src/acp/agy-bridge-host.mjs'
 import { planCompactionHandoff, reconcileCompactionMessages, replayPrompt } from '../src/acp/reconcile.mjs'
-import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, normalizeConfig } from '../src/config.mjs'
+import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, isSupportedDshVersion, normalizeConfig } from '../src/config.mjs'
 import { createAgyLlmAdapter, getCompactionFallbackRoute } from '../src/dsh-plugin/llm-provider.mjs'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
 
@@ -211,7 +211,8 @@ for (const preset of ['standard', 'third-party']) {
   test(`rc.2 persists each successful summary route independently (${preset})`, { timeout: 20_000 }, async t => {
     if (!cli) return t.skip('Pinned DSH runtime unavailable')
     const host = createRequire(join(cli, 'package.json'))
-    assert.equal(host('./package.json').version, DSH_PINNED_VERSION)
+    assert.equal(isSupportedDshVersion(host('./package.json').version), true,
+      `unsupported DSH ${host('./package.json').version}`)
     const load = name => import(pathToFileURL(host.resolve(`@deepseek-ai/${name}`)).href)
     const { Context } = await load('cordis')
     const { BlockAssembler, createAssistantMessage, createToolResultMessage, createUserMessage, LlmAdapter, LlmRuntime } = await load('dsh-llm')

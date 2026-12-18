@@ -25,11 +25,20 @@ test('explicit checkpoint copy is digest-pinned and does not replace the origina
   const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
   writeFileSync(original, 'baseline', { mode: 0o700 })
   writeFileSync(patched, 'verified test fixture', { mode: 0o700 })
-  linkSync(original, alias)
-  await assert.rejects(
-    verifyNativeCheckpointBinary({ path: alias, sha256: digest('baseline') }, { executable: original }),
-    /distinct executable/,
-  )
+  let linked = false
+  try {
+    linkSync(original, alias)
+    linked = true
+  } catch (error) {
+    // Android app sandboxes can refuse link(2); the alias check needs a hard link.
+    if (!['EACCES', 'EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV'].includes(error.code)) throw error
+  }
+  if (linked) {
+    await assert.rejects(
+      verifyNativeCheckpointBinary({ path: alias, sha256: digest('baseline') }, { executable: original }),
+      /distinct executable/,
+    )
+  }
   await assert.rejects(
     verifyNativeCheckpointBinary({ path: patched, sha256: digest('different bytes') }, { executable: original }),
     /matching the configured SHA-256/,

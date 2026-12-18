@@ -1,5 +1,5 @@
 /**
- * agy2dsh — Pure Antigravity ACP LLM Provider plugin for DSH 0.3.0-rc.2.
+ * agy2dsh — Pure Antigravity ACP LLM Provider plugin for DSH 0.3.0-rc.2/rc.3.
  *
  * Responsibilities:
  *   - Register the `agy2dsh` host service (runtime preparation, SQLite state
@@ -17,7 +17,7 @@ import { installLegacyNativeSource } from './dsh-plugin/legacy-native-source.mjs
 import { AGY2DSH_VERSION } from './version.mjs'
 import { createHostActionHandler, HOST_ACTION_PATH } from './webui/host-actions.mjs'
 import { readSettings, settingsSchema } from './webui/schema.mjs'
-import { normalizeConfig, DSH_PINNED_VERSION, AGY_PROVIDER_ID } from './config.mjs'
+import { normalizeConfig, DSH_PINNED_VERSION, DSH_SUPPORTED_RANGE, AGY_PROVIDER_ID } from './config.mjs'
 import { AgyStateStore, defaultStateFile } from './acp/state-store.mjs'
 import {
   collectConversations,
@@ -112,6 +112,7 @@ export function apply(ctx, rawConfig = {}) {
   const api = {
     version: AGY2DSH_VERSION,
     dshPinnedVersion: DSH_PINNED_VERSION,
+    dshSupportedRange: DSH_SUPPORTED_RANGE,
     providerId: AGY_PROVIDER_ID,
     get config() { return current() },
     prepareRuntime: prepare,
@@ -172,6 +173,7 @@ export function apply(ctx, rawConfig = {}) {
         runtime,
         catalog: api.catalogStatus(),
         dshPinnedVersion: DSH_PINNED_VERSION,
+        dshSupportedRange: DSH_SUPPORTED_RANGE,
         permission: config.permission,
         compactor: config.compactor,
         remote: {
@@ -249,6 +251,7 @@ export {
   AGY_PROVIDER_ID,
   AgyStateStore,
   DSH_PINNED_VERSION,
+  DSH_SUPPORTED_RANGE,
   UPSTREAM_DSH_GO,
   defaultStateFile,
   formatLoginGuidance,

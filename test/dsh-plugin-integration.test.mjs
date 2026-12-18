@@ -34,6 +34,7 @@ import { createWebStartupDiagnostics } from './fixtures/web-startup-diagnostics.
 import {
   createStandardFixture, makeStandardProductOverlay, requestedStandardProductProbe, runStandardProductProbe, standardWorkflow,
 } from './fixtures/standard-product-probe.mjs'
+import { isSupportedDshVersion } from '../src/config.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const standardRequested = Boolean(process.env.AGY2DSH_STANDARD_PRODUCT_PROBE)
@@ -67,6 +68,12 @@ const DSH_BIN = [
   .filter(Boolean)
   .map((dir) => join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
   .find((p) => existsSync(p)) ?? join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app/node_modules/@deepseek-ai/dsh/lib/bin.js')
+// Termux's dsh-termux build ships a bin shebang with --expose-internals;
+// spawning it through `node bin.js` must carry the same flag.
+const NODE_RUNTIME_FLAGS = existsSync(DSH_BIN)
+  && readFileSync(DSH_BIN, 'utf8').split(/\r?\n/, 1)[0].includes('--expose-internals')
+  ? ['--expose-internals']
+  : []
 
 function httpRequest(url, { method = 'GET', headers = {}, body, timeout = 40_000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -219,7 +226,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     console.log('Initial DSH and AGY homes empty, no plugin configuration or agent definition')
   }
 
-  const runDsh = (args) => execFileSync(process.execPath, [DSH_BIN, ...args], {
+  const runDsh = (args) => execFileSync(process.execPath, [...NODE_RUNTIME_FLAGS, DSH_BIN, ...args], {
     cwd: workDir,
     env,
     ...(standardProductProbe ? { stdio: ['ignore', 'pipe', 'pipe'] } : {}),
@@ -245,8 +252,8 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
       earlyPhase('pnpm-store-path-verified')
     }
 
-    // Verify exact pinned version 0.3.0-rc.2
-    standardOperation('dsh-version', () => assert.equal(runDsh(['--version']).trim(), '0.3.0-rc.2'))
+    // Verify the runtime is inside the declared compatibility range.
+    standardOperation('dsh-version', () => assert.equal(isSupportedDshVersion(runDsh(['--version']).trim()), true))
     earlyPhase('dsh-version-verified')
 
     // 1. Pack agy2dsh as a real npm tarball
@@ -363,7 +370,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     const nativeKeyImport = standardProductProbe?.credentialsInMemory ?
       ['--import', new URL('./fixtures/standard-native-deepseek-key.mjs', import.meta.url).href] : []
     const patchArgs = (productProbe || overlayBody) ? ['--patch', liveOverlay] : []
-    const child = spawn(process.execPath, [...nativeKeyImport, DSH_BIN, 'web', ...patchArgs,
+    const child = spawn(process.execPath, [...NODE_RUNTIME_FLAGS, ...nativeKeyImport, DSH_BIN, 'web', ...patchArgs,
       '--host', '127.0.0.1', '--port', String(port),
       '--no-open'], {
       cwd: workDir,
@@ -658,7 +665,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     assert.ok(dumpWithThirdParty.includes('acme-custom-harness'))
 
     const port2 = 34000 + Math.floor(Math.random() * 4000)
-    const child2 = spawn(process.execPath, [DSH_BIN, 'web', '--no-open', '--host', '127.0.0.1', '--port', String(port2)], {
+    const child2 = spawn(process.execPath, [...NODE_RUNTIME_FLAGS, DSH_BIN, 'web', '--no-open', '--host', '127.0.0.1', '--port', String(port2)], {
       cwd: workDir,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],

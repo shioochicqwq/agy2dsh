@@ -32,6 +32,7 @@ async function loadDshModule(specifier) {
   } catch {
     const dshApp = [
       process.env.AGY2DSH_DSH_DIR,
+      process.env.DSH_INSTALL_DIR,
       join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'),
       join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.2'),
     ].find((dir) => dir && existsSync(join(dir, 'package.json')))

@@ -12,8 +12,15 @@ permissions:
 
 jobs:
   offline-checks:
+    name: offline-checks (${{ matrix.dsh }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh:
+          - '0.3.0-rc.2'
+          - '0.3.0-rc.3'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,7 +35,7 @@ jobs:
           npm_config_cache="$RUNNER_TEMP/npm-cache" \
           npm_config_userconfig="$RUNNER_TEMP/npm-user.conf" \
           npm_config_globalconfig="$RUNNER_TEMP/npm-global.conf" \
-          npm install --prefix "$runtime" --no-audit --no-fund --ignore-scripts @deepseek-ai/dsh@0.3.0-rc.2
+          npm install --prefix "$runtime" --no-audit --no-fund --ignore-scripts "@deepseek-ai/dsh@${{ matrix.dsh }}"
       - name: Check package metadata, exports and packed contents
         run: |
           set -euo pipefail

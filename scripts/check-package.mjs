@@ -4,16 +4,17 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { AGY2DSH_VERSION, DSH_PINNED_VERSION } from '../src/version.mjs'
+import { AGY2DSH_VERSION, DSH_PINNED_VERSION, DSH_SUPPORTED_RANGE, isSupportedDshVersion } from '../src/version.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 assert.equal(manifest.name, 'agy2dsh')
 assert.match(manifest.version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
 assert.equal(AGY2DSH_VERSION, manifest.version)
-assert.equal(manifest.engines.dsh, '0.3.0-rc.2')
-assert.equal(DSH_PINNED_VERSION, manifest.engines.dsh)
-assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh'], DSH_PINNED_VERSION)
+assert.equal(manifest.engines.dsh, '^0.3.0-rc.2')
+assert.equal(DSH_SUPPORTED_RANGE, manifest.engines.dsh)
+assert.equal(isSupportedDshVersion(DSH_PINNED_VERSION), true)
+assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh'], DSH_SUPPORTED_RANGE)
 assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
 assert.ok(manifest.files.includes('src') && manifest.files.includes('locale') && manifest.files.includes('LICENSE'))
 assert.equal(statSync(join(root, manifest.main)).isFile(), true)

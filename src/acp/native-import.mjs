@@ -1,6 +1,6 @@
 /**
  * Read-only discovery and safe copy-on-import adoption of pre-existing native
- * Antigravity CLI (`agy`) SQLite conversations into DSH 0.3.0-rc.2 sessions.
+ * Antigravity CLI (`agy`) SQLite conversations into DSH 0.3.0-rc.2/rc.3 sessions.
  *
  * Hard safety invariants:
  *   1. Source `.db` files under `~/.gemini/<appDataDir>/conversations/` are
@@ -509,7 +509,7 @@ function summarizeToolArgs(argsJson) {
 }
 
 /**
- * Project decoded AGY native SQLite steps into DSH 0.3.0-rc.2 format v4 events.
+ * Project decoded AGY native SQLite steps into DSH 0.3.0-rc.2/rc.3 format v4 events.
  *
  * - `mode: 'agy-native'`: lossless projection preserving user messages (14),
  *   assistant text + tool-calls (15), and paired tool results (132), with
@@ -924,7 +924,7 @@ function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
 
 /**
  * Full end-to-end orchestration for importing one native AGY conversation into
- * a fresh DSH 0.3.0-rc.2 session with full copy-on-import isolation.
+ * a fresh DSH 0.3.0-rc.2/rc.3 session with full copy-on-import isolation.
  */
 export async function importNativeSession({
   ctx,
