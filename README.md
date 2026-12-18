@@ -20,7 +20,7 @@
 
 DSH 版本兼容性以对应 [Release](https://github.com/shioochicqwq/agy2dsh/releases) 的说明为准。
 
-插件直接使用未经修改的官方 `agy`：按「手动指定路径 → 本机已有 `agy` → 托管拉取 Google 官方 manifest 最新正式版并做 SHA-512 校验」解析，不锁旧版本、不修改官方二进制，也不禁用官方自动更新。本机 `agy` 升级后首次启动会用空 seed 会话自动执行 SQLite 契约自检（DDL 白名单 + 核心表结构/protobuf 校验，不兼容时明确抛出 `AGY_SQLITE_SCHEMA_INCOMPATIBLE` / `AGY_SQLITE_PROTOBUF_INCOMPATIBLE`），通过后记录已验证版本，不适配时明确报错提醒同步。
+插件会自动扫描匹配本地的 AGY，如果未安装 AGY CLI 则会安装。
 
 ### 从 GitHub Releases 安装（推荐）
 
@@ -78,8 +78,8 @@ dsh plugin --profile web add "$(pwd)"
 - 针对 AGY ACP 的输入限制，自动将超过 10 KiB 的纯文本工具输出保存为文件并提供预览，支持超长单段文本拆分输入。
 - 当压缩器使用 `antigravity-acp` 模型且输入超过 ACP 限制时，自动收缩超长纯文本工具输出，并支持配置可选的非 AGY 压缩回退模型。
 - 支持通过官方钩子实现步级上下文管理，避免在轮次中途上下文超限。
-- 基于 AGY 的 SQLite 重建历史（重建前校验 SQLite schema 契约），支持会话内切换 AGY / 非 AGY 模型、回退、分叉及跨模型续接。
-- 已移除 `dsh-guarded` 二进制修补与旧版副本锁定；官方自动压缩机制仍有小概率被触发，插件保留 90% 安全余量与官方步级钩子，并在漏网触发时按 `compactor.nativeCheckpointPolicy`（`ask` / `dsh-recompact` / `keep-agy`）处理。
+- 基于 AGY 的 SQLite 重建历史，支持会话内切换 AGY / 非 AGY 模型、回退、分叉及跨模型续接。
+- 官方自动压缩机制仍有小概率被触发，插件保留 90% 安全余量与官方步级钩子，并在漏网触发时允许移除 AGY 压缩产生的自动检查点并由 DSH 重新压缩。
 
 ### 4. 数据显示
 
@@ -94,7 +94,7 @@ dsh plugin --profile web add "$(pwd)"
 ### 6. 原生会话导入
 
 - 在插件 WebUI 设置页提供「导入原生 AGY 会话」入口，只读扫描 `~/.gemini/<appDataDir>/conversations/*.db`。
-- 导入全程只读原库，不创建或保留额外原生副本，直接将前端可见对话与原生工具结果摘要写入 DSH 会话数据库；导入后自动匹配原工作区路径。
+- 直接将前端可见对话与原生工具结果摘要写入 DSH 会话数据库；导入后自动匹配原工作区路径。
 
 ---
 
