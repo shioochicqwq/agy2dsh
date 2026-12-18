@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -12,7 +12,6 @@ import { fixture, hello } from './fixtures/sqlite-seed.mjs'
 import { AgyBridgeHost, BRIDGE_AGENT_NAME } from '../src/acp/agy-bridge-host.mjs'
 import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, normalizeConfig } from '../src/config.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
-import { sweepOwnedOrphanConversations } from '../src/acp/conversation-lifetime.mjs'
 import { importConversation } from '../src/acp/conversation-store.mjs'
 import { prepareHistory } from '../src/acp/native-history.mjs'
 import { fields, one } from '../src/acp/protobuf.mjs'
@@ -26,7 +25,6 @@ import {
 import { createAgyLlmAdapter, shrinkCompactionToolOutputs } from '../src/dsh-plugin/llm-provider.mjs'
 import * as bundleEntry from '../src/index.mjs'
 
-const LEGACY_DSH_APP_DATA = 'agy2dsh/dsh-provider'
 const primary = Object.freeze({ provider: AGY_PROVIDER_ID, model: 'gemini-4-neon' })
 const configOptions = [{ id: 'model', currentValue: primary.model, options: [{ value: primary.model }] }]
 const user = (text) => ({ role: 'user', content: [{ type: 'text', text }] })
@@ -674,74 +672,7 @@ test('prepareHistory toolNamePrefix prefixes bridge tool names without double-pr
   assert.equal(native.steps[1].calls[0].name, 'bash')
 })
 
-// ── Item 2: Orphan .db safe sweep, AgyAcpAgent idleStopMs, auxiliary concurrency cap ──
-
-test('sweepOwnedOrphanConversations reclaims only provably owned unreferenced agy2dsh stores and protects native/referenced/busy stores', async (t) => {
-  const f = fixture(t)
-  const store = new AgyStateStore(join(f.cwd, 'state.json'))
-  t.after(() => store.close())
-
-  const age = (file) => {
-    const old = new Date(Date.now() - 30 * 60_000)
-    utimesSync(file, old, old)
-  }
-
-  // 1. Owned bridge orphan (older than graceMs) -> MUST be collected
-  const bridgeOrphan = f.seed(BRIDGE_AGENT_NAME)
-  age(f.file(bridgeOrphan))
-
-  // 2. Owned bridge DB still referenced by stateStore -> MUST be preserved
-  const bridgeReferenced = f.seed(BRIDGE_AGENT_NAME)
-  age(f.file(bridgeReferenced))
-  store.set('sess-1', { nativeId: bridgeReferenced }, { resources: [{ nativeId: bridgeReferenced, geminiDir: f.cwd, owned: true }] })
-
-  // 3. Owned bridge DB within grace period -> MUST be preserved
-  const bridgeFresh = f.seed(BRIDGE_AGENT_NAME)
-
-  // 4. Owned bridge DB with running background task -> MUST be preserved
-  const bridgeBusy = f.seed(BRIDGE_AGENT_NAME)
-  age(f.file(bridgeBusy))
-  const taskDir = join(f.cwd, 'antigravity-cli', 'brain', bridgeBusy, '.system_generated', 'tasks')
-  mkdirSync(taskDir, { recursive: true })
-  writeFileSync(join(taskDir, 'job.json'), JSON.stringify({ status: 'running' }))
-
-  // 5. Imported-receipt orphan (empty agent, but .checkpoints has an import receipt) -> MUST be collected
-  const seedForImport = f.seed()
-  const history = await prepareHistory([user('hello')])
-  const imported = importConversation({ geminiDir: f.cwd, cwd: f.cwd, binding: { provider: AGY_PROVIDER_ID } }, history, seedForImport)
-  age(f.file(imported.conversationId))
-  // Keep seedForImport untouched as an untracked native "" DB (also aged)
-  age(f.file(seedForImport))
-
-  // 6. Native user DB (empty agent "") -> MUST NEVER be deleted!
-  const nativeUserDb = f.seed('')
-  age(f.file(nativeUserDb))
-
-  // 7. Non-agy2dsh custom agent DB ("e2") -> MUST NEVER be deleted!
-  const otherAgentDb = f.seed('e2')
-  age(f.file(otherAgentDb))
-
-  // 8. Legacy DSH_APP_DATA orphan -> MUST be collected
-  const dshId = randomUUID()
-  const dshDir = join(f.cwd, LEGACY_DSH_APP_DATA, 'conversations')
-  mkdirSync(dshDir, { recursive: true })
-  const dshFile = join(dshDir, `${dshId}.db`)
-  copyFileSync(f.file(nativeUserDb), dshFile)
-  age(dshFile)
-
-  const result = await sweepOwnedOrphanConversations(store, { geminiDir: f.cwd, graceMs: 10 * 60_000 })
-  assert.equal(result.collected, 3)
-  assert.equal(existsSync(f.file(bridgeOrphan)), false)
-  assert.equal(existsSync(f.file(imported.conversationId)), false)
-  assert.equal(existsSync(dshFile), false)
-
-  assert.equal(existsSync(f.file(bridgeReferenced)), true)
-  assert.equal(existsSync(f.file(bridgeFresh)), true)
-  assert.equal(existsSync(f.file(bridgeBusy)), true)
-  assert.equal(existsSync(f.file(nativeUserDb)), true)
-  assert.equal(existsSync(f.file(seedForImport)), true)
-  assert.equal(existsSync(f.file(otherAgentDb)), true)
-})
+// ── Item 2: AgyAcpAgent idleStopMs, auxiliary concurrency cap ──
 
 test('LlmAdapter caps concurrent auxiliary ACP processes via acp.maxConcurrentAuxiliary', async (t) => {
   let active = 0

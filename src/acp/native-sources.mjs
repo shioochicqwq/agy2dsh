@@ -28,6 +28,12 @@ function repeated(bytes, field) {
 }
 
 function usageOf(header) {
+  // Usage is telemetry, not proof of a valid replay/checkpoint boundary.
+  // AGY may change this optional submessage independently of the boundary.
+  try { return parseUsage(header) } catch { return undefined }
+}
+
+function parseUsage(header) {
   const data = optional(optional(header, 17), 2)
   if (!data.length) return
   const input = number(data, 2), output = number(data, 3), cacheRead = number(data, 5)

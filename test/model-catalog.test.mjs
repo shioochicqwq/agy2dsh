@@ -90,15 +90,15 @@ test('discovery and exact lookup share per-model observations, estimates and unk
   })
   const discovered = await adapter.discoverModels(route)
   // gemini-4-carbon uses the 512k prior with original-mode 90% headroom (460_800).
-  assert.deepEqual(discovered.map(m => m.contextWindow), [96_000, 128_000, 460_800, undefined])
+  assert.deepEqual(discovered.map(m => m.contextWindow), [96_000, 128_000, 460_800, 230_400])
   for (const entry of discovered) {
     const resolved = await adapter.resolveModel(provider, entry.id)
     assert.equal(resolved.context?.contextWindow, entry.contextWindow)
     assert.deepEqual(resolved.inputModalities, ['text'])
     assert.deepEqual(entry.inputModalities, resolved.inputModalities)
   }
-  assert.deepEqual(adapter.catalogStatus(), { source: 'live', count: 4, observed: 2, estimated: 1, lastCall: 'unknown' })
-  assert.deepEqual(await adapter.resolveModel(provider, 'claude-unlisted'), { provider, id: 'claude-unlisted', name: 'claude-unlisted' })
+  assert.deepEqual(adapter.catalogStatus(), { source: 'live', count: 4, observed: 2, estimated: 2, lastCall: 'unknown' })
+  assert.deepEqual(await adapter.resolveModel(provider, 'claude-unlisted'), { provider, id: 'claude-unlisted', name: 'claude-unlisted', context: { contextWindow: 180_000 } })
   windows.set('claude-unlisted', 8_192)
   assert.deepEqual((await adapter.prepareCall(provider, 'claude-unlisted')).model,
     { provider, id: 'claude-unlisted', name: 'claude-unlisted', context: { contextWindow: 8_192 } })
@@ -207,6 +207,32 @@ test('concurrent consumers share a probe, cancellation is local, invalidated res
   await assert.rejects(first, { name: 'AbortError' })
   assert.equal((await adapter.listModels())[0].id, 'fresh')
   assert.equal(probes, 2)
+})
+
+test('a model catalog probe retains the auxiliary process slot until shutdown', { timeout: 2000 }, async t => {
+  const start = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const config = isolated(t)
+  config.acp.maxConcurrentAuxiliary = 1
+  let startedAux = false
+  const adapter = createAgyLlmAdapter(config, {
+    connect: transport(() => { start.resolve(); return finish.promise }),
+    createHost: () => ({
+      async *stream() { startedAux = true; yield { type: 'finish', reason: { kind: 'stop' } } },
+      async dispose() {},
+    }),
+  })
+  t.after(() => { finish.resolve(catalog()); return adapter.disposeAll() })
+  const probe = adapter.discoverModels(route)
+  await start.promise
+  const aux = Array.fromAsync(adapter.stream({ provider, model: neon, purpose: 'title',
+    messages: [{ role: 'user', content: 'hello' }] }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(startedAux, false)
+  finish.resolve(catalog())
+  await probe
+  assert.equal((await aux).at(-1).reason.kind, 'stop')
+  assert.equal(startedAux, true)
 })
 
 test('a cancelled sole reader closes the probe and a fresh listing retains the last observed size when ACP omits it', async t => {

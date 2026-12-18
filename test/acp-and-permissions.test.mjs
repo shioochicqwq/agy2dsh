@@ -73,6 +73,18 @@ test('buildBwrapArgs enforces read-only vs workspace-write mounts and rejects da
   }), /agy-sandbox-invalid-preset/)
 })
 
+test('read-only bridge cannot start an unconfined worker with external isolation disabled', async () => {
+  const { startDefaultBridgeTransport } = await import('../src/acp/agy-bridge-host.mjs')
+  let touched = false
+  await assert.rejects(startDefaultBridgeTransport({
+    permissionPreset: 'read-only',
+    sandbox: { enabled: false },
+    prepareWorker: () => { touched = true },
+    connect: () => { touched = true },
+  }), { code: 'agy-sandbox-unavailable' })
+  assert.equal(touched, false)
+})
+
 test('LlmAdapter forwards configured permission preset, sandbox, and nativeInvocationHooks to bridge transport', async () => {
   const captured = []
   const adapter = createAgyLlmAdapter(

@@ -23,7 +23,6 @@ import {
   collectConversations,
   retainNativeSources,
   retainReplayHistory,
-  sweepOwnedOrphanConversations,
   watchSessionDeletion,
 } from './acp/conversation-lifetime.mjs'
 import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, resolveAgyRuntime, updateAgyBinary } from './acp/agy-binary.mjs'
@@ -291,19 +290,9 @@ export function apply(ctx, rawConfig = {}) {
   if (typeof ctx?.inject === 'function') {
     ctx.inject(['connection'], (wire) => {
       const lifecycle = new AbortController()
-      const runOrphanSweep = () => {
-        const { geminiDir } = current().acp
-        void sweepOwnedOrphanConversations(stateStore, { geminiDir: geminiDir || defaultGeminiDir() }).catch(() => {})
-      }
-      const initialSweep = setTimeout(runOrphanSweep, 30_000)
-      initialSweep.unref?.()
-      const periodicSweep = setInterval(runOrphanSweep, 60 * 60_000)
-      periodicSweep.unref?.()
-      wire.effect(() => () => {
-        clearTimeout(initialSweep)
-        clearInterval(periodicSweep)
-        lifecycle.abort()
-      })
+      // Absent from this profile's DB does not prove an orphan in the shared
+      // AGY directory. Retire only resources explicitly tracked by our store.
+      wire.effect(() => () => lifecycle.abort())
       // Prepare asynchronously on a live host. dump-config and CLI metadata
       // lookups must not download binaries or change a user's AGY files.
       const warm = () => void prepare().catch(error => wire.get('logger')?.warn?.(`agy2dsh: ${error.message}`))

@@ -548,7 +548,7 @@ export async function selfCheckAgySqlite({
   await ensureBridgeAgentDefinition(root)
   const seedCwd = await fs.mkdtemp(path.join(tmpdir(), 'agy2dsh-sqlite-check-'))
   let conn
-  let sessionId
+  let ownedSeedId
   try {
     const cwd = await fs.realpath(seedCwd)
     conn = connect({
@@ -575,7 +575,7 @@ export async function selfCheckAgySqlite({
     }
     const fresh = beforeSessionCreation({ geminiDir: root, appDataDir })
     const created = await conn.request('session/new', { cwd, mcpServers: [] }, STARTUP_TIMEOUT_MS)
-    sessionId = created?.sessionId
+    const sessionId = created?.sessionId
     if (!sessionId || !fresh(sessionId)) {
       throw Object.assign(new Error('AGY SQLite self-check did not create a fresh empty seed session'), {
         code: 'AGY_SQLITE_CHECK_FAILED',
@@ -583,6 +583,7 @@ export async function selfCheckAgySqlite({
         agyVersion: version,
       })
     }
+    ownedSeedId = sessionId
     try { await conn.request('session/close', { sessionId }, 10_000) } catch { /* cleanup below */ }
     readConversationRows({ geminiDir: root, appDataDir, nativeId: sessionId, agyVersion: version }, db => {
       verifyWorkspace(db, { cwd, agent: BRIDGE_AGENT_NAME, agyVersion: version })
@@ -599,7 +600,7 @@ export async function selfCheckAgySqlite({
         try { conn.close?.() } catch { /* ignore */ }
       }
     }
-    if (sessionId) await deleteStore(root, sessionId, appDataDir).catch(() => {})
+    if (ownedSeedId) await deleteStore(root, ownedSeedId, appDataDir).catch(() => {})
     await fs.rm(seedCwd, { recursive: true, force: true }).catch(() => {})
   }
 }
@@ -641,6 +642,12 @@ export async function startDefaultBridgeTransport({
   onUpdate,
   connect = openAgyAcp,
 }) {
+  if (permissionPreset === 'read-only' && sandbox?.enabled !== true) {
+    throw Object.assign(new Error('agy-sandbox-unavailable: read-only requires enabled bubblewrap confinement'), {
+      code: 'agy-sandbox-unavailable',
+      status: 503,
+    })
+  }
   const runtime = prepareWorker ? await prepareWorker(signal) : undefined
   const bin = runtime?.path ?? await resolveAgyBinary({ executable, autoInstall })
   const effectiveGuardPrefix = typeof guardPrefix === 'boolean'

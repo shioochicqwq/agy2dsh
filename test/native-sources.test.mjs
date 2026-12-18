@@ -102,6 +102,27 @@ test('readNativeBoundary parses cacheWrite and reasoning without double-counting
   })
 })
 
+test('AGY 1.6.0 optional usage fields may change without hiding the replay boundary', async t => {
+  const f = fixture(t)
+  const ctx = { ...f.context, nativeId: f.seed(), agyVersion: '1.6.0' }
+  const put = header => f.withDb(ctx.nativeId, db =>
+    db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (0, ?)').run(proto([1, header])))
+  const window = proto([1, 26], [4, 512_000])
+  const chat = proto([1, 2], [10, window])
+  for (const telemetry of [Buffer.alloc(0), proto([17, 1]), proto([17, Buffer.alloc(0)], [17, Buffer.alloc(0)]),
+    proto([17, Buffer.from([0xff])])]) {
+    put(Buffer.concat([proto([9, chat]), telemetry]))
+    const boundary = readNativeBoundary(ctx)
+    assert.equal(boundary.usage, undefined)
+    assert.equal(boundary.classification, 'unexpected', 'an unproven prefix trim must still be rejected')
+    assert.equal(boundary.startStepIndex, 2)
+    assert.equal(boundary.maxContextTokens, 512_000)
+    assert.equal(boundary.estimatedTokensUsed, 26)
+  }
+  put(proto([9, chat], [9, chat], [17, 1]))
+  assert.throws(() => readNativeBoundary(ctx), { code: 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE', message: /field 9/ })
+})
+
 test('visible bodies, structured calls, errors and child sources retain their original roles and identities', async t => {
   const f = await scenario(t, [user, request, { ...output, isError: true }, assistant])
   f.extra(17, [24, proto([3, proto([2, 'explicit error'], [7, 429])])], 7)
