@@ -32,10 +32,8 @@ window.__ModuleLoader__.load({
       fallback: 'Compaction fallback model',
       fallbackAuto: 'Host default model',
       fallbackHelp: 'If AGY rejects the full selection before output because it cannot fit, this model receives it for summarization. The host default must be outside AGY.',
-      nativeCheckpoint: 'Hard-block AGY auto-checkpoints (dsh-guarded)',
-      nativeCheckpointHelp: 'Off by default (low-risk original-first): uses the unmodified original AGY binary with headroom and official hooks so DSH compacts first without binary patches. Turn on for the optional dsh-guarded binary copy in new sessions.',
       nativeCheckpointPolicy: 'When AGY auto-checkpoint triggers',
-      nativeCheckpointPolicyHelp: 'Applies in original AGY mode (when hard-block is off). Choose to ask in DSH’s native prompt, automatically re-compact with DSH, or keep AGY’s checkpoint and align the boundary. Non-interactive runs automatically fall back to DSH re-compaction.',
+      nativeCheckpointPolicyHelp: 'Choose to ask in DSH’s native prompt, automatically re-compact with DSH, or keep AGY’s checkpoint and align the boundary. Non-interactive runs automatically fall back to DSH re-compaction.',
       nativeCheckpointPolicyAsk: 'Ask via DSH prompt (default)',
       nativeCheckpointPolicyDshRecompact: 'Re-compact with DSH',
       nativeCheckpointPolicyKeepAgy: 'Keep AGY checkpoint',
@@ -51,11 +49,14 @@ window.__ModuleLoader__.load({
       cliVersion: 'CLI version',
       versionUnknown: 'Version not probed',
       missing: 'Not installed',
-      runtimeLabel: 'AGY working copy',
-      'runtime.ready': 'Ready',
-      'runtime.pending': 'Preparing',
-      'runtime.missing': 'CLI missing',
-      'runtime.error': 'Preparation failed',
+      sqliteLabel: 'SQLite compatibility self-check',
+      'sqlite.pending': 'Pending',
+      'sqlite.checking': 'Checking',
+      'sqlite.verified': 'Verified',
+      'sqlite.unverified': 'Not checked (sign in required)',
+      'sqlite.incompatible': 'Incompatible',
+      'sqlite.unavailable': 'CLI unavailable',
+      'sqlite.error': 'Check failed',
       authLabel: 'Google login',
       catalogLabel: 'ACP model discovery',
       'catalog.idle': 'Not probed',
@@ -75,7 +76,7 @@ window.__ModuleLoader__.load({
       'model.quota-or-rate-limit': 'Quota or rate limit',
       'model.disabled': 'Discovery disabled',
       'model.missing': 'CLI missing',
-      'model.runtime': 'Working copy unavailable',
+      'model.runtime': 'CLI or SQLite compatibility unavailable',
       'model.incompatible': 'Incompatible ACP server',
       'model.empty': 'No models returned',
       'model.failed': 'Failed',
@@ -97,7 +98,7 @@ window.__ModuleLoader__.load({
       'auth.expired': 'Expired',
       'auth.invalid': 'Unavailable',
       'auth.unknown': 'Unknown',
-      importHelp: 'Reads local Antigravity CLI conversations read-only, isolates a VACUUM INTO copy without modifying the original database, and projects readable history and tool summaries into a new DSH session on your default preset using antigravity-acp.',
+      importHelp: 'Reads local Antigravity CLI conversations strictly read-only, never copies or modifies the original database, and projects readable history and tool summaries into a new DSH session on your default preset using antigravity-acp.',
       importScan: 'Scan sessions',
       importScanning: 'Scanning…',
       importHint: 'Click Scan sessions to discover native AGY conversations on this host.',
@@ -125,10 +126,8 @@ window.__ModuleLoader__.load({
       fallback: '压缩回退模型',
       fallbackAuto: '宿主默认模型',
       fallbackHelp: 'AGY 确认无法容纳完整选区且尚未生成内容时，才会将该选区交给此模型摘要。宿主默认模型为 AGY 时无法回退。',
-      nativeCheckpoint: '强制硬阻断 AGY 自动检查点（dsh-guarded）',
-      nativeCheckpointHelp: '默认关闭（推荐，低风险原版优先）：使用未修改的原版 AGY 二进制，通过安全余量与官方钩子让 DSH 优先压缩。开启后在新会话中启用可选的 dsh-guarded 副本硬阻断 AGY 自动检查点。',
       nativeCheckpointPolicy: 'AGY 原生检查点触发策略',
-      nativeCheckpointPolicyHelp: '在原版 AGY 模式下（未开启硬阻断时）生效。可选择通过 DSH 原生窗口询问、自动使用 DSH 重新压缩，或沿用本次 AGY 检查点并同步对齐边界；无人值守/非交互会话在“弹窗询问”下会自动回退为 DSH 重新压缩。',
+      nativeCheckpointPolicyHelp: '可选择通过 DSH 原生窗口询问、自动使用 DSH 重新压缩，或沿用本次 AGY 检查点并同步对齐边界；无人值守/非交互会话在“弹窗询问”下会自动回退为 DSH 重新压缩。',
       nativeCheckpointPolicyAsk: '弹窗询问（默认）',
       nativeCheckpointPolicyDshRecompact: '使用 DSH 重新压缩',
       nativeCheckpointPolicyKeepAgy: '沿用本次 AGY 检查点',
@@ -144,11 +143,14 @@ window.__ModuleLoader__.load({
       cliVersion: 'CLI 版本',
       versionUnknown: '尚未探测版本',
       missing: '未安装',
-      runtimeLabel: 'AGY 运行副本',
-      'runtime.ready': '就绪',
-      'runtime.pending': '正在准备',
-      'runtime.missing': '缺少 CLI',
-      'runtime.error': '准备失败',
+      sqliteLabel: 'SQLite 兼容自检',
+      'sqlite.pending': '待检查',
+      'sqlite.checking': '正在检查',
+      'sqlite.verified': '已验证',
+      'sqlite.unverified': '未检查（需先登录）',
+      'sqlite.incompatible': '不兼容',
+      'sqlite.unavailable': 'CLI 不可用',
+      'sqlite.error': '检查失败',
       authLabel: 'Google 登录',
       catalogLabel: 'ACP 模型探测',
       'catalog.idle': '尚未探测',
@@ -168,7 +170,7 @@ window.__ModuleLoader__.load({
       'model.quota-or-rate-limit': '配额或频率受限',
       'model.disabled': '探测已禁用',
       'model.missing': '缺少 CLI',
-      'model.runtime': '运行副本不可用',
+      'model.runtime': 'CLI 或 SQLite 兼容自检不可用',
       'model.incompatible': 'ACP 服务版本不兼容',
       'model.empty': '未返回模型',
       'model.failed': '失败',
@@ -190,7 +192,7 @@ window.__ModuleLoader__.load({
       'auth.expired': '已过期',
       'auth.invalid': '不可用',
       'auth.unknown': '未知',
-      importHelp: '只读扫描本机原生 Antigravity CLI 旧会话，通过 VACUUM INTO 派生隔离副本（绝不修改原库），并将可读对话与工具结果摘要导入为新的 DSH 会话（使用当前默认 DSH 预设与 antigravity-acp 模型）。',
+      importHelp: '只读扫描本机原生 Antigravity CLI 旧会话（绝不修改原库、不创建副本），并将可读对话与工具结果摘要写入新的 DSH 会话（使用当前默认 DSH 预设与 antigravity-acp 模型）。',
       importScan: '扫描会话',
       importScanning: '扫描中…',
       importHint: '点击「扫描会话」发现本机可导入的原生 AGY 旧会话。',
@@ -597,10 +599,11 @@ window.__ModuleLoader__.load({
       }
 
       const actions = ['install', 'update', 'login'].filter((k) => data?.actions?.[k])
+      const sqlite = data?.sqlite
       const versionText = data?.binary.found
-        ? (data.binary.version ?? t('versionUnknown')) + (data.binary.source ? ' (' + data.binary.source + ')' : '')
+        ? (data.binary.version ?? sqlite?.agyVersion ?? t('versionUnknown')) + (data.binary.source ? ' (' + data.binary.source + ')' : '')
         : t('missing')
-      const { runtime, catalog } = data ?? {}
+      const { catalog } = data ?? {}
       const fact = (label, value, divider = true) => h(
         'div', { style: styles.factRow(divider) },
         h('dt', { style: styles.factTerm }, t(label)),
@@ -632,7 +635,7 @@ window.__ModuleLoader__.load({
               'dl',
               { style: styles.facts },
               fact('cliVersion', versionText, false),
-              runtime && fact('runtimeLabel', [t('runtime.' + runtime.state), runtime.state === 'ready' ? runtime.version : runtime.code].filter(Boolean).join(' · ')),
+              sqlite && fact('sqliteLabel', [t('sqlite.' + sqlite.state), sqlite.agyVersion || sqlite.code].filter(Boolean).join(' · ')),
               fact('authLabel', t('auth.' + data.auth)),
               catalog && fact('catalogLabel', [t('catalog.' + catalog.source), catalog.count || null, catalog.issue && t('model.' + catalog.issue)].filter(Boolean).join(' · ')),
               catalog?.count > 0 && fact('contextLabel', `${t('measured')} ${catalog.observed} · ${t('estimated')} ${catalog.estimated} · ${t('model.unknown')} ${catalog.count - catalog.observed - catalog.estimated}`),
@@ -916,7 +919,6 @@ window.__ModuleLoader__.load({
         { id: 'dsh-recompact', label: t('nativeCheckpointPolicyDshRecompact') },
         { id: 'keep-agy', label: t('nativeCheckpointPolicyKeepAgy') },
       ]
-      const interceptNativeAutoCheckpoint = effective('compactor.interceptNativeAutoCheckpoint') === true
       const rawCheckpointPolicy = effective('compactor.nativeCheckpointPolicy')
       const nativeCheckpointPolicy = ['ask', 'dsh-recompact', 'keep-agy'].includes(rawCheckpointPolicy)
         ? rawCheckpointPolicy
@@ -1049,16 +1051,6 @@ window.__ModuleLoader__.load({
               )
             : null,
           h(SettingRow, {
-            label: t('nativeCheckpoint'),
-            help: t('nativeCheckpointHelp'),
-            control: h(Switch, {
-              checked: interceptNativeAutoCheckpoint,
-              disabled,
-              label: t('nativeCheckpoint'),
-              onChange: (v) => change({ 'compactor.interceptNativeAutoCheckpoint': v }),
-            }),
-          }),
-          h(SettingRow, {
             label: t('nativeCheckpointPolicy'),
             labelId: nativeCheckpointPolicyId + '-label',
             htmlFor: nativeCheckpointPolicyId,
@@ -1069,7 +1061,7 @@ window.__ModuleLoader__.load({
               label: t('nativeCheckpointPolicy'),
               value: nativeCheckpointPolicy,
               options: nativeCheckpointPolicyOptions,
-              disabled: disabled || interceptNativeAutoCheckpoint,
+              disabled,
               pick: (id) => change({ 'compactor.nativeCheckpointPolicy': id }),
             }),
           }),

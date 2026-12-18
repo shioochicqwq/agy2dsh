@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -15,7 +15,6 @@ import { conversationStorePath } from '../src/acp/conversation-store.mjs'
 import { prepareHistory, writeHistory } from '../src/acp/native-history.mjs'
 import { hasNativeGaps } from '../src/acp/native-sources.mjs'
 import {
-  cloneNativeConversationStore,
   importNativeSession,
   scanNativeSessions,
 } from '../src/acp/native-import.mjs'
@@ -236,7 +235,7 @@ test('scanNativeSessions extracts metadata read-only, sorts by activity, and ski
   assert.equal(sha256File(newer.filePath), newerShaBefore)
 })
 
-test('pure Provider import isolates via VACUUM INTO, preserves source SHA-256, projects DSH format v4 history on default preset, blocks duplicates, and cleans up on delete', async (t) => {
+test('pure Provider import is read-only, preserves source SHA-256, projects DSH format v4 history on default preset, blocks duplicates, and frees the source marker on delete', async (t) => {
   const f = fixture(t)
   const stateFile = join(f.cwd, 'state', 'sessions.json')
   const store = new AgyStateStore(stateFile)
@@ -269,20 +268,12 @@ test('pure Provider import isolates via VACUUM INTO, preserves source SHA-256, p
   assert.equal(sha256File(src.filePath), sourceShaBefore)
   assert.equal(imported.presetId, 'standard')
   assert.equal(imported.mode, 'dsh-bridge')
-  assert.notEqual(imported.adoptedNativeId, src.nativeId)
+  assert.equal('adoptedNativeId' in imported, false)
   assert.equal(imported.projectedMessages, 2)
 
-  // Cloned DB exists and is rebound to adoptedNativeId
-  const clonedPath = conversationStorePath(f.cwd, imported.adoptedNativeId)
-  assert.ok(existsSync(clonedPath))
-  const clonedDb = new DatabaseSync(clonedPath, { readOnly: true })
-  try {
-    const meta = clonedDb.prepare('SELECT cascade_id, trajectory_id FROM trajectory_meta').get()
-    assert.equal(meta.cascade_id, imported.adoptedNativeId)
-    assert.notEqual(meta.trajectory_id, src.trajectoryId)
-  } finally {
-    clonedDb.close()
-  }
+  // No persistent native copy is created; the source remains the only store.
+  assert.deepEqual(readdirSync(f.dir).filter((name) => name.endsWith('.db')), [`${src.nativeId}.db`])
+  assert.equal(store.listResources(imported.sessionId).length, 0)
 
   // Projected DSH event log strictly satisfies DSH 0.3.0-rc.2 format v4 validation
   const snapshot = liveSession.snapshotEvents()
@@ -304,15 +295,15 @@ test('pure Provider import isolates via VACUUM INTO, preserves source SHA-256, p
     (err) => err.code === 'AGY_ALREADY_IMPORTED',
   )
   const scannedAfter = scanNativeSessions({ geminiDir: f.cwd, stateStore: store })
-  assert.equal(scannedAfter.length, 1, 'adopted clone is filtered out; source stays visible with imported marker')
+  assert.equal(scannedAfter.length, 1, 'source stays visible with imported marker')
   assert.equal(scannedAfter[0].nativeId, src.nativeId)
   assert.equal(scannedAfter[0].imported?.dshSessionId, imported.sessionId)
 
-  // Deleting the imported DSH session reclaims the owned clone, frees imported_sources, and leaves source untouched
+  // Deleting the imported DSH session frees imported_sources and leaves the native source untouched
   assert.equal(store.delete(imported.sessionId), true)
   const swept = await collectConversations(store)
-  assert.equal(swept.collected, 1)
-  assert.equal(existsSync(clonedPath), false, 'owned clone should be removed after session deletion')
+  assert.equal(swept.collected, 0)
+  assert.equal(existsSync(conversationStorePath(f.cwd, src.nativeId)), true)
   assert.equal(existsSync(src.filePath), true, 'original native AGY store must never be removed')
   assert.equal(sha256File(src.filePath), sourceShaBefore)
   assert.equal(store.getImportedSource(src.nativeId), undefined, 'source can be imported again after deleting the DSH session')
@@ -437,7 +428,6 @@ test('host-actions enforces strict validation, read-only gating, and safe saniti
         mode: 'dsh-bridge',
         title: 'Test session',
         sourceNativeId: nativeId,
-        adoptedNativeId: randomUUID(),
         projectedMessages: 4,
         steps: 6,
         storePath: '/secret/home/.gemini/antigravity-cli/conversations/should-not-leak.db',

@@ -26,9 +26,8 @@ import {
   sweepOwnedOrphanConversations,
   watchSessionDeletion,
 } from './acp/conversation-lifetime.mjs'
-import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, updateAgyBinary } from './acp/agy-binary.mjs'
-import { COMPATIBLE_AGY, prepareRuntime } from './acp/compatible-runtime.mjs'
-import { ensureBridgeAgentDefinition } from './acp/agy-bridge-host.mjs'
+import { defaultGeminiDir, inspectAgyBinary, resolveAgyBinary, resolveAgyRuntime, updateAgyBinary } from './acp/agy-binary.mjs'
+import { ensureBridgeAgentDefinition, selfCheckAgySqlite } from './acp/agy-bridge-host.mjs'
 import { inspectAgyAuth, runNativeAgyLogin, formatLoginGuidance } from './acp/agy-auth.mjs'
 import { inspectDshGoCompatibility, UPSTREAM_DSH_GO } from './dsh-plugin/remote-compat.mjs'
 import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from './dsh-plugin/model-catalog.mjs'
@@ -86,24 +85,83 @@ export function apply(ctx, rawConfig = {}) {
     observedContextWindows.clear()
     modelCatalog?.invalidateCache()
     try { ctx?.emit?.('llm/models-updated', AGY_PROVIDER_ID) } catch { /* an observer cannot undo login */ }
+    void prepare().catch(() => {})
   }
   ctx?.on?.('loader/volatile-update', refreshModels)
 
-  let runtime = { state: 'pending', version: COMPATIBLE_AGY, intercept: current().compactor.interceptNativeAutoCheckpoint }
-  async function prepare() {
-    const { acp, compactor } = current()
-    const intercept = compactor.interceptNativeAutoCheckpoint
+  const normalizeAgyVersion = (raw) => {
+    const text = typeof raw === 'string' ? raw.trim() : ''
+    const match = /(\d+)\.(\d+)\.(\d+)/.exec(text)
+    return match ? `${match[1]}.${match[2]}.${match[3]}` : (text || null)
+  }
+  let agyState = { state: 'pending', path: null, version: null, source: null }
+  let sqliteCheck = { state: 'pending' }
+  async function prepare(signal) {
+    const { acp } = current()
     try {
-      const selected = await prepareRuntime({ executable: acp.executable, intercept })
+      const selected = await resolveAgyRuntime({ executable: acp.executable, autoInstall: acp.autoInstall })
+      const version = normalizeAgyVersion(selected.version)
       await ensureBridgeAgentDefinition(acp.geminiDir)
-      runtime = { state: 'ready', version: selected.version, intercept }
-      return selected
+      agyState = { state: 'ready', path: selected.path, version, source: selected.source }
+      const verified = stateStore.getVerifiedAgyVersion?.()
+      if (version && verified === version) {
+        sqliteCheck = { state: 'verified', agyVersion: version, verifiedVersion: verified }
+        return { ...selected, state: 'ready', version, sqlite: sqliteCheck }
+      }
+      const auth = await inspectAgyAuth({ geminiDir: acp.geminiDir, appDataDir: acp.appDataDir })
+      if (auth?.status !== 'authenticated') {
+        sqliteCheck = {
+          state: 'unverified',
+          agyVersion: version ?? 'unknown',
+          code: 'AGY_AUTH_REQUIRED',
+          stage: 'auth',
+        }
+        return { ...selected, state: 'ready', version, sqlite: sqliteCheck }
+      }
+      sqliteCheck = {
+        state: 'checking',
+        agyVersion: version ?? 'unknown',
+        ...(verified ? { verifiedVersion: verified } : {}),
+      }
+      try {
+        await selfCheckAgySqlite({
+          executable: selected.path,
+          geminiDir: acp.geminiDir,
+          appDataDir: acp.appDataDir,
+          agyVersion: version ?? 'unknown',
+          signal,
+        })
+        if (version) stateStore.setVerifiedAgyVersion?.(version)
+        sqliteCheck = { state: 'verified', agyVersion: version ?? 'unknown' }
+        return { ...selected, state: 'ready', version, sqlite: sqliteCheck }
+      } catch (error) {
+        const stage = error?.details?.stage ?? error?.stage ??
+          (error?.code === 'AGY_SQLITE_SCHEMA_INCOMPATIBLE' ? 'schema'
+            : error?.code === 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE' ? 'protobuf' : undefined)
+        const authRequired = error?.code === 'agy-auth-required' || error?.code === 'AGY_AUTH_REQUIRED'
+        sqliteCheck = {
+          state: authRequired ? 'unverified' : 'incompatible',
+          agyVersion: version ?? 'unknown',
+          ...(verified ? { verifiedVersion: verified } : {}),
+          ...(authRequired ? { code: 'AGY_AUTH_REQUIRED', stage: 'auth' }
+            : { ...(error?.code ? { code: error.code } : { code: 'AGY_SQLITE_CHECK_FAILED' }), ...(stage ? { stage } : {}) }),
+          message: error?.message ?? String(error),
+        }
+        if (authRequired) return { ...selected, state: 'ready', version, sqlite: sqliteCheck }
+        throw error
+      }
     } catch (error) {
-      runtime = {
-        state: error.code === 'AGY_MISSING' ? 'missing' : 'error',
-        version: COMPATIBLE_AGY,
-        intercept,
-        code: error.code ?? 'AGY_PREPARATION_FAILED',
+      if (agyState.state !== 'ready') {
+        agyState = {
+          state: error?.code === 'AGY_MISSING' ? 'missing' : 'error',
+          path: null, version: null, source: null,
+          code: error?.code ?? 'AGY_RESOLUTION_FAILED',
+        }
+        sqliteCheck = {
+          state: error?.code === 'AGY_MISSING' ? 'unavailable' : 'error',
+          ...(error?.code ? { code: error.code } : {}),
+          message: error?.message ?? String(error),
+        }
       }
       throw error
     }
@@ -143,7 +201,7 @@ export function apply(ctx, rawConfig = {}) {
     },
     effectiveLocalMaxFor(model, opts) {
       if (typeof modelCatalog?.effectiveLocalMaxFor === 'function') return modelCatalog.effectiveLocalMaxFor(model, opts)
-      return applyOriginalHeadroom(api.localMaxFor(model, opts), current().compactor.interceptNativeAutoCheckpoint === true)
+      return applyOriginalHeadroom(api.localMaxFor(model, opts))
     },
     bindModelCatalog(adapter) {
       modelCatalog = adapter
@@ -157,7 +215,7 @@ export function apply(ctx, rawConfig = {}) {
     inspectAuth: () => { const { geminiDir, appDataDir } = current().acp; return inspectAgyAuth({ geminiDir, appDataDir }) },
     listNativeSessions: () => {
       const { geminiDir, appDataDir } = current().acp
-      return scanNativeSessions({ geminiDir, appDataDir, stateStore })
+      return scanNativeSessions({ geminiDir, appDataDir, stateStore, agyVersion: agyState.version ?? 'unknown' })
     },
     importNativeSession: ({ nativeId, presetId } = {}) => importNativeSession({
       ctx,
@@ -165,12 +223,17 @@ export function apply(ctx, rawConfig = {}) {
       stateStore,
       sourceNativeId: nativeId,
       presetId,
+      agyVersion: agyState.version ?? 'unknown',
     }),
     status() {
       const config = current()
       return {
         version: AGY2DSH_VERSION,
-        runtime,
+        agy: agyState,
+        sqlite: {
+          ...sqliteCheck,
+          ...(stateStore.getVerifiedAgyVersion?.() ? { verifiedVersion: stateStore.getVerifiedAgyVersion() } : {}),
+        },
         catalog: api.catalogStatus(),
         dshPinnedVersion: DSH_PINNED_VERSION,
         dshSupportedRange: DSH_SUPPORTED_RANGE,
@@ -223,15 +286,14 @@ export function apply(ctx, rawConfig = {}) {
           } catch { /* ignore */ }
           return true
         },
-        runtimeStatus: () => {
-          const intercept = current().compactor.interceptNativeAutoCheckpoint
-          if (runtime.intercept !== intercept || runtime.state === 'missing' || runtime.state === 'error') {
-            const last = runtime
-            runtime = { state: 'pending', version: COMPATIBLE_AGY, intercept }
-            warm()
-            if (last.intercept === intercept) return last
+        sqliteStatus: () => {
+          if (agyState.state === 'missing' || agyState.state === 'error') warm()
+          const { message: _message, ...safeSqlite } = sqliteCheck
+          return {
+            ...safeSqlite,
+            ...(agyState.version ? { agyVersion: agyState.version } : {}),
+            ...(stateStore.getVerifiedAgyVersion?.() ? { verifiedVersion: stateStore.getVerifiedAgyVersion() } : {}),
           }
-          return runtime
         },
       })
       wire.connection.fetch.register({
@@ -261,7 +323,9 @@ export {
   inspectDshGoCompatibility,
   normalizeConfig,
   resolveAgyBinary,
+  resolveAgyRuntime,
   runNativeAgyLogin,
   scanNativeSessions,
+  selfCheckAgySqlite,
   updateAgyBinary,
 }

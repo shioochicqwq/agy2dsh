@@ -285,7 +285,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     const previous = !productProbe && process.env.AGY2DSH_PREVIOUS_TARBALL
     const installed = join(dshHome, 'profiles/web/node_modules/agy2dsh')
     const verifyInstall = () => {
-      for (const file of ['package.json', 'src/index.mjs', 'src/dsh-plugin/legacy-native-source.mjs', 'src/acp/compatible-runtime.mjs']) {
+      for (const file of ['package.json', 'src/index.mjs', 'src/dsh-plugin/legacy-native-source.mjs', 'src/acp/agy-binary.mjs']) {
         assert.deepEqual(readFileSync(join(installed, file)), readFileSync(join(ROOT, file)), file)
       }
     }
@@ -468,28 +468,25 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
         headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"status"}' })
       assert.equal(hostStatus.status, 200, 'enabled bundle exposes the authenticated diagnostics endpoint')
       const safeStatus = JSON.parse(hostStatus.body)
-      assert.deepEqual(Object.keys(safeStatus).sort(), ['actions', 'auth', 'binary', 'catalog', 'mcp', 'ok', 'runtime'])
+      assert.deepEqual(Object.keys(safeStatus).sort(), ['actions', 'auth', 'binary', 'catalog', 'mcp', 'ok', 'sqlite'])
       assert.ok(['idle', 'probing', 'fallback', 'live'].includes(safeStatus.catalog.source))
       assert.ok(Object.keys(safeStatus.catalog).every(key => ['source', 'issue', 'count', 'observed', 'estimated', 'lastCall'].includes(key)))
-      assert.ok(Object.keys(safeStatus.runtime).every(key => ['state', 'version', 'intercept', 'code'].includes(key)))
-      assert.ok(['pending', 'missing', 'ready', 'error'].includes(safeStatus.runtime.state))
-      assert.equal(safeStatus.runtime.version, '1.5.28')
-      assert.equal(safeStatus.runtime.intercept, false)
+      assert.ok(Object.keys(safeStatus.sqlite).every(key => ['state', 'agyVersion', 'verifiedVersion', 'code', 'stage'].includes(key)))
+      assert.ok(['pending', 'checking', 'verified', 'unverified', 'incompatible', 'unavailable', 'error'].includes(safeStatus.sqlite.state))
       if (process.env.AGY2DSH_CHECK_PREPARATION === '1') {
         const deadline = Date.now() + 45_000
-        while (safeStatus.runtime.state === 'pending' && Date.now() < deadline) {
+        while (safeStatus.sqlite.state !== 'verified' && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 300))
           const next = await httpRequest(hostPath, { method: 'POST',
             headers: { ...statusHeaders, Cookie: authCookie }, body: '{"action":"status"}' })
-          safeStatus.runtime = JSON.parse(next.body).runtime
+          safeStatus.sqlite = JSON.parse(next.body).sqlite
         }
-        assert.equal(safeStatus.runtime.state, 'ready', JSON.stringify(safeStatus.runtime))
-        const runtime = JSON.parse(readFileSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/original/runtime.json')))
-        assert.equal(runtime.sha256, 'ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16')
+        assert.equal(safeStatus.sqlite.state, 'verified', JSON.stringify(safeStatus.sqlite))
+        assert.equal(safeStatus.sqlite.verifiedVersion, safeStatus.sqlite.agyVersion)
         assert.ok(existsSync(join(env.HOME, '.gemini/config/agents/agy2dsh-bridge.md')))
-        console.log(`Official Web ${previous ? 'upgrade' : 'fresh install'} ready, worker ${runtime.version} ${runtime.sha256}`)
+        console.log(`Official Web ${previous ? 'upgrade' : 'fresh install'} ready, official agy ${safeStatus.sqlite.agyVersion}`)
       }
-      if (safeStatus.runtime.code !== undefined) assert.match(safeStatus.runtime.code, /^[A-Z0-9_]+$/)
+      if (safeStatus.sqlite.code !== undefined) assert.match(safeStatus.sqlite.code, /^[A-Z0-9_]+$/)
       assert.deepEqual(Object.keys(safeStatus.binary).sort(), ['found', 'source', 'version'])
       assert.deepEqual(safeStatus.actions, { install: false, update: false, login: false })
       const refusedInstall = await httpRequest(hostPath, { method: 'POST',
@@ -547,7 +544,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
         assert.equal(adoptedJson.ok, true)
         assert.equal(adoptedJson.session.presetId, 'standard')
         assert.equal(adoptedJson.session.mode, 'dsh-bridge')
-        assert.notEqual(adoptedJson.session.adoptedNativeId, sourceNativeId)
+        assert.equal('adoptedNativeId' in adoptedJson.session, false)
         assert.equal(createHash('sha256').update(readFileSync(sourceDbPath)).digest('hex'), sourceShaBefore,
           'source native AGY .db must stay byte-identical after live dsh web import')
 
@@ -652,7 +649,7 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
     if (previous && env.AGY2DSH_CHECK_PREPARATION === '1') {
       runDsh(['plugin', '--profile', 'web', 'remove', 'agy2dsh'])
       assert.doesNotMatch(runDsh(['--profile', 'web', '--dump-config']), /agy2dsh\//)
-      assert.ok(existsSync(join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/original/agy')))
+      assert.equal(existsSync(join(dshHome, 'agy2dsh/runtime')), false)
       runDsh(['plugin', '--profile', 'web', 'add', tgzPath])
       verifyInstall()
       console.log('Reinstalled verified candidate before reopening persisted sessions')
@@ -683,15 +680,12 @@ test('real DSH 0.3.0-rc.2 install, dump-config, remote wire protocol, and uninst
         for (;;) {
           const status = await httpRequest(`${base}/api/agy2dsh.host-actions`, { method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Agy2dsh-Action': '1', Origin: base, Cookie: cookie2 }, body: '{"action":"status"}' })
-          const { runtime } = JSON.parse(status.body)
-          if (runtime.state === 'ready' && runtime.intercept === false && runtime.version === '1.5.28') break
-          assert.ok(runtime.state === 'pending' && Date.now() < deadline)
+          const { sqlite } = JSON.parse(status.body)
+          if (sqlite?.state === 'verified') break
+          assert.ok(['pending', 'checking'].includes(sqlite?.state) && Date.now() < deadline)
           await new Promise(resolve => setTimeout(resolve, 300))
         }
-        const binary = join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/original/agy')
-        const hash = createHash('sha256').update(readFileSync(binary)).digest('hex')
-        assert.equal(hash, 'ac7c7ffdd49aad6a38cf7c71177782c29d2e8d6d7c7508951ba8674cca3dfb16')
-        console.log('Reopened Web ready, verified executable', binary, hash, 'sessions to verify', history.size)
+        console.log('Reopened Web ready, verified SQLite compatibility', 'sessions to verify', history.size)
       }
       if (!productProbe) {
         await verifyPicker(rpc, ['acme-custom-harness'], 'ptc')

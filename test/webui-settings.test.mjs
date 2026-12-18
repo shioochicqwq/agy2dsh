@@ -111,22 +111,17 @@ test('pure Provider settings page omits retired preset/edit/scope controls and s
   for (const retired of ['mode', 'stockDshMode', 'piEdit', 'disclosure', 'provider', 'summaryScope']) {
     assert.ok(!labels.includes(retired), `retired control "${retired}" must not appear`)
   }
-  assert.deepEqual(labels, ['channel', 'identity', 'fallbackEnabled', 'fallback', 'nativeCheckpoint', 'nativeCheckpointPolicy'])
+  assert.deepEqual(labels, ['channel', 'identity', 'fallbackEnabled', 'fallback', 'nativeCheckpointPolicy'])
 
   const pickerByLabel = (view, label) => findAll(view, (n) => typeof n.type === 'function' && n.props?.label === label && typeof n.props?.pick === 'function')[0].props
-  const checkpointSwitch = findAll(first, (n) => n.type === 'Switch' && n.props?.label === 'nativeCheckpoint')[0]
-  assert.equal(checkpointSwitch.props.checked, false)
   assert.equal(pickerByLabel(first, 'nativeCheckpointPolicy').value, 'ask')
   assert.equal(pickerByLabel(first, 'nativeCheckpointPolicy').disabled, false)
-  checkpointSwitch.props.onChange(true)
-  assert.equal(pickerByLabel(env.render(), 'nativeCheckpointPolicy').disabled, true)
   pickerByLabel(first, 'channel').pick('unified')
   assert.equal(env.ops.length, 0)
   await env.render().props.onSave()
   assert.deepEqual(
     JSON.parse(JSON.stringify(env.ops)),
     [[[
-      { op: 'set', path: ['compactor', 'interceptNativeAutoCheckpoint'], value: true },
       { op: 'set', path: ['acp', 'mcpChannelMode'], value: 'unified' },
     ], 11]],
   )
@@ -207,7 +202,7 @@ test('settings page keeps bilingual parity, uses tooltips instead of inline pros
 
   const rows = findAll(tree, (n) => typeof n.type === 'function' && n.type.name === 'SettingRow')
   const rowByLabel = Object.fromEntries(rows.map((r) => [r.props.label, r.props]))
-  for (const explained of ['channel', 'identity', 'fallbackEnabled', 'fallback', 'nativeCheckpoint', 'nativeCheckpointPolicy']) {
+  for (const explained of ['channel', 'identity', 'fallbackEnabled', 'fallback', 'nativeCheckpointPolicy']) {
     assert.ok(typeof rowByLabel[explained].help === 'string' && rowByLabel[explained].help.length > 0, explained)
   }
 
@@ -239,22 +234,21 @@ test('host read samples current volatile values without dropping unedited host-o
 test('host diagnostics keep the installed CLI, worker, cached login, listing and actual quota outcome distinct', async () => {
   const env = loadClient()
   env.props.hostAction = async () => ({ ok: true, binary: { found: true, version: '1.5.31' },
-    runtime: { state: 'ready', version: '1.5.28' }, auth: 'authenticated', mcp: { detected: 'unknown' },
+    sqlite: { state: 'verified', agyVersion: '1.5.28' }, auth: 'authenticated', mcp: { detected: 'unknown' },
     catalog: { source: 'fallback', issue: 'empty', count: 3, observed: 1, estimated: 2, lastCall: 'quota' } })
   env.expand(env.render())
   const dispose = env.loadCatalog()
   await new Promise(resolve => setImmediate(resolve))
   const values = findAll(env.expand(env.render()), n => n.type === 'dd').map(n => n.children[0])
-  assert.deepEqual(values, ['1.5.31', 'runtime.ready · 1.5.28', 'auth.authenticated', 'catalog.fallback · 3 · model.empty',
+  assert.deepEqual(values, ['1.5.31', 'sqlite.verified · 1.5.28', 'auth.authenticated', 'catalog.fallback · 3 · model.empty',
     'measured 1 · estimated 2 · model.unknown 0', 'model.quota', 'unknown'])
   dispose()
 })
 
-test('nativeCheckpointPolicy defaults to ask in original mode, saves changes, and disables when dsh-guarded hard-block is enabled', async () => {
+test('nativeCheckpointPolicy defaults to ask and saves changes without any binary hard-block toggle', async () => {
   const value = { compactor: {} }
   const env = loadClient({ value })
   const control = (label) => findAll(env.render(), n => n.props?.label === label && (n.props.pick || n.type === 'Switch'))[0].props
-  assert.equal(control('nativeCheckpoint').checked, false)
   assert.equal(control('nativeCheckpointPolicy').value, 'ask')
   assert.equal(control('nativeCheckpointPolicy').disabled, false)
   assert.deepEqual(
@@ -268,8 +262,5 @@ test('nativeCheckpointPolicy defaults to ask in original mode, saves changes, an
   assert.deepEqual(JSON.parse(JSON.stringify(env.ops)), [
     [[{ op: 'set', path: ['compactor', 'nativeCheckpointPolicy'], value: 'keep-agy' }], 11],
   ])
-
-  control('nativeCheckpoint').onChange(true)
-  assert.equal(control('nativeCheckpoint').checked, true)
-  assert.equal(control('nativeCheckpointPolicy').disabled, true)
+  assert.deepEqual(findAll(env.render(), n => n.props?.label === 'nativeCheckpoint'), [])
 })

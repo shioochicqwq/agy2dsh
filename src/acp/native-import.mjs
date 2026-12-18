@@ -1,37 +1,32 @@
 /**
- * Read-only discovery and safe copy-on-import adoption of pre-existing native
+ * Read-only discovery and pure history projection of pre-existing native
  * Antigravity CLI (`agy`) SQLite conversations into DSH 0.3.0-rc.2/rc.3 sessions.
  *
  * Hard safety invariants:
  *   1. Source `.db` files under `~/.gemini/<appDataDir>/conversations/` are
  *      opened strictly read-only (with WAL snapshot fallback) and are NEVER
  *      mutated in place.
- *   2. Adoption always creates an isolated `VACUUM INTO` clone with a fresh
- *      UUID and rebinds only the clone (`trajectory_meta`,
- *      `trajectory_metadata_blob`, and `steps`).
+ *   2. Import never creates or retains a second native store; readable front-end
+ *      history and native tool summaries are appended directly to the new DSH
+ *      session database.
  *   3. Only strict UUID `.db` regular files within the configured conversations
  *      directory are accepted; symlinks and path traversal are rejected.
  *   4. Corrupt, empty (0-step), schema-incompatible, or plugin-owned internal
- *      stores (`agy2dsh-bridge`, `agy-optimized-*`, imported clones, or stores
+ *      stores (`agy2dsh-bridge`, `agy-optimized-*`, or stores
  *      already referenced by `AgyStateStore`) are skipped safely.
  */
 import { randomUUID } from 'node:crypto'
 import {
-  appendFileSync,
   closeSync,
   constants,
   existsSync,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
-  rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
@@ -42,24 +37,18 @@ import { defaultGeminiDir } from './agy-binary.mjs'
 import {
   assertImportSchema,
   conversationStorePath,
-  deleteConversation,
-  highWaterMarks,
-  prefixFingerprint,
   readStoreSnapshot,
 } from './conversation-store.mjs'
-import { IMPORT_SCHEMA, rebindHistory } from './native-history.mjs'
+import { isImportSchema, sqliteProtobufError } from './native-history.mjs'
 import { readBoundaryFromDb } from './native-sources.mjs'
 import { fields, one } from './protobuf.mjs'
-import { splitSystemAndConversation, transcriptDigest } from './reconcile.mjs'
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
 const RETIRED_PRESET_RE = /^(?:agy-native|agy-optimized(?:-.*)?|agy-dsh-.*)$/i
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const UUID_DB_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.db$/i
-const DIGEST_RE = /^[0-9a-f]{64}$/
 const OWNED_AGENT_NAME_RE = /^(?:agy2dsh-|agy-optimized-)/
-const STORE_SIDECARS = ['-wal', '-shm']
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const empty = Buffer.alloc(0)
@@ -127,7 +116,7 @@ function hasImportedCheckpointMarker(dbFile) {
     const firstLine = readFileSync(`${dbFile}.checkpoints`, 'utf8').split('\n', 1)[0]
     if (!firstLine) return false
     const parsed = JSON.parse(firstLine)
-    return parsed?.schema === IMPORT_SCHEMA || parsed?.kind === 'imported'
+    return isImportSchema(parsed?.schema) || parsed?.kind === 'imported'
   } catch {
     return false
   }
@@ -347,6 +336,7 @@ export function inspectNativeConversation({
   appDataDir = DEFAULT_APP_DATA_DIR,
   nativeId,
   readSteps = false,
+  agyVersion = 'unknown',
 }) {
   const loc = resolveNativeConversationFile({ geminiDir, appDataDir, nativeId })
   if (hasImportedCheckpointMarker(loc.file)) return null
@@ -354,8 +344,16 @@ export function inspectNativeConversation({
   const inspected = readStoreSnapshot(loc.file, (snapshotFile) => {
     const db = new DatabaseSync(snapshotFile, { readOnly: true, timeout: 1_000 })
     try {
+      const decodeField = (field, read) => {
+        try {
+          return read()
+        } catch (error) {
+          if (error?.code === 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE') throw error
+          throw sqliteProtobufError(error?.message ?? String(error), { agyVersion, field, cause: error })
+        }
+      }
       db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN')
-      assertImportSchema(db)
+      assertImportSchema(db, { agyVersion })
       const metas = db.prepare('SELECT cascade_id, trajectory_id FROM trajectory_meta').all()
       if (metas.length !== 1 || metas[0].cascade_id !== nativeId || !isValidNativeUuid(metas[0].trajectory_id)) {
         return null
@@ -363,9 +361,9 @@ export function inspectNativeConversation({
       const trajectoryId = metas[0].trajectory_id
       const blobRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main'").get()
       if (!(blobRow?.data instanceof Uint8Array)) return null
-      const agentName = decodeAgentNameFromBlob(blobRow.data)
+      const agentName = decodeField('trajectory_metadata_blob.data.4', () => decodeAgentNameFromBlob(blobRow.data))
       if (OWNED_AGENT_NAME_RE.test(agentName)) return null
-      const cwd = decodeCwdFromBlob(blobRow.data)
+      const cwd = decodeField('trajectory_metadata_blob.data.7', () => decodeCwdFromBlob(blobRow.data))
 
       const stepStats = db.prepare('SELECT count(*) AS count, coalesce(max(idx) + 1, 0) AS span FROM steps').get()
       const stepCount = Number(stepStats?.count ?? 0)
@@ -373,21 +371,28 @@ export function inspectNativeConversation({
 
       let boundary = null
       try {
-        boundary = readBoundaryFromDb(db, nativeId, trajectoryId)
-      } catch {
+        boundary = decodeField('gen_metadata.data', () => readBoundaryFromDb(db, nativeId, trajectoryId))
+      } catch (error) {
+        if (error?.code === 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE') throw error
+        if (/protobuf/i.test(error?.message ?? '')) {
+          throw sqliteProtobufError(error.message, { agyVersion, field: 'gen_metadata.data', cause: error })
+        }
         boundary = { nativeId, steps: Number(stepStats?.span ?? stepCount), generation: null, startStepIndex: 0, checkpointIndex: -1, classification: 'full' }
       }
 
       const lastMeta = db.prepare('SELECT metadata FROM steps ORDER BY idx DESC LIMIT 1').get()
-      const lastStepMs = lastMeta?.metadata instanceof Uint8Array ? decodeTimestampMs(lastMeta.metadata) : null
-      const { title, preview } = extractTitleAndPreview(db)
+      const lastStepMs = lastMeta?.metadata instanceof Uint8Array
+        ? decodeField('steps.metadata', () => decodeTimestampMs(lastMeta.metadata))
+        : null
+      const { title, preview } = decodeField('steps.step_payload', () => extractTitleAndPreview(db))
 
       let steps = null
       if (readSteps) {
         steps = []
         const rows = db.prepare('SELECT idx, step_format, step_type, status, metadata, error_details, step_payload FROM steps ORDER BY idx ASC').all()
         for (const row of rows) {
-          const decoded = decodeStepRow(row, { geminiDir: loc.geminiDir, appDataDir: loc.appDataDir, nativeId })
+          const decoded = decodeField(`steps[${row.idx}].step_payload`,
+            () => decodeStepRow(row, { geminiDir: loc.geminiDir, appDataDir: loc.appDataDir, nativeId }))
           if (decoded) steps.push(decoded)
         }
       }
@@ -438,6 +443,7 @@ export function scanNativeSessions({
   geminiDir = defaultGeminiDir(),
   appDataDir = DEFAULT_APP_DATA_DIR,
   stateStore,
+  agyVersion = 'unknown',
 } = {}) {
   const rootGemini = geminiDir || defaultGeminiDir()
   const conversationsDir = path.join(rootGemini, appDataDir, 'conversations')
@@ -466,7 +472,7 @@ export function scanNativeSessions({
       continue
     }
     try {
-      const info = inspectNativeConversation({ geminiDir: rootGemini, appDataDir, nativeId, readSteps: false })
+      const info = inspectNativeConversation({ geminiDir: rootGemini, appDataDir, nativeId, readSteps: false, agyVersion })
       if (!info) continue
       results.push({
         nativeId: info.nativeId,
@@ -511,18 +517,13 @@ function summarizeToolArgs(argsJson) {
 /**
  * Project decoded AGY native SQLite steps into DSH 0.3.0-rc.2/rc.3 format v4 events.
  *
- * - `mode: 'agy-native'`: lossless projection preserving user messages (14),
- *   assistant text + tool-calls (15), and paired tool results (132), with
- *   dangling interrupted tool-calls safely closed so DSH surface validation and
- *   compaction stay intact.
- * - `mode: 'dsh-bridge'`: folds native AGY tool calls/results into readable
+ * Folds native AGY tool calls/results into readable
  *   text summaries within assistant messages so DSH presets (`standard`, `ptc`,
  *   `minimal`, `cordis`) can continue cleanly using DSH prompts and MCP tools.
  */
 export function projectNativeStepsToEvents({
   steps = [],
   boundary = null,
-  mode = 'dsh-bridge',
   provider = AGY_PROVIDER_ID,
   model = 'gemini-4-neon',
 }) {
@@ -578,7 +579,7 @@ export function projectNativeStepsToEvents({
     closeTurn()
   }
 
-  if (mode === 'dsh-bridge') {
+  {
     const callById = new Map()
     let assistantChunks = []
     const flushBridgeAssistant = () => {
@@ -652,232 +653,6 @@ export function projectNativeStepsToEvents({
     closeTurn()
     return { events, turns: turn }
   }
-
-  // Default: `agy-native` lossless projection
-  const pendingCalls = new Map()
-  const closeDanglingCalls = () => {
-    if (pendingCalls.size === 0) return
-    for (const call of pendingCalls.values()) {
-      const reason = '[Interrupted before tool result was recorded]'
-      events.push([
-        'tool/result',
-        {
-          turn,
-          step,
-          message: {
-            id: makeMessageId(),
-            role: 'tool',
-            source: { kind: 'tool', callId: call.id },
-            toolCallId: call.id,
-            toolName: call.name,
-            content: [{ type: 'text', text: reason }],
-            isError: true,
-          },
-          error: { name: 'ToolError', code: 'TOOL_INTERRUPTED', reason },
-        },
-        { surfaceOp: 'append' },
-      ])
-    }
-    pendingCalls.clear()
-    closeStep()
-  }
-
-  for (const item of effectiveSteps) {
-    if (item.type === 14) {
-      closeDanglingCalls()
-      closeTurn()
-      const text = (item.text || '').trim()
-      if (!text) continue
-      openTurn()
-      events.push([
-        'user/message',
-        {
-          id: makeMessageId(),
-          role: 'user',
-          source: { kind: 'user' },
-          content: [{ type: 'text', text }],
-        },
-        { surfaceOp: 'append' },
-      ])
-    } else if (item.type === 15) {
-      closeDanglingCalls()
-      const content = []
-      if (item.text?.trim()) {
-        content.push({ type: 'text', text: item.text })
-      }
-      const calls = Array.isArray(item.calls) ? item.calls : []
-      for (const call of calls) {
-        content.push({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments })
-      }
-      if (content.length === 0) continue
-      if (!turnOpen) openTurn()
-      step++
-      events.push(['step/start', { turn, step }])
-      stepOpen = true
-      events.push([
-        'assistant/message',
-        {
-          turn,
-          step,
-          message: {
-            id: makeMessageId(),
-            role: 'assistant',
-            source: { kind: 'model', provider, model },
-            content,
-          },
-          stream: [],
-        },
-        { surfaceOp: 'append' },
-      ])
-      for (const call of calls) {
-        pendingCalls.set(call.id, call)
-        events.push([
-          'tool/call',
-          { turn, step, callId: call.id, name: call.name, arguments: call.arguments },
-        ])
-      }
-      if (calls.length === 0) {
-        closeStep()
-      }
-    } else if (item.type === 132) {
-      const matched = pendingCalls.get(item.call.id)
-      if (!matched) continue
-      pendingCalls.delete(item.call.id)
-      const resultText = item.text || (item.isError ? `Tool ${matched.name} failed` : 'OK')
-      events.push([
-        'tool/result',
-        {
-          turn,
-          step,
-          message: {
-            id: makeMessageId(),
-            role: 'tool',
-            source: { kind: 'tool', callId: matched.id },
-            toolCallId: matched.id,
-            toolName: matched.name,
-            content: [{ type: 'text', text: resultText }],
-            isError: item.isError === true,
-          },
-          ...(item.isError ? { error: { name: 'ToolError', code: 'TOOL_FAILED', reason: resultText } } : {}),
-        },
-        { surfaceOp: 'append' },
-      ])
-      if (pendingCalls.size === 0) {
-        closeStep()
-      }
-    } else if (item.type === 23 && item.checkpoint?.summary?.trim()) {
-      closeDanglingCalls()
-      if (!turnOpen) openTurn()
-      step++
-      events.push(['step/start', { turn, step }])
-      stepOpen = true
-      events.push([
-        'assistant/message',
-        {
-          turn,
-          step,
-          message: {
-            id: makeMessageId(),
-            role: 'assistant',
-            source: { kind: 'model', provider, model },
-            content: [{ type: 'text', text: `[AGY checkpoint summary]\n${item.checkpoint.summary.trim()}` }],
-          },
-          stream: [],
-        },
-        { surfaceOp: 'append' },
-      ])
-      closeStep()
-    }
-  }
-
-  closeDanglingCalls()
-  closeTurn()
-  return { events, turns: turn }
-}
-
-/**
- * Create an isolated `VACUUM INTO` clone of a native AGY SQLite store with a
- * brand-new UUID and rebind all internal IDs strictly on the clone.
- * The source `.db` file is opened read-only and never modified.
- */
-export function cloneNativeConversationStore({
-  geminiDir = defaultGeminiDir(),
-  appDataDir = DEFAULT_APP_DATA_DIR,
-  sourceNativeId,
-  digest,
-}) {
-  const loc = resolveNativeConversationFile({ geminiDir, appDataDir, nativeId: sourceNativeId })
-  if (digest !== undefined && (typeof digest !== 'string' || !DIGEST_RE.test(digest))) {
-    throw makeImportError('Invalid DSH transcript digest for cloned AGY store', 'AGY_INVALID_DIGEST')
-  }
-
-  const adoptedNativeId = randomUUID()
-  const newTrajectoryId = randomUUID()
-  const target = conversationStorePath(loc.geminiDir, adoptedNativeId, loc.appDataDir)
-  const tmp = `${target}.adopting`
-  mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
-  writeFileSync(tmp, '', { flag: 'wx', mode: 0o600 })
-
-  try {
-    readStoreSnapshot(loc.file, (snapshotFile) => {
-      const source = new DatabaseSync(snapshotFile, { readOnly: true, timeout: 2_000 })
-      try {
-        source.exec('PRAGMA trusted_schema=OFF')
-        assertImportSchema(source)
-        const metas = source.prepare('SELECT cascade_id FROM trajectory_meta').all()
-        if (metas.length !== 1 || metas[0].cascade_id !== sourceNativeId) {
-          throw makeImportError('Native AGY conversation identity mismatch', 'AGY_INCOMPATIBLE_NATIVE_SESSION')
-        }
-        source.prepare('VACUUM INTO ?').run(tmp)
-      } finally {
-        source.close()
-      }
-    })
-
-    let checkpoint
-    let fingerprint
-    const clone = new DatabaseSync(tmp)
-    try {
-      clone.exec('PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE')
-      try {
-        assertImportSchema(clone)
-        const metas = clone.prepare('SELECT cascade_id FROM trajectory_meta').all()
-        if (metas.length !== 1 || metas[0].cascade_id !== sourceNativeId) {
-          throw makeImportError('Cloned AGY conversation identity mismatch', 'AGY_INCOMPATIBLE_NATIVE_SESSION')
-        }
-        clone.prepare('UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?').run(adoptedNativeId, newTrajectoryId)
-        rebindHistory(clone, newTrajectoryId, adoptedNativeId)
-        if (clone.prepare('PRAGMA quick_check').get().quick_check !== 'ok') {
-          throw makeImportError('Cloned AGY conversation failed integrity check', 'AGY_CLONE_FAILED')
-        }
-        checkpoint = highWaterMarks(clone)
-        if (!Number.isSafeInteger(checkpoint.steps) || checkpoint.steps <= 0) {
-          throw makeImportError('Cloned AGY conversation contains no steps', 'AGY_INCOMPATIBLE_NATIVE_SESSION')
-        }
-        fingerprint = prefixFingerprint(clone, checkpoint)
-        clone.exec('COMMIT')
-      } catch (error) {
-        try { clone.exec('ROLLBACK') } catch { /* ignore */ }
-        throw error
-      }
-    } finally {
-      clone.close()
-    }
-
-    if (digest) {
-      appendFileSync(
-        `${target}.checkpoints`,
-        `${JSON.stringify({ digest, checkpoint, fingerprint })}\n`,
-        { mode: 0o600 },
-      )
-    }
-    renameSync(tmp, target)
-    return { adoptedNativeId, trajectoryId: newTrajectoryId, checkpoint, fingerprint, storePath: target }
-  } catch (error) {
-    for (const suffix of ['', '-journal', ...STORE_SIDECARS]) rmSync(`${tmp}${suffix}`, { force: true })
-    rmSync(`${target}.checkpoints`, { force: true })
-    throw error
-  }
 }
 
 async function resolveDefaultAgyModel(ctx) {
@@ -924,7 +699,7 @@ function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
 
 /**
  * Full end-to-end orchestration for importing one native AGY conversation into
- * a fresh DSH 0.3.0-rc.2/rc.3 session with full copy-on-import isolation.
+ * a fresh DSH 0.3.0-rc.2/rc.3 session. The source store is read-only.
  */
 export async function importNativeSession({
   ctx,
@@ -933,6 +708,7 @@ export async function importNativeSession({
   sourceNativeId,
   presetId,
   createSession,
+  agyVersion = 'unknown',
 }) {
   if (!isValidNativeUuid(sourceNativeId)) {
     throw makeImportError('Invalid native AGY conversation UUID', 'AGY_INVALID_NATIVE_ID')
@@ -956,7 +732,7 @@ export async function importNativeSession({
   const geminiDir = config?.acp?.geminiDir || defaultGeminiDir()
   const appDataDir = config?.acp?.appDataDir || DEFAULT_APP_DATA_DIR
 
-  const inspected = inspectNativeConversation({ geminiDir, appDataDir, nativeId: sourceNativeId, readSteps: true })
+  const inspected = inspectNativeConversation({ geminiDir, appDataDir, nativeId: sourceNativeId, readSteps: true, agyVersion })
   if (!inspected) {
     throw makeImportError('Native AGY conversation is empty, plugin-owned, or incompatible', 'AGY_INCOMPATIBLE_NATIVE_SESSION')
   }
@@ -966,7 +742,6 @@ export async function importNativeSession({
   const { events } = projectNativeStepsToEvents({
     steps: inspected.decodedSteps ?? [],
     boundary: inspected.boundary,
-    mode,
     provider: selectedModel.provider,
     model: selectedModel.model,
   })
@@ -1000,7 +775,6 @@ export async function importNativeSession({
     throw makeImportError('Created DSH session is not live', 'AGY_IMPORT_FAILED')
   }
 
-  let cloned
   let marked = false
   try {
     for (const args of events) {
@@ -1025,33 +799,15 @@ export async function importNativeSession({
     }
 
     const derivedMessages = typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
-    const digest = transcriptDigest(splitSystemAndConversation({ messages: derivedMessages }).messages)
-
-    cloned = cloneNativeConversationStore({
-      geminiDir,
-      appDataDir,
-      sourceNativeId,
-      digest,
-    })
 
     if (typeof ctx?.get?.('sessions')?.flush === 'function') {
       await ctx.get('sessions').flush(session)
     }
 
-    // Pure Provider import: keep the isolated VACUUM INTO clone retained under
-    // the new DSH session so deleting the session reclaims the clone automatically
-    // while never touching the original native AGY database.
-    stateStore.retain(
-      sessionId,
-      { geminiDir, appDataDir, nativeId: cloned.adoptedNativeId, owned: true, kind: 'imported-snapshot' },
-      { scope: 'import' },
-    )
-
     const resolvedPresetId = createdPresetId || session.header?.agentPreset || normalizedPresetId || 'default'
     stateStore.markImportedSource({
       sourceNativeId,
       dshSessionId: sessionId,
-      adoptedNativeId: cloned.adoptedNativeId,
       presetId: resolvedPresetId,
     })
     marked = true
@@ -1062,16 +818,12 @@ export async function importNativeSession({
       mode,
       title: inspected.title,
       sourceNativeId,
-      adoptedNativeId: cloned.adoptedNativeId,
       projectedMessages: derivedMessages.length,
       steps: inspected.steps,
     }
   } catch (error) {
     if (marked) {
       try { stateStore.unmarkImportedSource?.(sourceNativeId) } catch { /* ignore */ }
-    }
-    if (cloned?.adoptedNativeId) {
-      await deleteConversation(geminiDir, cloned.adoptedNativeId, appDataDir).catch(() => {})
     }
     throw error
   }

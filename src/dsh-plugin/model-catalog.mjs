@@ -19,13 +19,11 @@ export function defaultLocalMaxContextTokens(modelId) {
 }
 
 /**
- * In low-risk `original` mode (`interceptNativeAutoCheckpoint === false`),
- * reserve headroom below AGY's local limit so DSH proactive compaction fires
- * reliably before AGY's native `hooks.checkpointNeeded` threshold.
+ * Reserve headroom below AGY's local limit so DSH proactive compaction fires
+ * reliably before AGY's native checkpoint threshold.
  */
-export function applyOriginalHeadroom(tokens, interceptNativeAutoCheckpoint) {
+export function applyOriginalHeadroom(tokens) {
   if (!Number.isSafeInteger(tokens) || tokens <= 0) return undefined
-  if (interceptNativeAutoCheckpoint === true) return tokens
   return Math.max(1024, Math.floor(tokens * ORIGINAL_LOCAL_HEADROOM_RATIO))
 }
 
@@ -44,13 +42,13 @@ export function modelFailure(error) {
 
 // Native terminal login/logout may happen outside the host process. Check the
 // file identity on catalog reads without opening or caching any credentials.
-async function catalogKey({ acp, compactor }) {
+async function catalogKey({ acp }) {
   let revision
   try {
     const file = await stat(nativeTokenPath(acp), { bigint: true })
     revision = `${file.ino}/${file.mtimeNs}/${file.ctimeNs}`
   } catch (error) { revision = error.code }
-  return JSON.stringify([acp.executable, acp.autoInstall, acp.geminiDir, acp.appDataDir, compactor?.interceptNativeAutoCheckpoint, revision])
+  return JSON.stringify([acp.executable, acp.autoInstall, acp.geminiDir, acp.appDataDir, revision])
 }
 
 // One caller cancelling a shared probe must not interrupt another consumer.
@@ -115,8 +113,7 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
 
   function effectiveLocalMaxFor(id, { includePrior = true } = {}) {
     const raw = localMaxFor(id, { includePrior })
-    const intercept = readConfig?.()?.compactor?.interceptNativeAutoCheckpoint === true
-    return applyOriginalHeadroom(raw, intercept)
+    return applyOriginalHeadroom(raw)
   }
 
   function windowFor(id, fallbackSize) {
@@ -128,8 +125,7 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
       : (Number.isSafeInteger(fallbackSize) && fallbackSize > 0 ? fallbackSize : undefined)
     const measuredLocal = observedLocalMaxFor(id)
     const rawLocalMax = measuredLocal ?? (Number.isSafeInteger(base) && base > 0 ? defaultLocalMaxContextTokens(id) : undefined)
-    const intercept = readConfig?.()?.compactor?.interceptNativeAutoCheckpoint === true
-    const effectiveLocal = applyOriginalHeadroom(rawLocalMax, intercept)
+    const effectiveLocal = applyOriginalHeadroom(rawLocalMax)
     if (Number.isSafeInteger(base) && base > 0 && Number.isSafeInteger(effectiveLocal) && effectiveLocal > 0) {
       return Math.min(base, effectiveLocal)
     }

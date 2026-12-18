@@ -16,7 +16,7 @@ export class AgyError extends Error {
 const failure = (status, code) => new AgyError(status, code);
 const MAX_FRAME = 24 * 1024 * 1024;
 
-// 1.5.28 emits an executor warning as an assistant chunk, then reports a
+// AGY emits an executor warning as an assistant chunk, then reports a
 // successful end_turn. Only a matching native type-17 error can authorize a
 // recovery. A model quoting a diagnostic must never cause a second dispatch.
 function budgetWarning(update) {
@@ -41,7 +41,6 @@ function verifyBudgetWarning(context, { step, detail }) {
 // HOME and standard XDG locations let AGY handle its own preconfigured local login.
 // Windows process creation needs its OS baseline too; on Windows the environment is
 // case-insensitive, so compare normalized names and keep the original spelling.
-// Preserve an explicit owner-set AGY_CLI_AUTO_COMPACT_OVERRIDE when present.
 const WINDOWS_ENV = new Set([
 	'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USERDOMAIN',
 	'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR',
@@ -49,7 +48,7 @@ const WINDOWS_ENV = new Set([
 	'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES',
 	'COMMONPROGRAMFILES(X86)',
 ]);
-const BASE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|TMPDIR|LANG|LANGUAGE|LC_[A-Z_]+|XDG_(CONFIG|DATA|CACHE|STATE|RUNTIME)_DIR|DBUS_SESSION_BUS_ADDRESS|AGY_CLI_AUTO_COMPACT_OVERRIDE)$/;
+const BASE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|TMPDIR|LANG|LANGUAGE|LC_[A-Z_]+|XDG_(CONFIG|DATA|CACHE|STATE|RUNTIME)_DIR|DBUS_SESSION_BUS_ADDRESS)$/;
 
 export function agyEnv(env = process.env, platform = process.platform) {
 	return Object.fromEntries(Object.entries(env).filter(([key]) => {

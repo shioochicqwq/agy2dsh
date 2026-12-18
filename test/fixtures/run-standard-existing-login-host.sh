@@ -94,9 +94,9 @@ command = [node, pnpm_entry] if pnpm_entry else [pnpm_exe]
 shim.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
 shim.chmod(0o700)
 p = pathlib.Path(d) / 'agy-wrapper'
-fixed = ('/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 AGY_CLI_DISABLE_AUTO_UPDATE=1 HOME=' +
+fixed = ('/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=' +
          shlex.quote(home) + ' TMPDIR=' + shlex.quote(d + '/tmp') +
-         ' AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE-}" ' + shlex.quote(binary))
+         ' ' + shlex.quote(binary))
 p.write_text("""#!/bin/sh
 set -eu
 case "$#" in

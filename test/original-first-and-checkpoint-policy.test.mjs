@@ -83,19 +83,17 @@ test('prior defaults table, SQLite persistence in stateStore, restart preheat, h
   assert.equal(defaultLocalMaxContextTokens(''), undefined)
   assert.equal(defaultLocalMaxContextTokens(undefined), undefined)
 
-  // 2. Original mode headroom vs dsh-guarded full window
-  assert.equal(applyOriginalHeadroom(512_000, false), Math.floor(512_000 * ORIGINAL_LOCAL_HEADROOM_RATIO))
-  assert.equal(applyOriginalHeadroom(200_000, false), Math.floor(200_000 * ORIGINAL_LOCAL_HEADROOM_RATIO))
-  assert.equal(applyOriginalHeadroom(512_000, true), 512_000)
+  // 2. Original headroom is always applied (no guarded full-window mode)
+  assert.equal(applyOriginalHeadroom(512_000), Math.floor(512_000 * ORIGINAL_LOCAL_HEADROOM_RATIO))
+  assert.equal(applyOriginalHeadroom(200_000), Math.floor(200_000 * ORIGINAL_LOCAL_HEADROOM_RATIO))
 
   // 3. Persist real SQLite observations in AgyStateStore and preheat on restart
   const store1 = new AgyStateStore(stateFile)
   let changedEvents = 0
-  let intercept = false
   const catalog1 = createModelCatalog({
     enabled: false,
     fallback: [],
-    readConfig: () => normalizeConfig({ compactor: { interceptNativeAutoCheckpoint: intercept } }),
+    readConfig: () => normalizeConfig({}),
     load: async () => ({ models: [] }),
     shared: () => ({ stateStore: store1 }),
     changed: () => { changedEvents++ },
@@ -124,10 +122,9 @@ test('prior defaults table, SQLite persistence in stateStore, restart preheat, h
   catalog1.observeLocalMax('claude-sonnet-4-6', 100_000)
   assert.equal(changedEvents, 3)
 
-  // Toggling to dsh-guarded removes headroom reduction immediately
-  intercept = true
-  assert.equal(catalog1.windowFor('claude-sonnet-4-6', 1_000_000), 100_000)
-  assert.equal(catalog1.windowFor('gemini-4-neon', 1_048_576), 512_000)
+  // Persisted observations always keep 90% headroom.
+  assert.equal(catalog1.windowFor('claude-sonnet-4-6', 1_000_000), 90_000)
+  assert.equal(catalog1.windowFor('gemini-4-neon', 1_048_576), 460_800)
   store1.close()
 
   // Simulate process restart: new AgyStateStore + new ModelCatalog preheats persisted values!
@@ -136,7 +133,7 @@ test('prior defaults table, SQLite persistence in stateStore, restart preheat, h
   const catalog2 = createModelCatalog({
     enabled: false,
     fallback: [],
-    readConfig: () => normalizeConfig({ compactor: { interceptNativeAutoCheckpoint: false } }),
+    readConfig: () => normalizeConfig({}),
     load: async () => ({ models: [] }),
     shared: () => ({ stateStore: store2 }),
     changed: () => {},
@@ -207,14 +204,13 @@ test('llm-provider compaction never falls back to another model sessionHost loca
   )
 })
 
-test('original mode applies 90% headroom to AgyBridgeHost pre-dispatch localBudget and AGY Native retentionPlan', async (t) => {
+test('90% headroom applies to AgyBridgeHost pre-dispatch localBudget and AGY Native retentionPlan', async (t) => {
   const { dir, seed } = makeScratch(t)
 
-  // 1. AgyBridgeHost: with maxContextTokens=20_000, original mode enforces 18_000 headroom
-  //    while dsh-guarded allows up to 20_000.
-  const makeHost = (intercept) => new AgyBridgeHost({
+  // 1. AgyBridgeHost: with maxContextTokens=20_000, original headroom enforces 18_000
+  const makeHost = (legacyGuardOption = false) => new AgyBridgeHost({
     geminiDir: dir,
-    interceptNativeAutoCheckpoint: intercept,
+    ...(legacyGuardOption ? { interceptNativeAutoCheckpoint: true } : {}),
     resolveLocalMaxContextTokens: () => 20_000,
     startTransport: async ({ onUpdate }) => {
       const exit = Promise.withResolvers()
@@ -244,7 +240,7 @@ test('original mode applies 90% headroom to AgyBridgeHost pre-dispatch localBudg
     { id: 'a-half-1', role: 'assistant', source: { kind: 'model', provider: AGY_PROVIDER_ID, model: 'gemini-4-neon' }, content: [{ type: 'text', text: 'ok' }] },
     user('B'.repeat(37_000), 'u-half-2'),
   ]
-  const origHost = makeHost(false)
+  const origHost = makeHost()
   t.after(() => origHost.dispose({ deleteOwned: true }))
   const origChunks = await Array.fromAsync(origHost.stream({
     provider: AGY_PROVIDER_ID,
@@ -254,14 +250,15 @@ test('original mode applies 90% headroom to AgyBridgeHost pre-dispatch localBudg
   assert.equal(origChunks.at(-1).reason.kind, 'error')
   assert.equal(origChunks.at(-1).reason.failure.code, 'AGY_PREFIX_TRIM', 'original mode must trigger pre-dispatch budget rejection at 90% headroom (mapped to CONTEXT_WINDOW_EXCEEDED by LlmAdapter)')
 
-  const guardedHost = makeHost(true)
-  t.after(() => guardedHost.dispose({ deleteOwned: true }))
-  const guardedChunks = await Array.fromAsync(guardedHost.stream({
+  const legacyHost = makeHost(true)
+  t.after(() => legacyHost.dispose({ deleteOwned: true }))
+  const legacyChunks = await Array.fromAsync(legacyHost.stream({
     provider: AGY_PROVIDER_ID,
     model: 'gemini-4-neon',
     messages: history,
   }, { cwd: dir }))
-  assert.equal(guardedChunks.at(-1).reason.kind, 'stop', `dsh-guarded mode retains full 100% localBudget: ${JSON.stringify(guardedChunks.at(-1))}`)
+  assert.equal(legacyChunks.at(-1).reason.kind, 'error')
+  assert.equal(legacyChunks.at(-1).reason.failure.code, 'AGY_PREFIX_TRIM', 'removed guarded option must not bypass headroom')
 
   // 2. AGY Native retentionPlan: original mode uses prior/observed localMax * 0.90
   //    and enables proactive compaction before hitting raw AGY localMax.
@@ -269,17 +266,16 @@ test('original mode applies 90% headroom to AgyBridgeHost pre-dispatch localBudg
   t.after(() => store.close())
   store.setModelLocalMax('claude-sonnet-4-6', 20_000)
   const observedEvents = []
-  const makeAgent = (intercept) => ({
+  const makeAgent = () => ({
     nativeId: 'conv-1',
     binding: { provider: AGY_PROVIDER_ID, model: 'claude-sonnet-4-6' },
-    config: normalizeConfig({ compactor: { interceptNativeAutoCheckpoint: intercept } }),
+    config: normalizeConfig({}),
     stateStore: store,
     session: {
       deriveMessages: () => [user('A'.repeat(74_000))], // ~18,500 tokens
       requestHeader: () => ({ config: { provider: AGY_PROVIDER_ID, model: 'claude-sonnet-4-6' } }),
       surface: { replaceGeneration: 1, contentGeneration: 1, nodes: [1] },
     },
-    _hardBlocked: () => intercept === true,
     _readNativeBoundary: () => ({
       classification: 'full',
       maxContextTokens: 20_000,
@@ -303,21 +299,13 @@ test('original mode applies 90% headroom to AgyBridgeHost pre-dispatch localBudg
   })
 
   const origPlan = await retentionPlan(
-    makeAgent(false),
+    makeAgent(),
     { selectedModel: { provider: AGY_PROVIDER_ID, model: 'claude-sonnet-4-6' } },
     new AbortController().signal,
   )
   assert.equal(origPlan.local, 18_000, 'original mode retentionPlan must apply 90% headroom')
   assert.equal(origPlan.needsSummary, true, 'original mode must proactively trigger DSH compaction before raw 20k limit')
   assert.deepEqual(observedEvents, [['claude-sonnet-4-6', 20_000]])
-
-  const guardedPlan = await retentionPlan(
-    makeAgent(true),
-    { selectedModel: { provider: AGY_PROVIDER_ID, model: 'claude-sonnet-4-6' } },
-    new AbortController().signal,
-  )
-  assert.equal(guardedPlan.local, 20_000)
-  assert.equal(guardedPlan.needsSummary, false)
 })
 
 test('real DSH 0.3.0-rc.2 native approval prompt (ask), dsh-recompact, keep-agy boundary alignment, and headless fallback on ReactLoopAgent + BasicCompactionEngine', { skip: !DSH_MANIFEST }, async (t) => {
@@ -382,7 +370,6 @@ test('real DSH 0.3.0-rc.2 native approval prompt (ask), dsh-recompact, keep-agy 
     const config = normalizeConfig({
       stateFile: join(dir, 'state.json'),
       compactor: {
-        interceptNativeAutoCheckpoint: false,
         nativeCheckpointPolicy: policy,
         fallbackEnabled: false,
       },

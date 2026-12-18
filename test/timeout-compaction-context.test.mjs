@@ -7,7 +7,6 @@ import { PassThrough } from 'node:stream'
 import test, { mock } from 'node:test'
 import { agyEnv, openAgyAcp } from '../src/acp/agy-acp.mjs'
 import { AgyBridgeHost } from '../src/acp/agy-bridge-host.mjs'
-import { NATIVE_COMPACT_MAX_OVERRIDE } from '../src/acp/agy-pressure-hint.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { DEFAULT_CONFIG, normalizeConfig } from '../src/config.mjs'
 import { createAgyLlmAdapter, getCompactionFallbackRoute } from '../src/dsh-plugin/llm-provider.mjs'
@@ -45,10 +44,9 @@ function createMockChild() {
 
 test('agy-acp.mjs: normal prompt survives >30min silence while ordinary RPCs, explicit deadline & exit still trigger cleanly', async () => {
   assert.equal(DEFAULT_CONFIG.acp.turnTimeoutMs, 0)
-  assert.equal(DEFAULT_CONFIG.compactor.nativeAutoCompactOverride, NATIVE_COMPACT_MAX_OVERRIDE)
   assert.deepEqual(
     agyEnv({ HOME: '/a', PATH: '/bin', DSH_SECRET: 'x', AGY_CLI_AUTO_COMPACT_OVERRIDE: '85%' }),
-    { HOME: '/a', PATH: '/bin', AGY_CLI_AUTO_COMPACT_OVERRIDE: '85%' },
+    { HOME: '/a', PATH: '/bin' },
   )
 
   mock.timers.enable({ apis: ['setTimeout'] })
@@ -200,7 +198,7 @@ test('AgyBridgeHost & LlmAdapter: tracks real per-model contextWindow from usage
   }
 
   assert.equal(capturedTransportOpts.turnTimeoutMs, 0)
-  assert.equal(capturedTransportOpts.nativeAutoCompactOverride, '100%')
+  assert.equal('nativeAutoCompactOverride' in capturedTransportOpts, false)
   const usageChunk = chunks.find((c) => c.type === 'usage')
   assert.equal(usageChunk.usage.inputTokens, 4320, 'no double-counting when inputTokens includes cachedReadTokens')
   assert.equal(usageChunk.usage.cacheReadTokens, 10000)

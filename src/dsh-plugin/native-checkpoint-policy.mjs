@@ -1,6 +1,6 @@
 /**
  * Shared decision policy and DSH native interactive prompt when an AGY native
- * auto-checkpoint leaks through in low-risk original mode (`interceptNativeAutoCheckpoint: false`).
+ * auto-checkpoint leaks through despite headroom and official hooks.
  *
  * Uses DSH 0.3.0-rc.2/rc.3's native `ctx.userQuestions.ask()` surface with
  * `intent: { kind: 'approval', ... }` (no custom frontend modal). In headless,

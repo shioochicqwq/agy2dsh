@@ -25,7 +25,7 @@ import { AGY_PROVIDER_ID } from '../config.mjs'
 /** agy 1.5.25 truncates replay around 152,227 chars; guard under that bound. */
 export const REPLAY_TEXT_LIMIT = 150_000
 /**
- * Exact verified AGY 1.5.28 MCP inline text ceiling (`McpToolConfig.MaxOutputBytes = 0x2800`).
+ * Exact verified AGY MCP inline text ceiling (`McpToolConfig.MaxOutputBytes = 0x2800`).
  * AGY joins MCP text content blocks with `\n` and checks `len(joinedUtf8) > 10240` (raw UTF-8
  * bytes, excluding JSON-RPC wrapping). Keeping inline MCP text <= 10240 bytes prevents AGY from
  * truncating the output and pointing to its unreadable `.system_generated/steps/<step>/output.txt`.

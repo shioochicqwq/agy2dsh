@@ -16,9 +16,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { fixture, hello } from './fixtures/sqlite-seed.mjs'
-import { one } from '../src/acp/protobuf.mjs'
+import { ddl as AGY_DDL, fixture, hello } from './fixtures/sqlite-seed.mjs'
+import { one, proto } from '../src/acp/protobuf.mjs'
 
 import {
   AGY_MANIFEST_BASE_URL,
@@ -67,23 +68,23 @@ function createFakeAgySqliteDb(geminiDir, id, { steps = 3, generations = 2, exec
   mkdirSync(join(geminiDir, 'antigravity-cli', 'conversations'), { recursive: true })
   const db = new DatabaseSync(storePath)
   try {
-    db.exec(`
-      CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);
-      CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload BLOB);
-      CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, parent_idx INTEGER);
-      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, blob BLOB);
-      CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, info TEXT);
-    `)
-    db.prepare('INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?, ?)').run(id, randomUUID())
+    db.exec(AGY_DDL)
+    const trajectoryId = randomUUID()
+    const uri = pathToFileURL(geminiDir).href
+    db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)').run(trajectoryId, id)
+    db.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)')
+      .run('main', proto([1, proto([1, uri])], [3, randomUUID()], [4, proto([1, ''])], [6, id], [7, uri]))
     for (let i = 0; i < steps; i++) {
-      db.prepare('INSERT INTO steps (idx, payload) VALUES (?, ?)').run(i, Buffer.from(`step-${i}`))
-      db.prepare('INSERT INTO parent_references (idx, parent_idx) VALUES (?, ?)').run(i, Math.max(0, i - 1))
+      const metadata = proto([20, proto([1, trajectoryId], [2, i], [4, id])])
+      db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, 14, 3, ?, ?)')
+        .run(i, metadata, proto([5, metadata]))
+      db.prepare('INSERT INTO parent_references (idx, data) VALUES (?, ?)').run(i, Buffer.from([i]))
     }
     for (let i = 0; i < generations; i++) {
-      db.prepare('INSERT INTO gen_metadata (idx, blob) VALUES (?, ?)').run(i, Buffer.from(`gen-${i}`))
+      db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(i, proto([1, Buffer.alloc(0)]), 0)
     }
     for (let i = 0; i < executions; i++) {
-      db.prepare('INSERT INTO executor_metadata (idx, info) VALUES (?, ?)').run(i, `exec-${i}`)
+      db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(i, Buffer.from(`exec-${i}`))
     }
   } finally {
     db.close()
@@ -570,10 +571,12 @@ test('conversation-store reads WAL-safe node:sqlite checkpoints, forks with VACU
     // Append more rows simulating turn 2
     const db = new DatabaseSync(storePath)
     try {
-      db.prepare('INSERT INTO steps (idx, payload) VALUES (?, ?)').run(2, Buffer.from('step-2'))
-      db.prepare('INSERT INTO parent_references (idx, parent_idx) VALUES (?, ?)').run(2, 1)
-      db.prepare('INSERT INTO gen_metadata (idx, blob) VALUES (?, ?)').run(1, Buffer.from('gen-1'))
-      db.prepare('INSERT INTO executor_metadata (idx, info) VALUES (?, ?)').run(1, 'exec-1')
+      const meta = proto([20, proto([1, randomUUID()], [2, 2], [4, sourceId])])
+      db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, 14, 3, ?, ?)')
+        .run(2, meta, proto([5, meta]))
+      db.prepare('INSERT INTO parent_references (idx, data) VALUES (?, ?)').run(2, Buffer.from([2]))
+      db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, proto([1, Buffer.alloc(0)]), 0)
+      db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(1, Buffer.from('exec-1'))
     } finally {
       db.close()
     }
@@ -599,7 +602,7 @@ test('conversation-store reads WAL-safe node:sqlite checkpoints, forks with VACU
     // Tamper with prefix row -> fork must reject with fingerprint mismatch!
     const tamper = new DatabaseSync(storePath)
     try {
-      tamper.prepare('UPDATE steps SET payload = ? WHERE idx = 0').run(Buffer.from('tampered'))
+      tamper.prepare('UPDATE steps SET step_payload = ? WHERE idx = 0').run(Buffer.from('tampered'))
     } finally {
       tamper.close()
     }

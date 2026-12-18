@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_APP_DATA_DIR } from './agy-auth.mjs'
 import { inspectNativeBackgroundTasks } from './agy-protocol-adapter.mjs'
 import { conversationStorePath, deleteConversation } from './conversation-store.mjs'
-import { IMPORT_SCHEMA } from './native-history.mjs'
+import { isImportSchema } from './native-history.mjs'
 import { one } from './protobuf.mjs'
 import { extractAgyReplayPayload } from './reconcile.mjs'
 
@@ -19,7 +19,7 @@ function hasImportedCheckpointMarker(dbFile) {
     const firstLine = readFileSync(`${dbFile}.checkpoints`, 'utf8').split('\n', 1)[0]
     if (!firstLine) return false
     const parsed = JSON.parse(firstLine)
-    return parsed?.schema === IMPORT_SCHEMA || parsed?.kind === 'imported'
+    return isImportSchema(parsed?.schema) || parsed?.kind === 'imported'
   } catch {
     return false
   }
@@ -45,7 +45,7 @@ function readAgentNameFromDb(dbFile) {
  * Safely reclaim orphan `.db` conversation stores that are *provably* owned by
  * `agy2dsh`:
  *   - located under `DSH_APP_DATA` (`agy2dsh/dsh-provider`), OR
- *   - carries an `agy2dsh` import `.checkpoints` receipt (`agy-1.5.28/steps-2`), OR
+ *   - carries an `agy2dsh` import `.checkpoints` receipt, OR
  *   - `trajectory_metadata_blob` agent matches `agy2dsh-*` / `agy-optimized-*`.
  *
  * Never touches untracked native AGY conversations (empty agent `""` or user agents),

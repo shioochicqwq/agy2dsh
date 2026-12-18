@@ -10,7 +10,6 @@ import { pathToFileURL, fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
-import { BUILDS } from '../../src/acp/compatible-runtime.mjs'
 import { nativeTokenPath } from '../../src/acp/agy-auth.mjs'
 import { conversationStorePath, verifyImport } from '../../src/acp/conversation-store.mjs'
 import { extractMessageText, transcriptDigest } from '../../src/acp/reconcile.mjs'
@@ -55,10 +54,10 @@ async function main() {
     writeFileSync(join(geminiDir, 'antigravity-cli/settings.json'), '{"modelProvider":"gemini"}')
   } else symlinkSync(origin, nativeTokenPath({ geminiDir }))
   const dshHome = join(root, 'dsh')
-  const executable = join(dshHome, 'agy2dsh/runtime/1.5.28/linux_amd64/dsh-guarded/agy')
+  const executable = join(homedir(), '.local/bin/agy')
   process.env.DSH_HOME = dshHome
   process.argv[1] = join(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
-  const config = { stateFile: join(root, 'session.json'), acp: { executable: join(homedir(), '.local/bin/agy'), geminiDir, turnTimeoutMs: 120_000 },
+  const config = { stateFile: join(root, 'session.json'), acp: { executable, geminiDir, turnTimeoutMs: 120_000 },
     compactor: { fallbackEnabled: false } }
   if (compact) {
     // Keep the catalog probe, native worker and auxiliary summary out of the
@@ -87,7 +86,7 @@ async function main() {
   await reopened.dispose()
   stage = 'verified runtime'
   const runtime = await service.prepareRuntime()
-  check(runtime.path === executable && runtime.sha256 === BUILDS.linux_amd64.dsh)
+  check(runtime.path === executable && runtime.state === 'ready')
   if (!loopback) {
     stage = 'catalog'
     const models = await adapter.listModels()

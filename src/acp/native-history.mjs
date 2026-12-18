@@ -7,17 +7,49 @@ import { checkStepBudget, planStepParts, STEP_PROJECTION_VERSION, stepByteLimit,
 
 export { checkStepBudget }
 
-// Import only into a copy of a pristine session from the current worker.
-export const IMPORT_SCHEMA = 'agy-1.5.28/steps-2'
+// Semantic SQLite history layout identifier, decoupled from any AGY version.
+export const IMPORT_SCHEMA = 'agy-sqlite/steps-2'
+export const LEGACY_IMPORT_SCHEMAS = Object.freeze(['agy-1.5.28/steps-2'])
+export const AGY_SQLITE_PROTOBUF_INCOMPATIBLE = 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE'
+export function isImportSchema(schema) {
+  return schema === IMPORT_SCHEMA || LEGACY_IMPORT_SCHEMAS.includes(schema)
+}
+export function normalizeImportSchema(schema) {
+  return isImportSchema(schema) ? IMPORT_SCHEMA : schema
+}
 export function supportsImport(hello) {
   return hello?.protocolVersion === 1 && hello.agentInfo?.name === 'Antigravity ACP Server' &&
-    hello.agentInfo.version === '1.5.28' && hello.agentCapabilities?.loadSession === true
+    hello.agentCapabilities?.loadSession === true
 }
 
 function check(condition, reason) {
   if (!condition) throw new Error(`AGY SQLite history: ${reason}`)
 }
 
+export function sqliteProtobufError(reason, { agyVersion = 'unknown', field = 'unknown', cause } = {}) {
+  const detail = String(reason ?? cause?.message ?? 'Invalid AGY SQLite protobuf data')
+  const error = new Error(
+    `AGY SQLite protobuf incompatible (agy ${agyVersion}, field ${field}): ${detail}`,
+    cause ? { cause } : undefined,
+  )
+  return Object.assign(error, {
+    code: AGY_SQLITE_PROTOBUF_INCOMPATIBLE,
+    stage: 'protobuf',
+    agyVersion,
+    field,
+    details: { stage: 'protobuf', agyVersion, field, reason: detail },
+  })
+}
+
+function protobufFailure(error, context) {
+  if (error?.code === AGY_SQLITE_PROTOBUF_INCOMPATIBLE) return error
+  const detail = error?.message ?? String(error)
+  // Preserve the existing diagnostic phrases while attaching field/version.
+  return sqliteProtobufError(
+    detail.startsWith('AGY SQLite history: ') ? detail.slice('AGY SQLite history: '.length) : detail,
+    { ...context, cause: error },
+  )
+}
 export function checkImageBlock(image) {
   check(/^image\/(png|jpeg|webp|gif)$/.test(image.mimeType) && typeof image.data === 'string' && image.data &&
     Buffer.from(image.data, 'base64').toString('base64') === image.data, 'invalid retained image')
@@ -111,7 +143,7 @@ function physicalHistory(logical, messages, promptParts, promptMessage) {
       } else if (partIndex === 0) {
         append({ ...base, type: 132, call: source.call, images, error }, record)
       } else {
-        // 1.5.28 ignores duplicate type 132 rows, and a type 15 between
+        // AGY ignores duplicate type 132 rows, and a type 15 between
         // parallel results drops every remaining pair. Send inert, explicitly
         // labelled tool_result data only after the complete batch of 132s.
         continuations.push([{ ...base, type: 15, calls: [], phase: phase + 1 }, record])
@@ -232,54 +264,87 @@ function verifyCall(bytes, call) {
 }
 
 // Decode the rows read back from SQLite, including both independent text copies.
-export function verifyStep(row, step, index, trajectory, id, uri) {
-  const { metadata, step_payload: payload } = row
-  const ref = one(metadata, 20)
-  check(row.idx === index && row.step_type === step.type && one(payload, 1, 0) === step.type &&
-    row.status === (step.error ? 7 : 3) && row.status === one(payload, 4, 0) && one(payload, 5).equals(metadata) &&
-    one(metadata, 12).toString() === step.execution && one(ref, 1).toString() === trajectory &&
-    one(ref, 2, 0, 0) === index && one(ref, 3, 0, 0) === step.phase && one(ref, 4).toString() === id, 'step identity mismatch')
-  if (step.type === 14) {
-    const user = one(payload, 19)
-    verifyImages(user, 9, step.images)
-    check(one(user, 2).toString() === step.text && one(one(user, 3), 1).toString() === step.text &&
-      one(one(user, 12), 12).toString() === uri, 'user text or workspace mismatch')
-  } else if (step.type === 15) {
-    const assistant = one(payload, 20)
-    for (const n of [1, 8]) check(one(assistant, n, 2, step.text ? undefined : '').toString() === step.text, 'assistant text mismatch')
-    const calls = fields(assistant).filter(f => f.number === 7)
-    check(calls.length === step.calls.length, 'tool count mismatch')
-    calls.forEach((c, i) => verifyCall(c.value, step.calls[i]))
-  } else {
-    verifyCall(one(metadata, 4), step.call)
-    const output = one(payload, 140)
-    const args = fields(output).filter(f => f.number === 1)
-    const entries = Object.entries(step.call.args)
-    check(args.length === entries.length && entries.every(([key, value], i) =>
-      one(args[i].value, 1).toString() === key && one(args[i].value, 2).toString() ===
-        (typeof value === 'string' ? value : JSON.stringify(value))), 'tool result parameters mismatch')
-    if (step.error) {
-      const error = one(payload, 31)
-      check(error.equals(row.error_details) && [2, 3].every(n => one(error, n).toString() === step.text), 'tool error mismatch')
+export function verifyStep(row, step, index, trajectory, id, uri, options = {}) {
+  const agyVersion = options?.agyVersion ?? 'unknown'
+  let field = 'steps'
+  try {
+    const { metadata, step_payload: payload } = row
+    field = 'steps.metadata'
+    const ref = one(metadata, 20)
+    field = 'steps.identity'
+    check(row.idx === index && row.step_type === step.type && one(payload, 1, 0) === step.type &&
+      row.status === (step.error ? 7 : 3) && row.status === one(payload, 4, 0) && one(payload, 5).equals(metadata) &&
+      one(metadata, 12).toString() === step.execution && one(ref, 1).toString() === trajectory &&
+      one(ref, 2, 0, 0) === index && one(ref, 3, 0, 0) === step.phase && one(ref, 4).toString() === id, 'step identity mismatch')
+    if (step.type === 14) {
+      field = 'steps.step_payload.19'
+      const user = one(payload, 19)
+      field = 'steps.step_payload.19.9'
+      verifyImages(user, 9, step.images)
+      field = 'steps.step_payload.19.2/3/12'
+      check(one(user, 2).toString() === step.text && one(one(user, 3), 1).toString() === step.text &&
+        one(one(user, 12), 12).toString() === uri, 'user text or workspace mismatch')
+    } else if (step.type === 15) {
+      field = 'steps.step_payload.20'
+      const assistant = one(payload, 20)
+      field = 'steps.step_payload.20.1/8'
+      for (const n of [1, 8]) check(one(assistant, n, 2, step.text ? undefined : '').toString() === step.text, 'assistant text mismatch')
+      field = 'steps.step_payload.20.7'
+      const calls = fields(assistant).filter(f => f.number === 7)
+      check(calls.length === step.calls.length, 'tool count mismatch')
+      calls.forEach((c, i) => verifyCall(c.value, step.calls[i]))
     } else {
-      const result = one(output, 2)
-      verifyImages(result, 4, step.images)
-      check(one(result, 1).toString() === step.text, 'tool result mismatch')
+      field = 'steps.metadata.4'
+      verifyCall(one(metadata, 4), step.call)
+      field = 'steps.step_payload.140'
+      const output = one(payload, 140)
+      const args = fields(output).filter(f => f.number === 1)
+      const entries = Object.entries(step.call.args)
+      field = 'steps.step_payload.140.1'
+      check(args.length === entries.length && entries.every(([key, value], i) =>
+        one(args[i].value, 1).toString() === key && one(args[i].value, 2).toString() ===
+          (typeof value === 'string' ? value : JSON.stringify(value))), 'tool result parameters mismatch')
+      if (step.error) {
+        field = 'steps.step_payload.31'
+        const error = one(payload, 31)
+        check(error.equals(row.error_details) && [2, 3].every(n => one(error, n).toString() === step.text), 'tool error mismatch')
+      } else {
+        field = 'steps.step_payload.140.2'
+        const result = one(output, 2)
+        field = 'steps.step_payload.140.2.4'
+        verifyImages(result, 4, step.images)
+        field = 'steps.step_payload.140.2.1'
+        check(one(result, 1).toString() === step.text, 'tool result mismatch')
+      }
     }
+  } catch (error) {
+    throw protobufFailure(error, { agyVersion, field })
   }
 }
 
-export function verifyWorkspace(db, { cwd, agent }) {
-  const seed = db.prepare('SELECT * FROM trajectory_meta').get()
-  const blobs = db.prepare('SELECT id, data FROM trajectory_metadata_blob').all()
-  check(seed.trajectory_type === 4 && seed.source === 17 && blobs.length === 1 && blobs[0].id === 'main', 'incompatible ACP session')
-  const blob = blobs[0].data
-  const uri = one(blob, 7).toString()
-  check(one(blob, 6).toString() === seed.cascade_id && resolve(fileURLToPath(uri)) === resolve(cwd) &&
-    one(one(blob, 1), 1).toString() === uri, 'ACP workspace mismatch')
-  const definition = one(blob, 4, 2, Buffer.alloc(0))
-  check(one(definition, 1, 2, '').toString() === (agent ?? ''), 'ACP agent mismatch')
-  return uri
+export function verifyWorkspace(db, { cwd, agent, agyVersion = 'unknown' } = {}) {
+  let field = 'trajectory_meta'
+  try {
+    const seed = db.prepare('SELECT * FROM trajectory_meta').get()
+    field = 'trajectory_metadata_blob'
+    const blobs = db.prepare('SELECT id, data FROM trajectory_metadata_blob').all()
+    field = 'trajectory_meta/trajectory_metadata_blob'
+    check(seed.trajectory_type === 4 && seed.source === 17 && blobs.length === 1 && blobs[0].id === 'main', 'incompatible ACP session')
+    field = 'trajectory_metadata_blob.data'
+    const blob = blobs[0].data
+    field = 'trajectory_metadata_blob.data.7'
+    const uri = one(blob, 7).toString()
+    field = 'trajectory_metadata_blob.data.6/1/7'
+    check(one(blob, 6).toString() === seed.cascade_id && resolve(fileURLToPath(uri)) === resolve(cwd) &&
+      one(one(blob, 1), 1).toString() === uri, 'ACP workspace mismatch')
+    field = 'trajectory_metadata_blob.data.4'
+    const definition = one(blob, 4, 2, Buffer.alloc(0))
+    field = 'trajectory_metadata_blob.data.4.1'
+    check(one(definition, 1, 2, '').toString() === (agent ?? ''), 'ACP agent mismatch')
+    return uri
+  } catch (error) {
+    throw protobufFailure(error, { agyVersion, field })
+  }
 }
 
 function verifyProjection({ steps, digest, projection, projectionDigest: expected }) {
@@ -321,9 +386,10 @@ export function writeHistory(db, history, context, id, trajectory) {
   for (const table of ['steps', 'gen_metadata', 'executor_metadata', 'parent_references', 'battle_mode_infos']) {
     check(!db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get(), 'expected a pristine ACP session')
   }
+  const agyVersion = context?.agyVersion ?? 'unknown'
   const uri = verifyWorkspace(db, context)
   db.prepare('UPDATE trajectory_meta SET trajectory_id=?, cascade_id=?').run(trajectory, id)
-  rebindHistory(db, trajectory, id)
+  rebindHistory(db, trajectory, id, { agyVersion })
   const insert = db.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)')
   for (const [index, step] of steps.entries()) {
     const time = timestamp(start + index)
@@ -338,23 +404,30 @@ export function writeHistory(db, history, context, id, trajectory) {
   }
   let i = 0
   for (const row of db.prepare('SELECT * FROM steps ORDER BY idx').iterate()) {
-    verifyStep(row, steps[i], i, trajectory, id, uri)
+    verifyStep(row, steps[i], i, trajectory, id, uri, { agyVersion })
     i++
   }
-  check(i === steps.length, 'missing steps')
+  if (i !== steps.length) throw sqliteProtobufError('missing steps', { agyVersion, field: 'steps' })
 }
 
 /** Only used on a verified copy. Do not scan text, arguments or tool output. */
-export function rebindHistory(db, trajectory, id) {
-  const blob = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main'").get()
-  const rebound = replace(blob.data, [6], id)
-  db.prepare("UPDATE trajectory_metadata_blob SET data=? WHERE id='main'").run(rebound)
-  check(one(db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main'").get().data, 6).toString() === id,
-    'rebound session identity mismatch')
-  const update = db.prepare('UPDATE steps SET metadata=?, step_payload=? WHERE idx=?')
-  for (const row of db.prepare('SELECT idx,metadata,step_payload FROM steps ORDER BY idx').all()) {
-    check(one(row.step_payload, 5).equals(row.metadata), 'fork metadata mismatch')
-    const meta = replace(replace(row.metadata, [20, 1], trajectory), [20, 4], id)
-    update.run(meta, replace(row.step_payload, [5], meta), row.idx)
+export function rebindHistory(db, trajectory, id, options = {}) {
+  const agyVersion = options?.agyVersion ?? 'unknown'
+  let field = 'trajectory_metadata_blob.data.6'
+  try {
+    const blob = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main'").get()
+    const rebound = replace(blob.data, [6], id)
+    db.prepare("UPDATE trajectory_metadata_blob SET data=? WHERE id='main'").run(rebound)
+    check(one(db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main'").get().data, 6).toString() === id,
+      'rebound session identity mismatch')
+    const update = db.prepare('UPDATE steps SET metadata=?, step_payload=? WHERE idx=?')
+    field = 'steps.metadata.20'
+    for (const row of db.prepare('SELECT idx,metadata,step_payload FROM steps ORDER BY idx').all()) {
+      check(one(row.step_payload, 5).equals(row.metadata), 'fork metadata mismatch')
+      const meta = replace(replace(row.metadata, [20, 1], trajectory), [20, 4], id)
+      update.run(meta, replace(row.step_payload, [5], meta), row.idx)
+    }
+  } catch (error) {
+    throw protobufFailure(error, { agyVersion, field })
   }
 }

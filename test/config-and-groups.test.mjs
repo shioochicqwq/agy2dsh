@@ -10,7 +10,6 @@ import {
   DSH_SUPPORTED_RANGE,
   isSupportedDshVersion,
   normalizeConfig,
-  nativeCheckpointBinary,
 } from '../src/config.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -30,6 +29,9 @@ test('normalizeConfig normalizes pure Provider settings and safely ignores retir
       fallbackProvider: 'deepseek-official',
       fallbackModel: 'deepseek-flash',
       interceptNativeAutoCheckpoint: true,
+      nativeAutoCompactOverride: '85%',
+      nativeCheckpointExecutable: '/opt/agy',
+      nativeCheckpointSha256: 'ABCD',
       nativeCheckpointPolicy: 'dsh-recompact',
     },
   })
@@ -50,7 +52,10 @@ test('normalizeConfig normalizes pure Provider settings and safely ignores retir
   assert.equal(cfg.compactor.fallbackEnabled, false)
   assert.equal(cfg.compactor.fallbackProvider, 'deepseek-official')
   assert.equal(cfg.compactor.fallbackModel, 'deepseek-flash')
-  assert.equal(cfg.compactor.interceptNativeAutoCheckpoint, true)
+  assert.equal('interceptNativeAutoCheckpoint' in cfg.compactor, false)
+  assert.equal('nativeAutoCompactOverride' in cfg.compactor, false)
+  assert.equal('nativeCheckpointExecutable' in cfg.compactor, false)
+  assert.equal('nativeCheckpointSha256' in cfg.compactor, false)
   assert.equal(cfg.compactor.nativeCheckpointPolicy, 'dsh-recompact')
 
   // Half a fallback route normalizes to unset rather than a broken route.
@@ -58,15 +63,8 @@ test('normalizeConfig normalizes pure Provider settings and safely ignores retir
   assert.equal(half.compactor.fallbackProvider, '')
   assert.equal(half.compactor.fallbackModel, '')
   assert.equal(normalizeConfig({}).compactor.fallbackProvider, '')
-  assert.equal(normalizeConfig({}).compactor.interceptNativeAutoCheckpoint, false)
   assert.equal(normalizeConfig({}).compactor.nativeCheckpointPolicy, 'ask')
-  assert.equal(nativeCheckpointBinary(normalizeConfig({})), undefined)
-  assert.deepEqual(
-    nativeCheckpointBinary(normalizeConfig({
-      compactor: { interceptNativeAutoCheckpoint: true, nativeCheckpointExecutable: '/opt/agy', nativeCheckpointSha256: 'ABCD' },
-    })),
-    { path: '/opt/agy', sha256: 'abcd' },
-  )
+  assert.equal('interceptNativeAutoCheckpoint' in normalizeConfig({ compactor: { interceptNativeAutoCheckpoint: true } }).compactor, false)
 })
 
 test('package.json, locale, and cordis.patch.yml support DSH ^0.3.0-rc.2 as a pure Provider plugin', () => {

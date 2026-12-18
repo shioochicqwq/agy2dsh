@@ -192,7 +192,6 @@ export function retentionFixture(scenario) {
     },
     async run({ ctx, anchor, cwd, raw, root, TokenMeter, BasicCompactionEngine, load, sample, marker, probeData }) {
       raw.stateFile = join(root, 'bindings.json')
-      raw.compactor.nativeAutoCompactOverride = '250000'
       const fallback = scenario.endsWith('fallback')
       if (fallback) Object.assign(raw.compactor, { fallbackEnabled: scenario === 'fallback', fallbackProvider: 'fixture', fallbackModel: 'verified' })
       const stores = join(raw.acp.geminiDir, 'antigravity-cli', 'conversations')

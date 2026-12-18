@@ -1,11 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { linkSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { verifyNativeCheckpointBinary } from '../src/acp/agy-binary.mjs'
-import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
 import { nativeCommandReceipt, nativeContinuationMessage, nativeReplayPrompt } from '../src/dsh-plugin/native-checkpoint.mjs'
 import { createToolTracker } from '../src/acp/agy-protocol-adapter.mjs'
 import { planTurn, transcriptDigest } from '../src/acp/reconcile.mjs'
@@ -15,67 +9,6 @@ const summary = {
   source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' },
   content: [{ type: 'text', text: 'DSH summary' }],
 }
-
-test('explicit checkpoint copy is digest-pinned and does not replace the original binary', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy2dsh-checkpoint-bin-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const original = join(dir, 'agy')
-  const patched = join(dir, 'agy-nocompact')
-  const alias = join(dir, 'hard-link-to-agy')
-  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
-  writeFileSync(original, 'baseline', { mode: 0o700 })
-  writeFileSync(patched, 'verified test fixture', { mode: 0o700 })
-  let linked = false
-  try {
-    linkSync(original, alias)
-    linked = true
-  } catch (error) {
-    // Android app sandboxes can refuse link(2); the alias check needs a hard link.
-    if (!['EACCES', 'EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV'].includes(error.code)) throw error
-  }
-  if (linked) {
-    await assert.rejects(
-      verifyNativeCheckpointBinary({ path: alias, sha256: digest('baseline') }, { executable: original }),
-      /distinct executable/,
-    )
-  }
-  await assert.rejects(
-    verifyNativeCheckpointBinary({ path: patched, sha256: digest('different bytes') }, { executable: original }),
-    /matching the configured SHA-256/,
-  )
-  // An arbitrary owner pin that does not match the known guarded runtime digest is also rejected.
-  await assert.rejects(
-    verifyNativeCheckpointBinary({ path: patched, sha256: digest('verified test fixture') }, { executable: original }),
-    /guarded runtime/,
-  )
-})
-
-test('bridge checkpoint selection is restricted to primary session workers (not auxiliary compaction)', async () => {
-  const starts = []
-  const path = '/host/verified/agy-nocompact'
-  const sha256 = 'a'.repeat(64)
-  const adapter = createAgyLlmAdapter({
-    compactor: {
-      interceptNativeAutoCheckpoint: true,
-      nativeCheckpointExecutable: path,
-      nativeCheckpointSha256: sha256,
-    },
-  }, {
-    enableLiveProbe: false,
-    async startTransport(options) {
-      starts.push(options.nativeCheckpointCopy)
-      throw new Error('fixture stops before spawn')
-    },
-  })
-  try {
-    for (const [sessionId, purpose] of [['standard'], ['standard', 'compaction']]) {
-      for await (const _chunk of adapter.stream({ sessionId, purpose, provider: 'antigravity-acp', model: 'fixture', messages: [] })) {}
-    }
-    assert.deepEqual(starts, [{ path, sha256 }, undefined])
-  } finally {
-    await adapter.disposeAll()
-  }
-})
 
 test('native handoff selects each uniquely identified terminal run_command receipt and labels it as history', () => {
   const call = { type: 'tool/call', data: { callId: 'call-1', name: 'bash' } }

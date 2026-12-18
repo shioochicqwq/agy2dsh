@@ -55,6 +55,10 @@ function mapImportError(error) {
       return reply(400, { ok: false, code: 'invalid-preset' })
     case 'AGY_IMPORT_UNAVAILABLE':
       return reply(503, { ok: false, code: 'import-unavailable' })
+    case 'AGY_SQLITE_SCHEMA_INCOMPATIBLE':
+      return reply(422, { ok: false, code: 'AGY_SQLITE_SCHEMA_INCOMPATIBLE', stage: 'schema' })
+    case 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE':
+      return reply(422, { ok: false, code: 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE', stage: 'protobuf' })
     default:
       return reply(500, { ok: false, code: 'import-failed' })
   }
@@ -109,7 +113,7 @@ async function requireFreeSpace(directory) {
 export function createHostActionHandler(getConfig, {
   policy = hostActionPolicy(),
   inspectBinary = inspectAgyBinary,
-  runtimeStatus,
+  sqliteStatus,
   catalogStatus,
   refreshModels,
   listNativeSessions,
@@ -176,12 +180,14 @@ export function createHostActionHandler(getConfig, {
         const cachedVersion = authorized(req, 'version') && versionSnapshot?.path === binary.path ? versionSnapshot?.version : undefined
         const version = numericVersion(binary.version ?? cachedVersion)
         const auth = await inspectAuth({ geminiDir: acp.geminiDir, appDataDir: acp.appDataDir })
+        const sqlite = sqliteStatus?.()
+        const reportedVersion = version ?? numericVersion(sqlite?.agyVersion) ?? null
         const mode = acp.mcpChannelMode
         const unified = version === null ? null : supportsNativePerToolMcpEagerness(version)
         return reply(200, {
           ok: true,
-          binary: { found: binary.found === true, source: binary.source, version },
-          ...(runtimeStatus ? { runtime: runtimeStatus() } : {}),
+          binary: { found: binary.found === true, source: binary.source, version: reportedVersion },
+          ...(sqlite ? { sqlite } : {}),
           ...(catalogStatus ? { catalog: catalogStatus() } : {}),
           auth: READABLE_STATUS.has(auth.status) ? auth.status : 'unknown',
           mcp: { configured: mode, detected: mode !== 'auto' ? mode : unified === null ? 'unknown' : unified ? 'unified' : 'dual' },
@@ -240,7 +246,6 @@ export function createHostActionHandler(getConfig, {
             mode: result.mode,
             title: result.title,
             sourceNativeId: result.sourceNativeId,
-            adoptedNativeId: result.adoptedNativeId,
             projectedMessages: result.projectedMessages,
             steps: result.steps,
           },

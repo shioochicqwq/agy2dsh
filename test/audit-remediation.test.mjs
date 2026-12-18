@@ -17,8 +17,7 @@ import { importConversation } from '../src/acp/conversation-store.mjs'
 import { prepareHistory } from '../src/acp/native-history.mjs'
 import { fields, one } from '../src/acp/protobuf.mjs'
 import { MCP_INLINE_TEXT_BYTES, transcriptDigest } from '../src/acp/reconcile.mjs'
-import { agyPlatformKey } from '../src/acp/agy-binary.mjs'
-import { BUILDS, prepareRuntime } from '../src/acp/compatible-runtime.mjs'
+import { AGY_MANIFEST_BASE_URL, agyPlatformKey, resolveAgyRuntime } from '../src/acp/agy-binary.mjs'
 import {
   stripHarnessDevContext,
   stripHarnessDevContextFromBlocks,
@@ -350,10 +349,12 @@ test('AgyBridgeHost delivers parallel tool calls in one batch and routes multimo
   const f = fixture(t)
   const promptsSent = []
   const importedConversationIds = []
+  const cacheLogs = []
   let cancelCount = 0
 
   const host = new AgyBridgeHost({
     geminiDir: f.cwd,
+    onCacheLog: (entry) => cacheLogs.push(entry),
     startTransport: async ({ onCall, onUpdate }) => {
       const exit = Promise.withResolvers()
       let activeTurnResolve = null
@@ -437,6 +438,8 @@ test('AgyBridgeHost delivers parallel tool calls in one batch and routes multimo
   assert.equal(s2.at(-1).reason.kind, 'stop')
   assert.equal(s2.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'ALL_THREE_RECEIVED')
   assert.equal(importedConversationIds.length, 1, 'should rebuild via SQLite import')
+  assert.ok(cacheLogs.some((entry) => entry.event === 'rebuild' && entry.reason === 'multimodal_tool'),
+    JSON.stringify(cacheLogs))
   assert.equal(cancelCount, 1, 'cancels old parked turn once for unified rebuild')
   assert.ok(!promptsSent.some(p => p.text.includes('<tool_result')), 'must NEVER inject multimodal tool result into <USER_REQUEST>')
 
@@ -702,7 +705,7 @@ test('sweepOwnedOrphanConversations reclaims only provably owned unreferenced ag
   mkdirSync(taskDir, { recursive: true })
   writeFileSync(join(taskDir, 'job.json'), JSON.stringify({ status: 'running' }))
 
-  // 5. Imported-receipt orphan (empty agent, but .checkpoints has agy-1.5.28/steps-2) -> MUST be collected
+  // 5. Imported-receipt orphan (empty agent, but .checkpoints has an import receipt) -> MUST be collected
   const seedForImport = f.seed()
   const history = await prepareHistory([user('hello')])
   const imported = importConversation({ geminiDir: f.cwd, cwd: f.cwd, binding: { provider: AGY_PROVIDER_ID } }, history, seedForImport)
@@ -881,43 +884,48 @@ test('pure Provider never hijacks third-party compactor model selection even if 
   assert.deepEqual(seen.at(-1), { provider: 'magpie', model: 'gpt-x', reasoningEffort: 'medium' })
 })
 
-test('prepareRuntime downloads AGY 1.5.28 on a bare machine with no pre-installed agy, while failing closed on an explicit missing executable', async (t) => {
+test('official agy resolution downloads the latest Google manifest release on a bare machine, while failing closed on an explicit missing executable', async (t) => {
+  const managedDir = join(fixture(t).cwd, 'managed-agy')
   const platform = await agyPlatformKey()
-  if (!BUILDS[platform]) return t.skip('requires a supported platform')
-  const dshHome = await mkdtemp(join(tmpdir(), 'agy-bare-'))
-  t.after(() => rmSync(dshHome, { recursive: true, force: true }))
 
   // 1. Explicit nonexistent executable fails closed with AGY_MISSING without calling fetch
   let fetched = 0
   await assert.rejects(
-    prepareRuntime({ dshHome, executable: '/nonexistent-explicit-agy', fetchImpl: async () => { fetched++; return new Response('x') } }),
+    resolveAgyRuntime({
+      managedDir,
+      executable: '/nonexistent-explicit-agy',
+      autoInstall: true,
+      env: { PATH: '' },
+      fetchImpl: async () => { fetched++; return new Response('x') },
+    }),
     { code: 'AGY_MISSING' },
   )
   assert.equal(fetched, 0)
 
-  // 2. Unset executable on bare machine (no PATH / no HOME agy) proceeds to download from Google
-  const origPath = process.env.PATH
-  const origAgyBin = process.env.AGY_BIN
-  const origHome = process.env.HOME
-  process.env.PATH = ''
-  delete process.env.AGY_BIN
-  process.env.HOME = dshHome
-  try {
-    let downloadUrl = null
-    await assert.rejects(
-      prepareRuntime({
-        dshHome,
-        intercept: false,
-        fetchImpl: async (url) => { downloadUrl = url; return new Response('corrupt-body') },
-      }),
-      { code: 'AGY_ARCHIVE_MISMATCH' },
-    )
-    assert.equal(downloadUrl, BUILDS[platform].url)
-  } finally {
-    process.env.PATH = origPath
-    if (origAgyBin !== undefined) process.env.AGY_BIN = origAgyBin
-    if (origHome !== undefined) process.env.HOME = origHome
-  }
+  // 2. Unset executable on a bare machine requests the official manifest and verifies SHA-512
+  let manifestUrl = null
+  await assert.rejects(
+    resolveAgyRuntime({
+      managedDir,
+      autoInstall: true,
+      env: { PATH: '' },
+      homeDir: join(fixture(t).cwd, 'empty-home'),
+      fetchImpl: async (url) => {
+        const request = String(url)
+        if (request.startsWith(AGY_MANIFEST_BASE_URL)) {
+          manifestUrl = request
+          return new Response(JSON.stringify({
+            version: '9.9.9',
+            url: 'https://storage.googleapis.com/antigravity/agy',
+            sha512: '0'.repeat(128),
+          }), { status: 200 })
+        }
+        return new Response('corrupt-body', { status: 200 })
+      },
+    }),
+    /SHA-512 verification/,
+  )
+  assert.ok(manifestUrl?.endsWith(`/${platform}.json`), manifestUrl ?? 'manifest URL missing')
 })
 
 // ── Follow-up #2: #lateBatch concurrent sibling never silently dropped on rebuild ──

@@ -40,9 +40,7 @@ import {
   readBinaryVersion,
   resolveAgyBinary,
   supportsNativePerToolMcpEagerness,
-  verifyNativeCheckpointBinary,
 } from './agy-binary.mjs'
-import { NATIVE_COMPACT_MAX_OVERRIDE } from './agy-pressure-hint.mjs'
 import { nodeRuntimeEnv } from '../node-runtime.mjs'
 import {
   beforeSessionCreation,
@@ -51,10 +49,11 @@ import {
   forkConversation,
   createImport,
   readConversationCheckpoint,
+  readConversationRows,
   verifyImport,
 } from './conversation-store.mjs'
 import { collectConversations, retainReplayHistory } from './conversation-lifetime.mjs'
-import { checkStepBudget, prepareHistory, supportsImport } from './native-history.mjs'
+import { checkStepBudget, prepareHistory, supportsImport, verifyWorkspace } from './native-history.mjs'
 import { readNativeBoundary } from './native-sources.mjs'
 import { estimateContent } from '../dsh-plugin/retention.mjs'
 import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from '../dsh-plugin/model-catalog.mjs'
@@ -124,6 +123,66 @@ const QUOTA_EXHAUSTED_RE = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reach
 const NOTICE_MARK_RE = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/
 const NOTICE_HEAD = 'API error (attempt '
 const NOTICE_ATTEMPT_RE = /^\d*$|^\d+\)(?::.*)?$/
+export const CACHE_DROP_MIN_PREVIOUS_TOKENS = 1
+export const CACHE_DROP_RATIO = 0.5
+const SQLITE_SCHEMA_INCOMPATIBLE = 'AGY_SQLITE_SCHEMA_INCOMPATIBLE'
+const SQLITE_PROTOBUF_INCOMPATIBLE = 'AGY_SQLITE_PROTOBUF_INCOMPATIBLE'
+const SQLITE_INCOMPATIBLE_CODES = new Set([SQLITE_SCHEMA_INCOMPATIBLE, SQLITE_PROTOBUF_INCOMPATIBLE])
+const SESSION_LOAD_REJECTED = 'AGY_SESSION_LOAD_REJECTED'
+
+function sqliteStageForCode(code) {
+  if (code === SQLITE_SCHEMA_INCOMPATIBLE) return 'schema'
+  if (code === SQLITE_PROTOBUF_INCOMPATIBLE) return 'protobuf'
+  return undefined
+}
+
+function stageFailure(error, { agyVersion = 'unknown', fallbackStage = 'session_load' } = {}) {
+  const code = error?.code
+  const stage = sqliteStageForCode(code) ?? error?.stage ?? fallbackStage
+  const version = agyVersion && agyVersion !== 'unknown'
+    ? agyVersion
+    : (error?.agyVersion ?? error?.details?.agyVersion ?? 'unknown')
+  if (code === SESSION_LOAD_REJECTED && error?.stage === 'session_load') return error
+  if (SQLITE_INCOMPATIBLE_CODES.has(code) && error?.stage === sqliteStageForCode(code) &&
+      typeof error?.details?.originalError === 'string' && error?.agyVersion === version) return error
+  const original = error?.message ?? String(error)
+  const outCode = SQLITE_INCOMPATIBLE_CODES.has(code) ? code
+    : stage === 'session_load' ? SESSION_LOAD_REJECTED
+      : (code ?? 'AGY_SQLITE_CHECK_FAILED')
+  const wrapped = new Error(
+    `AGY ${stage} failure (stage=${stage}, agy=${version}, code=${outCode}): ${original}`,
+    { cause: error },
+  )
+  return Object.assign(wrapped, {
+    code: outCode,
+    stage,
+    agyVersion: version,
+    details: {
+      ...(error?.details && typeof error.details === 'object' ? error.details : {}),
+      stage,
+      agyVersion: version,
+      ...(error?.field ? { field: error.field } : {}),
+      originalCode: code,
+      originalError: original,
+    },
+  })
+}
+
+function sessionLoadFailure(error, agyVersion = 'unknown') {
+  if (SQLITE_INCOMPATIBLE_CODES.has(error?.code)) return stageFailure(error, { agyVersion })
+  return stageFailure(error, { agyVersion, fallbackStage: 'session_load' })
+}
+
+function systemDiff(previous, next) {
+  if (typeof previous !== 'string' || typeof next !== 'string' || previous === next) return undefined
+  const limit = Math.min(previous.length, next.length)
+  let offset = 0
+  while (offset < limit && previous.charCodeAt(offset) === next.charCodeAt(offset)) offset++
+  return {
+    firstDiffOffset: offset,
+    firstDiffByteOffset: Buffer.byteLength(previous.slice(0, offset), 'utf8'),
+  }
+}
 
 function deferred() {
   let resolve
@@ -405,6 +464,9 @@ export function classifyDshFailure(error, { geminiDir } = {}) {
   const message = error instanceof Error ? error.message : String(error ?? 'Antigravity CLI error')
   const code = error?.dshCode || error?.code
   if (code === 'AGY_STEP_TOO_LARGE') return { code, message, details: error.details }
+  if (code === SQLITE_SCHEMA_INCOMPATIBLE || code === SQLITE_PROTOBUF_INCOMPATIBLE || code === SESSION_LOAD_REJECTED) {
+    return { code, message, ...(error.details ? { details: error.details } : {}) }
+  }
   if (code === 'AGY_PREFIX_TRIM' && message === code) {
     return { code, message: 'AGY refused to drop the start of this request. The original history was retained.' }
   }
@@ -462,6 +524,87 @@ export async function ensureBridgeAgentDefinition(geminiDir) {
 }
 
 /**
+ * Run one empty seed session through the official AGY worker and verify the
+ * SQLite schema contract + workspace protobuf before recording a new AGY
+ * version as compatible. The temporary seed store is always deleted.
+ */
+export async function selfCheckAgySqlite({
+  executable,
+  autoInstall = false,
+  geminiDir,
+  appDataDir = DEFAULT_APP_DATA_DIR,
+  agyVersion,
+  signal,
+  connect = openAgyAcp,
+  deleteStore = deleteConversation,
+  spawnChild,
+} = {}) {
+  signal?.throwIfAborted()
+  const bin = executable || await resolveAgyBinary({ autoInstall })
+  const version = typeof agyVersion === 'string' && agyVersion.trim()
+    ? agyVersion.trim()
+    : (readBinaryVersion(bin) || 'unknown')
+  const root = geminiDir || defaultGeminiDir()
+  await ensureBridgeAgentDefinition(root)
+  const seedCwd = await fs.mkdtemp(path.join(tmpdir(), 'agy2dsh-sqlite-check-'))
+  let conn
+  let sessionId
+  try {
+    const cwd = await fs.realpath(seedCwd)
+    conn = connect({
+      executable: bin,
+      cwd,
+      geminiDir: root,
+      ...(appDataDir && appDataDir !== DEFAULT_APP_DATA_DIR ? { appDataDir } : {}),
+      agent: BRIDGE_AGENT_NAME,
+      permissionPreset: 'danger-full-access',
+      ...(spawnChild ? { spawnChild } : {}),
+      onUpdate: () => {},
+    })
+    const hello = await conn.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { compaction: {} } },
+      clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
+    }, STARTUP_TIMEOUT_MS)
+    signal?.throwIfAborted()
+    if (!supportsImport(hello)) {
+      throw stageFailure(Object.assign(
+        new Error('AGY ACP server did not advertise SQLite session/load support'),
+        { code: SQLITE_SCHEMA_INCOMPATIBLE, agyVersion: version },
+      ), { agyVersion: version, fallbackStage: 'schema' })
+    }
+    const fresh = beforeSessionCreation({ geminiDir: root, appDataDir })
+    const created = await conn.request('session/new', { cwd, mcpServers: [] }, STARTUP_TIMEOUT_MS)
+    sessionId = created?.sessionId
+    if (!sessionId || !fresh(sessionId)) {
+      throw Object.assign(new Error('AGY SQLite self-check did not create a fresh empty seed session'), {
+        code: 'AGY_SQLITE_CHECK_FAILED',
+        stage: 'schema',
+        agyVersion: version,
+      })
+    }
+    try { await conn.request('session/close', { sessionId }, 10_000) } catch { /* cleanup below */ }
+    readConversationRows({ geminiDir: root, appDataDir, nativeId: sessionId, agyVersion: version }, db => {
+      verifyWorkspace(db, { cwd, agent: BRIDGE_AGENT_NAME, agyVersion: version })
+    })
+    return { version, path: bin, sessionId, cwd }
+  } catch (error) {
+    if (SQLITE_INCOMPATIBLE_CODES.has(error?.code)) {
+      throw stageFailure(error, { agyVersion: version, fallbackStage: sqliteStageForCode(error.code) ?? 'schema' })
+    }
+    throw error
+  } finally {
+    if (conn) {
+      try { await conn.shutdown?.() } catch {
+        try { conn.close?.() } catch { /* ignore */ }
+      }
+    }
+    if (sessionId) await deleteStore(root, sessionId, appDataDir).catch(() => {})
+    await fs.rm(seedCwd, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+/**
  * Default production ACP transport for `AgyBridgeHost`.
  *
  * Channel selection (`mcpChannelMode`):
@@ -487,8 +630,6 @@ export async function startDefaultBridgeTransport({
   progressiveDisclosure = 'native',
   mcpChannelMode = 'auto',
   turnTimeoutMs = 0,
-  nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
-  nativeCheckpointCopy,
   permissionPreset = 'danger-full-access',
   sandbox,
   nativeInvocationHooks = false,
@@ -497,10 +638,8 @@ export async function startDefaultBridgeTransport({
   onCall,
   onUpdate,
 }) {
-  const runtime = !nativeCheckpointCopy && prepareWorker ? await prepareWorker(signal) : undefined
-  const bin = nativeCheckpointCopy
-    ? await verifyNativeCheckpointBinary(nativeCheckpointCopy, { executable, signal })
-    : runtime?.path ?? await resolveAgyBinary({ executable, autoInstall })
+  const runtime = prepareWorker ? await prepareWorker(signal) : undefined
+  const bin = runtime?.path ?? await resolveAgyBinary({ executable, autoInstall })
   signal?.throwIfAborted()
   const effectiveGeminiDir = geminiDir || defaultGeminiDir()
   await ensureBridgeAgentDefinition(effectiveGeminiDir)
@@ -521,7 +660,7 @@ export async function startDefaultBridgeTransport({
   const initialLazy = progressiveDisclosure === 'native' && Array.isArray(lazyTools) ? lazyTools : []
   const hasAnyTools = initialEager.length > 0 || initialLazy.length > 0
 
-  const agyVersion = mcpChannelMode === 'auto' ? readBinaryVersion(bin, { disableAutoUpdate: true }) : null
+  const agyVersion = readBinaryVersion(bin)
   const resolvedChannelMode =
     mcpChannelMode === 'unified'
       ? 'unified'
@@ -606,7 +745,7 @@ export async function startDefaultBridgeTransport({
   try {
     conn = openAgyAcp({
       executable: bin,
-      guardPrefix: Boolean(nativeCheckpointCopy || runtime?.interceptNativeAutoCheckpoint),
+      guardPrefix: true,
       cwd,
       geminiDir: hooks?.geminiDir || effectiveGeminiDir,
       ...(appDataDir && appDataDir !== DEFAULT_APP_DATA_DIR ? { appDataDir } : {}),
@@ -618,11 +757,7 @@ export async function startDefaultBridgeTransport({
       permissionPreset: effectivePermissionPreset,
       ...(useSandbox ? { sandbox } : {}),
       ideMcpPort: eagerBridge ? eagerBridge.port : undefined,
-      extraEnv: {
-        AGY_CLI_DISABLE_AUTO_UPDATE: '1',
-        ...(nativeAutoCompactOverride ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: nativeAutoCompactOverride } : {}),
-        ...(hooks?.path ? { AGY2DSH_INVOCATION: hooks.path } : {}),
-      },
+      ...(hooks?.path ? { extraEnv: { AGY2DSH_INVOCATION: hooks.path } } : {}),
       onUpdate: (params) => onUpdate({ sessionId: params?.sessionId, update: params?.update }),
       onRequest: (msg) => {
         if (msg.method !== 'session/request_permission') return false
@@ -708,7 +843,8 @@ export async function startDefaultBridgeTransport({
   const exited = conn.finished.then((r) => r?.code ?? 0)
   return {
     connection,
-    requireImport: Boolean(prepareWorker || nativeCheckpointCopy),
+    requireImport: Boolean(prepareWorker),
+    agyVersion,
     exited,
     close,
     pid: conn.pid,
@@ -726,10 +862,11 @@ export async function startDefaultBridgeTransport({
  * Helper mapping sequential ACP chunks into DSH `StreamChunk` blocks.
  */
 class DshStepEmitter {
-  constructor(queue, { provider, model }) {
+  constructor(queue, { provider, model, onUsage }) {
     this.queue = queue
     this.provider = provider
     this.model = model
+    this.onUsage = onUsage
     this.blocks = []
     this.textIndex = undefined
     this.reasoningIndex = undefined
@@ -840,6 +977,7 @@ class DshStepEmitter {
       ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
       ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
     }
+    this.onUsage?.(this.usageData)
   }
 
   assembledMessage(replayEnvelope) {
@@ -939,6 +1077,8 @@ export class AgyBridgeHost {
   #processStarts = 0
   #listChangedRefreshes = 0
   #checkpointFailures = new Set()
+  #lastCacheReadTokens
+  #turnAttribution
 
   constructor({
     geminiDir,
@@ -948,9 +1088,6 @@ export class AgyBridgeHost {
     progressiveDisclosure = 'native',
     mcpChannelMode = 'auto',
     turnTimeoutMs = 0,
-    nativeAutoCompactOverride = NATIVE_COMPACT_MAX_OVERRIDE,
-    nativeCheckpointCopy,
-    interceptNativeAutoCheckpoint = false,
     permissionPreset = 'danger-full-access',
     sandbox,
     nativeInvocationHooks = false,
@@ -960,6 +1097,7 @@ export class AgyBridgeHost {
     resolveLocalMaxContextTokens,
     onNativeCheckpoint,
     onWarn,
+    onCacheLog,
     stateStore,
     onCheckpointError,
     spillDir,
@@ -986,9 +1124,6 @@ export class AgyBridgeHost {
       progressiveDisclosure: progressiveDisclosure === 'fallback' ? 'fallback' : 'native',
       mcpChannelMode: ['auto', 'unified', 'dual'].includes(mcpChannelMode) ? mcpChannelMode : 'auto',
       turnTimeoutMs: Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : 0,
-      nativeAutoCompactOverride: typeof nativeAutoCompactOverride === 'string' ? nativeAutoCompactOverride : NATIVE_COMPACT_MAX_OVERRIDE,
-      nativeCheckpointCopy,
-      interceptNativeAutoCheckpoint: interceptNativeAutoCheckpoint === true,
       permissionPreset,
       sandbox,
       nativeInvocationHooks: nativeInvocationHooks === true,
@@ -999,6 +1134,7 @@ export class AgyBridgeHost {
       resolveLocalMaxContextTokens: typeof resolveLocalMaxContextTokens === 'function' ? resolveLocalMaxContextTokens : undefined,
       onNativeCheckpoint: typeof onNativeCheckpoint === 'function' ? onNativeCheckpoint : undefined,
       onWarn: typeof onWarn === 'function' ? onWarn : undefined,
+      onCacheLog: typeof onCacheLog === 'function' ? onCacheLog : undefined,
       onCheckpointError: typeof onCheckpointError === 'function' ? onCheckpointError : undefined,
       spillDir: typeof spillDir === 'string' && spillDir.trim() ? spillDir.trim() : undefined,
       startTransport: startTransport ?? startDefaultBridgeTransport,
@@ -1061,12 +1197,50 @@ export class AgyBridgeHost {
     return this.#spillDir
   }
 
-  #isGuarded() {
-    return Boolean(
-      this.#options.nativeCheckpointCopy ||
-      this.#options.interceptNativeAutoCheckpoint ||
-      this.#process?.guardPrefix,
-    )
+  #agyVersion() {
+    return this.#process?.agyVersion ?? this.#process?.agentInfo?.version ?? 'unknown'
+  }
+
+  #logCacheAttribution(event, detail = {}) {
+    const payload = {
+      event,
+      ...detail,
+      agyVersion: this.#agyVersion(),
+    }
+    try { this.#options.onCacheLog?.(payload) } catch { /* diagnostics must not break a turn */ }
+    try {
+      this.#options.onWarn?.(`agy2dsh cache: ${JSON.stringify(payload)}`)
+    } catch { /* diagnostics must not break a turn */ }
+    return payload
+  }
+
+  #observeCacheUsage(usage) {
+    const current = Number.isFinite(usage?.cacheReadTokens) && usage.cacheReadTokens > 0
+      ? usage.cacheReadTokens
+      : 0
+    const previous = this.#lastCacheReadTokens
+    if (previous !== undefined && previous >= CACHE_DROP_MIN_PREVIOUS_TOKENS &&
+        current <= previous * CACHE_DROP_RATIO) {
+      const attribution = this.#turnAttribution ?? {}
+      this.#logCacheAttribution('cache_drop', {
+        reason: attribution.reason ?? 'cache_prefix_changed',
+        ...(attribution.firstDiffOffset !== undefined ? { firstDiffOffset: attribution.firstDiffOffset } : {}),
+        ...(attribution.firstDiffByteOffset !== undefined ? { firstDiffByteOffset: attribution.firstDiffByteOffset } : {}),
+        ...(attribution.planKind ? { planKind: attribution.planKind } : {}),
+        previousCacheReadTokens: previous,
+        cacheReadTokens: current,
+        dropTokens: previous - current,
+        dropRatio: Number(((previous - current) / previous).toFixed(4)),
+        ...(this.#conversation?.id ? { conversationId: this.#conversation.id } : {}),
+      })
+    }
+    this.#lastCacheReadTokens = current
+  }
+
+  #reportStageFailure(error, phase = 'turn') {
+    try {
+      this.#options.onWarn?.(`agy2dsh: ${error?.message ?? error} (phase=${phase})`)
+    } catch { /* diagnostics must not break a turn */ }
   }
 
   #resolveLocalMax(modelId) {
@@ -1164,7 +1338,11 @@ export class AgyBridgeHost {
   #inspectBoundary(conversationId, modelId) {
     if (!conversationId || typeof this.#options.readBoundary !== 'function') return undefined
     try {
-      const boundary = this.#options.readBoundary({ ...this.#profile(), nativeId: conversationId })
+      const boundary = this.#options.readBoundary({
+        ...this.#profile(),
+        nativeId: conversationId,
+        agyVersion: this.#agyVersion(),
+      })
       if (Number.isSafeInteger(boundary?.maxContextTokens) && boundary.maxContextTokens > 0) {
         this.#localMaxContextTokens = boundary.maxContextTokens
         const targetModel = modelId ?? this.#conversation?.model
@@ -1174,7 +1352,12 @@ export class AgyBridgeHost {
         } catch { /* ignore observer errors */ }
       }
       return boundary
-    } catch {
+    } catch (error) {
+      if (SQLITE_INCOMPATIBLE_CODES.has(error?.code)) {
+        const staged = stageFailure(error, { agyVersion: this.#agyVersion() })
+        this.#reportStageFailure(staged, 'read_boundary')
+        throw staged
+      }
       return undefined
     }
   }
@@ -1235,6 +1418,7 @@ export class AgyBridgeHost {
     const emitter = new DshStepEmitter(queue, {
       provider: options.provider,
       model: options.model,
+      onUsage: (usage) => this.#observeCacheUsage(usage),
     })
     void this.#runStep(options, { cwd, resolveImage: resolveImage ?? this.#options.resolveImage, handoff }, emitter).catch(
       (err) => {
@@ -1317,8 +1501,9 @@ export class AgyBridgeHost {
       const agy = this.#process
       let processMoves = !agy || agy.cwd !== cwd
       let toolsRefreshedInPlace = false
+      const toolsChanged = Boolean(agy && agy.toolsKey !== toolsKey)
 
-      if (!processMoves && agy.toolsKey !== toolsKey) {
+      if (!processMoves && toolsChanged) {
         const eagerChanged = agy.eagerKey !== eagerKey
         const lazyChanged = agy.lazyKey !== lazyKey
         const canInPlace =
@@ -1358,6 +1543,8 @@ export class AgyBridgeHost {
 
       let effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
       let systemKey = effectiveSystem
+      let systemChange = systemDiff(this.#conversation?.systemKey, systemKey)
+      const previousConversationId = this.#conversation?.id
 
       // Dynamically observe local serializer budget from SQLite (never hardcode 256K/512K).
       const liveBoundary = this.#conversation?.id
@@ -1368,7 +1555,26 @@ export class AgyBridgeHost {
         this.#conversation.acceptedCheckpoint = step.saved.bridgeAcceptedCheckpoint
       }
 
-      let plan = selection?.plan ?? (this.#contextDirty ? { kind: 'fresh', replay: messages } : planTurn(messages, this.#ledger))
+      let planReason
+      let plan
+      if (selection) {
+        plan = selection.plan
+        planReason = 'compaction'
+      } else if (this.#contextDirty) {
+        plan = { kind: 'fresh', replay: messages }
+        planReason = 'compaction'
+      } else {
+        plan = planTurn(messages, this.#ledger)
+        if (plan.kind === 'restore') planReason = 'fork'
+        else if (plan.kind === 'fresh') {
+          if (!this.#process) planReason = 'process_restart'
+          else if (!this.#conversation) planReason = 'process_restart'
+          else if (processMoves) planReason = toolsChanged ? 'tools_changed' : 'process_restart'
+          else if (systemChange) planReason = 'system_changed'
+          else if (toolsChanged || toolsRefreshedInPlace) planReason = 'tools_changed'
+          else planReason = 'compaction'
+        }
+      }
       const resumeToolResults = (p) =>
         p?.kind === 'resume' ? (Array.isArray(p.toolResults) ? p.toolResults : (p.toolResult ? [p.toolResult] : [])) : []
       const parkedTurnMoves =
@@ -1390,7 +1596,12 @@ export class AgyBridgeHost {
         plan.kind === 'resume' &&
         (!this.#conversation || parkedTurnMoves || !pendingMatches)
       ) {
+        planReason = !this.#conversation ? 'process_restart'
+          : systemChange ? 'system_changed'
+            : toolsChanged || toolsRefreshedInPlace ? 'tools_changed'
+              : 'process_restart'
         plan = planTurn(messages, undefined)
+        if (plan.kind === 'restore') planReason = 'fork'
       }
 
       if (!selection && plan.kind === 'resume' && liveBoundary?.classification === 'checkpoint' &&
@@ -1414,7 +1625,7 @@ export class AgyBridgeHost {
       }
 
       const rawLocalMax = !selection ? this.#resolveLocalMax(options.model) : undefined
-      const localBudget = !selection ? applyOriginalHeadroom(rawLocalMax, this.#isGuarded()) : undefined
+      const localBudget = !selection ? applyOriginalHeadroom(rawLocalMax) : undefined
       if (!selection && Number.isSafeInteger(localBudget) && localBudget > 0) {
         const overheadTokens = liveBoundary?.overheadTokens ??
           Math.ceil(((liveBoundary?.systemBytes ?? Buffer.byteLength(effectiveSystem, 'utf8')) + (liveBoundary?.toolBytes ?? 0)) / 4)
@@ -1424,6 +1635,7 @@ export class AgyBridgeHost {
           if (liveBoundary.classification === 'unexpected' || liveUsed + deltaTokens >= localBudget) {
             if (!(resumeToolResults(plan).length > 0 && this.#pending?.state === 'parked' && this.#lateBatch.length > 0)) {
               plan = { kind: 'fresh', replay: messages }
+              planReason = 'input_overflow'
             } else {
               this.#deferredRebuild = true
             }
@@ -1456,6 +1668,9 @@ export class AgyBridgeHost {
           resultBlocksById = new Map()
           spilledDeliveryById = new Map()
           let anyNeedsSqlite = this.#deferredRebuild
+          let prepareReason = anyNeedsSqlite
+            ? (isDetachedResume ? 'detached_overflow' : 'input_overflow')
+            : undefined
           for (const result of results) {
             const callId = String(result.toolCallId ?? result.source?.callId ?? '')
             const blocks = await this.#setup(toAcpContentBlocks(result.content, resolveImage))
@@ -1465,10 +1680,11 @@ export class AgyBridgeHost {
             if (hasImages) {
               // Multimodal image tool results stay on SQLite history import.
               anyNeedsSqlite = true
+              prepareReason ??= 'multimodal_tool'
               continue
             }
             const joinedBytes = joinedMcpTextBytes(blocks)
-            if (joinedBytes > MCP_INLINE_TEXT_BYTES && !isDetachedResume) {
+            if (joinedBytes > MCP_INLINE_TEXT_BYTES) {
               // Oversized text-only results (>10 KiB verified AGY ceiling) spill
               // to a DSH-readable private temp file and return a <=10 KiB inline
               // head preview + read/grep locator on the HOT ACP session (0 rebuild!).
@@ -1478,6 +1694,7 @@ export class AgyBridgeHost {
               } catch (err) {
                 this.#options.onWarn?.(`agy2dsh: failed to spill large tool result (${err?.message ?? err}); falling back to SQLite history rebuild`)
                 anyNeedsSqlite = true
+                prepareReason ??= isDetachedResume ? 'detached_overflow' : 'input_overflow'
               }
             }
           }
@@ -1491,12 +1708,17 @@ export class AgyBridgeHost {
             for (const result of results) {
               const callId = String(result.toolCallId ?? result.source?.callId ?? '')
               if (deliveredIds?.has(callId)) continue
-              late.push(...(await lateToolResultPrompt(result, { allMessages: messages, resultBlocks: resultBlocksById.get(callId) })))
+              const spilled = spilledDeliveryById.get(callId)
+              late.push(...(await lateToolResultPrompt(result, {
+                allMessages: messages,
+                resultBlocks: spilled?.mcp?.content ?? resultBlocksById.get(callId),
+              })))
             }
           }
           const prompts = tail.map(item => item.prompt)
-          const needsRebuild = anyNeedsSqlite || plan.input.length > 1 ||
-            Boolean(tail[0]?.promptParts) || Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget
+          const hasPromptParts = tail.some(item => Boolean(item?.promptParts))
+          const promptOverflow = Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget
+          const needsRebuild = anyNeedsSqlite || hasPromptParts || promptOverflow
           if (needsRebuild) {
             if (results.length > 0 && this.#pending?.state === 'parked' && this.#lateBatch.length > 0) {
               // Never silently drop late concurrent sibling tool calls on rebuild:
@@ -1507,6 +1729,11 @@ export class AgyBridgeHost {
             } else {
               this.#deferredRebuild = false
               plan = { kind: 'fresh', replay: messages }
+              planReason = anyNeedsSqlite
+                ? (prepareReason ?? 'multimodal_tool')
+                : hasPromptParts || promptOverflow
+                  ? (isDetachedResume && !hasPromptParts ? 'detached_overflow' : 'input_overflow')
+                  : 'input_overflow'
             }
           } else resumedInput = prompts
         }
@@ -1533,6 +1760,7 @@ export class AgyBridgeHost {
         // cannot be resumed by sending that suffix as a new user message.
         if (plan.kind === 'restore' && (plan.replay.length !== 1 || !isInputMessage(plan.replay[0]))) {
           plan = { kind: 'fresh', replay: messages }
+          planReason = 'fork'
         }
         // A custom summarizer may put its instructions in the system and
         // select through a final assistant or tool message. Keep that message
@@ -1550,6 +1778,7 @@ export class AgyBridgeHost {
           // A checkpoint fork is a completed conversation. Never append an
           // ungenerated prefix to it. Rebuild from the authoritative surface.
           plan = { kind: 'fresh', replay: messages }
+          planReason = 'input_overflow'
           split = projectionBoundary(messages)
         }
         if (split.history.length || projection.promptParts) {
@@ -1586,6 +1815,7 @@ export class AgyBridgeHost {
         await this.#startProcess({ eagerTools, lazyTools, allTools, eagerKey, lazyKey, toolsKey }, cwd, step)
         effectiveSystem = buildEffectiveSystem(this.#process?.lazyServerName ?? LAZY_MCP_SERVER_NAME)
         systemKey = effectiveSystem
+        systemChange = systemDiff(this.#conversation?.systemKey, systemKey)
       }
       if (!previousProcess || previousProcess.canImport !== this.#process.canImport) {
         history = undefined
@@ -1611,9 +1841,16 @@ export class AgyBridgeHost {
             plan.checkpoint,
             plan.digest,
             this.#appDataDir,
-            ...(this.#process.canImport ? [{ cwd, agent: BRIDGE_AGENT_NAME }] : []),
+            ...(this.#process.canImport
+              ? [{ cwd, agent: BRIDGE_AGENT_NAME, agyVersion: this.#agyVersion() }]
+              : []),
           )
-        } catch {
+        } catch (error) {
+          if (SQLITE_INCOMPATIBLE_CODES.has(error?.code)) {
+            const staged = stageFailure(error, { agyVersion: this.#agyVersion() })
+            this.#reportStageFailure(staged, 'fork')
+            throw staged
+          }
           /* checkpoint unavailable or stale; fall back to clean transcript replay */
         } finally { release?.() }
         if (forkId && forkId !== plan.conversationId) {
@@ -1621,6 +1858,7 @@ export class AgyBridgeHost {
           loadId = forkId
         } else {
           plan = { kind: 'fresh', replay: [...messages] }
+          planReason = 'fork'
           await prepare()
         }
       }
@@ -1630,36 +1868,80 @@ export class AgyBridgeHost {
           await this.#setup(this.#loadConversation(loadId, effectiveSystem, systemKey, cwd))
         } catch (err) {
           if (step.controller.signal.aborted) throw err
+          if (SQLITE_INCOMPATIBLE_CODES.has(err?.code)) {
+            const staged = stageFailure(err, { agyVersion: this.#agyVersion() })
+            this.#reportStageFailure(staged, 'session_load')
+            throw staged
+          }
+          const followsImport = step.saved?.bridgeImport?.conversationId === loadId ||
+            (this.#conversation?.imported === true && this.#conversation?.id === loadId)
+          if (followsImport) {
+            const staged = sessionLoadFailure(err, this.#agyVersion())
+            this.#reportStageFailure(staged, 'session_load')
+            throw staged
+          }
+          this.#reportStageFailure(sessionLoadFailure(err, this.#agyVersion()), 'session_load_fallback')
           this.#stopProcess()
           await this.#startProcess({ eagerTools, lazyTools, allTools, eagerKey, lazyKey, toolsKey }, cwd, step)
           effectiveSystem = buildEffectiveSystem(this.#process.lazyServerName ?? LAZY_MCP_SERVER_NAME)
           systemKey = effectiveSystem
           plan = { kind: 'fresh', replay: [...messages] }
+          planReason = systemChange ? 'system_changed' : 'process_restart'
           await prepare()
         }
       }
 
       if (plan.kind === 'fresh' && history) {
         const context = { geminiDir: this.#geminiDir, appDataDir: this.#appDataDir, cwd,
+          agyVersion: this.#agyVersion(),
           binding: { provider: options.provider, model: options.model, effort: options.reasoningEffort, systemKey, toolsKey } }
         const saved = !this.#contextDirty && step.saved?.bridgeImport
         let receipt
         if (saved?.digest === history.digest) {
-          try { receipt = verifyImport(context, saved, history.digest, history.projectionDigest) } catch { /* reproject from DSH */ }
+          try {
+            receipt = verifyImport(context, saved, history.digest, history.projectionDigest)
+          } catch (error) {
+            if (SQLITE_INCOMPATIBLE_CODES.has(error?.code)) {
+              const staged = stageFailure(error, { agyVersion: this.#agyVersion() })
+              this.#reportStageFailure(staged, 'verify_import')
+              throw staged
+            }
+            /* reproject from DSH */
+          }
         }
         const agy = this.#requireProcess()
         const meta = systemMeta(effectiveSystem)
-        receipt ??= await this.#setup(createImport({ ...context, agent: BRIDGE_AGENT_NAME }, history, {
-          create: () => agy.connection.newSession({ cwd, mcpServers: agy.sessionMcpServers, ...(meta ? { _meta: meta } : {}) }),
-          close: sessionId => agy.connection.closeSession({ sessionId }), currentId: this.#conversation?.id, signal: step.controller.signal,
-          track: this.#options.stateStore?.lease ? id => this.#trackConversation(id, true, agy) : undefined,
-          release: this.#options.stateStore?.lease ? id => this.#releaseConversation(agy, id) : undefined,
-        }))
+        if (!receipt) {
+          try {
+            receipt = await this.#setup(createImport({ ...context, agent: BRIDGE_AGENT_NAME }, history, {
+              create: () => agy.connection.newSession({ cwd, mcpServers: agy.sessionMcpServers, ...(meta ? { _meta: meta } : {}) }),
+              close: sessionId => agy.connection.closeSession({ sessionId }), currentId: this.#conversation?.id, signal: step.controller.signal,
+              track: this.#options.stateStore?.lease ? id => this.#trackConversation(id, true, agy) : undefined,
+              release: this.#options.stateStore?.lease ? id => this.#releaseConversation(agy, id) : undefined,
+            }))
+          } catch (error) {
+            if (SQLITE_INCOMPATIBLE_CODES.has(error?.code)) {
+              const staged = stageFailure(error, { agyVersion: this.#agyVersion() })
+              this.#reportStageFailure(staged, 'import')
+              throw staged
+            }
+            throw error
+          }
+        }
         const id = receipt.conversationId
         this.#trackConversation(id, id !== saved?.conversationId, agy)
         const previous = this.#conversation
         try {
-          const candidate = await this.#setup(this.#loadConversation(id, effectiveSystem, systemKey, cwd, true))
+          let candidate
+          try {
+            candidate = await this.#setup(this.#loadConversation(id, effectiveSystem, systemKey, cwd, true))
+          } catch (error) {
+            const staged = SQLITE_INCOMPATIBLE_CODES.has(error?.code)
+              ? stageFailure(error, { agyVersion: this.#agyVersion() })
+              : sessionLoadFailure(error, this.#agyVersion())
+            this.#reportStageFailure(staged, 'import_load')
+            throw staged
+          }
           await this.#setup(this.#configure(options.model, options.reasoningEffort, candidate))
           step.controller.signal.throwIfAborted()
           // A restart can reuse only the exact zero-generation fingerprint.
@@ -1669,10 +1951,14 @@ export class AgyBridgeHost {
           const prevUsed = this.#contextTokens
           const estimated = estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
           candidate.rebuilt = true
+          candidate.imported = true
           candidate.estimatedContextTokens = Math.max(estimated, prevUsed > 0 ? prevUsed : 0)
           this.#conversation = candidate
           this.#contextTokens = 0
           this.#deferredRebuild = false
+          if (this.#agyVersion() !== 'unknown') {
+            try { this.#options.stateStore?.setVerifiedAgyVersion?.(this.#agyVersion()) } catch { /* best-effort */ }
+          }
         } catch (error) {
           this.#conversation = previous
           try {
@@ -1731,6 +2017,43 @@ export class AgyBridgeHost {
         await this.#setup(this.#configure(options.model, options.reasoningEffort))
       }
       step.controller.signal.throwIfAborted()
+      const toConversationId = this.#conversation?.id
+      const diff = systemChange ?? {}
+      if (plan.kind !== 'resume') {
+        const reason = planReason ?? (plan.kind === 'restore' ? 'fork' : systemChange ? 'system_changed' : 'process_restart')
+        const attribution = {
+          reason,
+          planKind: plan.kind,
+          ...(previousConversationId ? { fromConversationId: previousConversationId } : {}),
+          ...(toConversationId ? { toConversationId } : {}),
+          ...diff,
+        }
+        this.#turnAttribution = attribution
+        this.#logCacheAttribution('rebuild', attribution)
+      } else if (loadId) {
+        const reason = systemChange ? 'system_changed'
+          : toolsChanged || toolsRefreshedInPlace ? 'tools_changed'
+            : 'process_restart'
+        const attribution = {
+          reason,
+          planKind: 'resume',
+          ...(previousConversationId ? { fromConversationId: previousConversationId } : {}),
+          ...(toConversationId ? { toConversationId } : {}),
+          ...diff,
+        }
+        this.#turnAttribution = attribution
+        this.#logCacheAttribution('reopen', attribution)
+      } else if (systemChange || toolsChanged || toolsRefreshedInPlace) {
+        this.#turnAttribution = {
+          reason: systemChange ? 'system_changed' : 'tools_changed',
+          planKind: 'resume',
+          ...(previousConversationId ? { fromConversationId: previousConversationId } : {}),
+          ...(toConversationId ? { toConversationId } : {}),
+          ...diff,
+        }
+      } else {
+        this.#turnAttribution = undefined
+      }
 
       if (plan.kind === 'resume') {
         const pending = this.#pending
@@ -1770,8 +2093,16 @@ export class AgyBridgeHost {
           ? await Promise.race([
               Promise.all(effectiveResults.map(async (result) => {
                 const callId = String(result.toolCallId ?? result.source?.callId ?? '')
-                if (!detached && spilledDeliveryById?.has(callId)) {
-                  return { callId, payload: spilledDeliveryById.get(callId) }
+                const spilled = spilledDeliveryById?.get(callId)
+                if (spilled) {
+                  if (!detached) return { callId, payload: spilled }
+                  return {
+                    callId,
+                    payload: await lateToolResultPrompt(result, {
+                      allMessages: messages,
+                      resultBlocks: spilled.mcp.content,
+                    }),
+                  }
                 }
                 const resultOptions = { allMessages: messages, resolveImage, resultBlocks: resultBlocksById?.get(callId) }
                 const payload = detached
@@ -1997,8 +2328,6 @@ export class AgyBridgeHost {
       progressiveDisclosure: this.#options.progressiveDisclosure,
       mcpChannelMode: this.#options.mcpChannelMode,
       turnTimeoutMs: this.#options.turnTimeoutMs,
-      nativeAutoCompactOverride: this.#options.nativeAutoCompactOverride,
-      nativeCheckpointCopy: this.#options.nativeCheckpointCopy,
       permissionPreset: this.#options.permissionPreset,
       sandbox: this.#options.sandbox,
       nativeInvocationHooks: this.#options.nativeInvocationHooks,
@@ -2047,6 +2376,9 @@ export class AgyBridgeHost {
       lazyKey,
       tools: new Map(allTools.map((t) => [t.name, t])),
       cwd,
+      agyVersion: typeof transport.agyVersion === 'string' && transport.agyVersion
+        ? transport.agyVersion
+        : 'unknown',
     }
     this.#process = agy
     this.#processStarts += 1
@@ -2072,10 +2404,14 @@ export class AgyBridgeHost {
         clientInfo: { name: 'agy2dsh', version: AGY2DSH_VERSION },
       }),
     )
+    agy.agentInfo = hello?.agentInfo
+    if (typeof hello?.agentInfo?.version === 'string' && hello.agentInfo.version) {
+      agy.agyVersion = agy.agyVersion !== 'unknown' ? agy.agyVersion : hello.agentInfo.version
+    }
     agy.canImport = supportsImport(hello)
     if (transport.requireImport && !agy.canImport) {
       this.#stopProcess()
-      throw new Error('AGY worker did not confirm 1.5.28 SQLite history and session/load support')
+      throw new Error('AGY worker did not confirm SQLite history and session/load support')
     }
   }
 
@@ -2400,8 +2736,19 @@ export class AgyBridgeHost {
   #recordCheckpoint(conversationId, digest, step) {
     if (this.#conversation?.nativeCompacted === true || step?.summaryOnly) return undefined
     try {
-      return this.#options.readCheckpoint(this.#geminiDir, conversationId, digest, this.#appDataDir) ?? undefined
+      return this.#options.readCheckpoint(
+        this.#geminiDir,
+        conversationId,
+        digest,
+        this.#appDataDir,
+        this.#agyVersion(),
+      ) ?? undefined
     } catch (error) {
+      if (SQLITE_INCOMPATIBLE_CODES.has(error?.code)) {
+        const staged = stageFailure(error, { agyVersion: this.#agyVersion() })
+        this.#reportStageFailure(staged, 'checkpoint')
+        throw staged
+      }
       this.#reportCheckpointError(error, conversationId)
       return undefined
     }

@@ -249,7 +249,7 @@ test('Host login, config changes and AGY call diagnostics are independent of cac
   const handler = createHostActionHandler(() => config, {
     policy: hostActionPolicy({ AGY2DSH_WEB_ACTION_ORIGIN: origin, AGY2DSH_WEB_ACTIONS: 'login' }),
     inspectBinary: async () => ({ found: true, path: 'sensitive' }),
-    runtimeStatus: () => ({ state: 'ready' }), catalogStatus: root.catalogStatus, refreshModels: root.refreshModels,
+    sqliteStatus: () => ({ state: 'verified', agyVersion: '1.5.31' }), catalogStatus: root.catalogStatus, refreshModels: root.refreshModels,
     inspectAuth: async () => ({ status: 'authenticated', email: 'sensitive' }), interactive: () => true, login: async () => {},
   })
   const action = async action => (await handler(new Request(origin, { method: 'POST', body: JSON.stringify({ action }),
@@ -257,7 +257,7 @@ test('Host login, config changes and AGY call diagnostics are independent of cac
   const status = await action('status')
   assert.doesNotMatch(JSON.stringify(status), /sensitive/)
   assert.equal(status.auth, 'authenticated')
-  assert.equal(status.runtime.state, 'ready')
+  assert.equal(status.sqlite.state, 'verified')
   assert.equal(status.catalog.source, 'live')
   assert.equal(status.catalog.lastCall, 'quota')
   assert.equal(probes, 1)

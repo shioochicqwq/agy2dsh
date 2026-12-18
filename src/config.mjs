@@ -12,10 +12,6 @@
  * safely ignored during normalization so existing configs upgrade cleanly.
  */
 import { isValidPermissionPreset } from './acp/agy-sandbox.mjs'
-import {
-  NATIVE_COMPACT_MAX_OVERRIDE,
-  isValidAutoCompactOverride,
-} from './acp/agy-pressure-hint.mjs'
 import { DSH_PINNED_VERSION, DSH_SUPPORTED_RANGE, isSupportedDshVersion } from './version.mjs'
 
 export { DSH_PINNED_VERSION, DSH_SUPPORTED_RANGE, isSupportedDshVersion }
@@ -65,11 +61,6 @@ export const DEFAULT_CONFIG = Object.freeze({
     }),
   }),
   compactor: Object.freeze({
-    // A hint consumed by AGY where supported; not a proven ACP disabler.
-    nativeAutoCompactOverride: NATIVE_COMPACT_MAX_OVERRIDE,
-    // Default to low-risk original AGY binary (zero binary patch); opt in to
-    // `true` for the optional `dsh-guarded` hard-block copy.
-    interceptNativeAutoCheckpoint: false,
     nativeCheckpointPolicy: 'ask',
     fallbackEnabled: true,
     // Route used to summarize when the AGY replay budget rejects the history.
@@ -141,19 +132,12 @@ export function normalizeConfig(raw = {}) {
   }
 
   const rawComp = input.compactor && typeof input.compactor === 'object' ? input.compactor : {}
-  const nativeAutoCompactOverride = rawComp.nativeAutoCompactOverride === ''
-    ? ''
-    : (isValidAutoCompactOverride(rawComp.nativeAutoCompactOverride) ? rawComp.nativeAutoCompactOverride.trim() : DEFAULT_CONFIG.compactor.nativeAutoCompactOverride)
   const fallbackProvider = typeof rawComp.fallbackProvider === 'string' ? rawComp.fallbackProvider.trim() : ''
   const fallbackModel = typeof rawComp.fallbackModel === 'string' ? rawComp.fallbackModel.trim() : ''
   const compactor = {
-    nativeAutoCompactOverride,
-    interceptNativeAutoCheckpoint: rawComp.interceptNativeAutoCheckpoint === true,
     nativeCheckpointPolicy: NATIVE_CHECKPOINT_POLICIES.includes(rawComp.nativeCheckpointPolicy)
       ? rawComp.nativeCheckpointPolicy
       : DEFAULT_CONFIG.compactor.nativeCheckpointPolicy,
-    nativeCheckpointExecutable: typeof rawComp.nativeCheckpointExecutable === 'string' ? rawComp.nativeCheckpointExecutable.trim() : '',
-    nativeCheckpointSha256: typeof rawComp.nativeCheckpointSha256 === 'string' ? rawComp.nativeCheckpointSha256.trim().toLowerCase() : '',
     fallbackEnabled: rawComp.fallbackEnabled !== false,
     fallbackProvider: fallbackProvider && fallbackModel ? fallbackProvider : '',
     fallbackModel: fallbackProvider && fallbackModel ? fallbackModel : '',
@@ -181,13 +165,6 @@ export function normalizeConfig(raw = {}) {
     remote,
     stateFile,
   }
-}
-
-/** Preserve an existing administrator pin. Automatic preparation handles empty settings. */
-export function nativeCheckpointBinary(config) {
-  const { interceptNativeAutoCheckpoint, nativeCheckpointExecutable, nativeCheckpointSha256 } = config.compactor
-  return interceptNativeAutoCheckpoint && (nativeCheckpointExecutable || nativeCheckpointSha256)
-    ? { path: nativeCheckpointExecutable, sha256: nativeCheckpointSha256 } : undefined
 }
 
 /** Production Cordis consumers use the single root config. Direct test/SDK

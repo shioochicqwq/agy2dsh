@@ -26,7 +26,7 @@ for (const [name, target] of Object.entries(manifest.exports)) {
   } else assert.equal(statSync(join(root, target)).isFile(), true, `${name}: missing export ${target}`)
 }
 for (const required of ['README.md', 'LICENSE', 'NOTICE', 'cordis.patch.yml', 'bin/agy2dsh.mjs', 'src/index.mjs',
-  'src/dsh-plugin/legacy-native-source.mjs', 'src/acp/compatible-runtime.mjs', 'src/dsh-plugin/retention.mjs',
+  'src/dsh-plugin/legacy-native-source.mjs', 'src/dsh-plugin/retention.mjs',
   'src/acp/native-import.mjs', 'src/acp/invocation-hooks.mjs', 'src/acp/agy-sandbox.mjs',
   'docs/architecture-scope.md', 'docs/install.md', 'docs/compatibility.md', 'docs/host-actions.md',
   'locale/en.json', 'locale/zh.json']) {

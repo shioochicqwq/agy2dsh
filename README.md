@@ -20,7 +20,7 @@
 
 DSH 版本兼容性以对应 [Release](https://github.com/shioochicqwq/agy2dsh/releases) 的说明为准。
 
-插件会自动准备兼容版本的 AGY（固定 Google 原版 `1.5.28`），无需手工修改 AGY 版本或配置外部网关。Android/Termux arm64 默认运行未修改的原版 `1.5.28` 构建；可选的 `dsh-guarded` 硬阻断（`compactor.interceptNativeAutoCheckpoint: true`）在 ARM64 上不可用。
+插件直接使用未经修改的官方 `agy`：按「手动指定路径 → 本机已有 `agy` → 托管拉取 Google 官方 manifest 最新正式版并做 SHA-512 校验」解析，不锁旧版本、不修改官方二进制，也不禁用官方自动更新。本机 `agy` 升级后首次启动会用空 seed 会话自动执行 SQLite 契约自检，通过后记录已验证版本，不适配时明确报错提醒同步。
 
 ### 从 GitHub Releases 安装（推荐）
 
@@ -79,7 +79,7 @@ dsh plugin --profile web add "$(pwd)"
 - 当压缩器使用 `antigravity-acp` 模型且输入超过 ACP 限制时，自动收缩超长纯文本工具输出，并支持配置可选的非 AGY 压缩回退模型。
 - 支持通过官方钩子实现步级上下文管理，避免在轮次中途上下文超限。
 - 基于 AGY 的 SQLite 重建历史，支持会话内切换 AGY / 非 AGY 模型、回退、分叉及跨模型续接。
-- 使用原版 AGY 时，官方自动压缩机制仍有小概率被触发。开启 `dsh-guarded` 硬阻断开关即可禁止 AGY 原生自动检查点，但此方法会修改官方二进制文件，带来不可预测的风险，因此默认关闭，请自行考量风险利弊。
+- 官方自动压缩机制仍有小概率被触发；插件保留 90% 安全余量与官方步级钩子，并在漏网触发时按 `compactor.nativeCheckpointPolicy`（`ask` / `dsh-recompact` / `keep-agy`）处理，不修改官方二进制。
 
 ### 4. 数据显示
 
@@ -94,7 +94,7 @@ dsh plugin --profile web add "$(pwd)"
 ### 6. 原生会话导入
 
 - 在插件 WebUI 设置页提供「导入原生 AGY 会话」入口，只读扫描 `~/.gemini/<appDataDir>/conversations/*.db`。
-- 导入时通过 `VACUUM INTO` 创建独立副本，将对话历史与原生工具结果摘要导入 DSH，不修改原始会话数据库。
+- 导入全程只读原库，不创建或保留额外原生副本，直接将前端可见对话与原生工具结果摘要写入 DSH 会话数据库；导入后自动匹配原工作区路径。
 
 ---
 

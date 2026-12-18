@@ -89,7 +89,7 @@ try {
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+$/)
   const executable = join(root, 'agy')
   const quote = s => "'" + s.replaceAll("'", "'\\''") + "'"
-  writeFileSync(executable, `#!/bin/sh\nexec env -i HOME=${quote(root)} PATH=/usr/bin:/bin HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1 AGY_CLI_DISABLE_AUTO_UPDATE=1 GEMINI_API_KEY=fixture GOOGLE_GEMINI_BASE_URL=${endpoint} ${quote(binary)} "$@"\n`, { mode: 0o700 })
+  writeFileSync(executable, `#!/bin/sh\nexec env -i HOME=${quote(root)} PATH=/usr/bin:/bin HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1 GEMINI_API_KEY=fixture GOOGLE_GEMINI_BASE_URL=${endpoint} ${quote(binary)} "$@"\n`, { mode: 0o700 })
   const start = () => new AgyBridgeHost({ geminiDir, executable, stateStore, turnTimeoutMs: 30_000,
     resolveImage: async ref => { assert.equal(ref.attachmentId, 'png'); return { data: png, mimeType: 'image/png' } } })
   const run = async input => {

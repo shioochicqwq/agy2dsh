@@ -134,10 +134,8 @@ try {
       }
       return spawnChild.call(this, opts)
     }
-    const raw={acp:{executable:bin,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'},
-      compactor:{nativeAutoCompactOverride:''}}
+    const raw={acp:{executable:bin,geminiDir,turnTimeoutMs:10_000,mcpChannelMode:'unified'}}
     if (!useHooks && handoff) raw.acp.nativeStepEndpoint = endpoint
-    if (probe && !sidecar) raw.compactor.interceptNativeAutoCheckpoint = false
     const text='Say MOCK_AGY_BYOK_OK only. Do not use tools.'
     let output=''
     try {

@@ -34,24 +34,24 @@
      dsh plugin --profile web add "$(pwd)"
      ```
 
-3. 打开 **插件 → 已安装 → AGY2DSH**。兼容运行环境准备完成后，「宿主 CLI」会显示 `1.5.28 (agy2dsh)`。首次发现已安装的版本不匹配时，宿主会从 Google 自动下载对应平台历史包并校验。Android/Termux arm64 使用官方 `android-arm/cli_android_arm64.tar.gz` 构建。无需降级日常使用的 AGY，也无需配置可执行文件、MCP 服务或全局钩子。
+3. 打开 **插件 → 已安装 → AGY2DSH**。「宿主 CLI」会直接显示当前官方 `agy` 版本、来源与 SQLite 兼容自检状态。插件按「手动指定路径 → 本机已有 `agy` → 托管拉取 Google 官方 manifest 最新正式版并做 SHA-512 校验」解析，不锁旧版、不修改官方二进制、不禁用官方自动更新；本机 `agy` 升级后首次启动会自动用空 seed 会话执行 SQLite 契约自检并在完成后立即清理，不适配时明确报错提醒同步。Android/Termux arm64 使用官方 Android NDK arm64 构建。无需降级日常使用的 AGY，也无需配置可执行文件、MCP 服务或全局钩子。
 
 ## 第一次使用
 
-- 只使用 AGY 时无需另外配置非 AGY 模型或 API Key。插件会注册 `Antigravity (ACP)` 提供商、发现模型并自动准备运行副本；默认摘要可沿用同一个 AGY 模型。
+- 只使用 AGY 时无需另外配置非 AGY 模型或 API Key。插件会注册 `Antigravity (ACP)` 提供商、发现模型并按官方路径解析 `agy`；默认摘要可沿用同一个 AGY 模型。
 - 直接使用你喜欢的任意 DSH 内置预设（如 Standard、PTC、Minimal、Creator）或任意第三方预设、第三方 Agent Loop、第三方工具与第三方压缩器，在模型选择器中选中 **Antigravity (ACP)** 下的模型即可开始。
 - DSH 会保留既有的全局默认模型，首次使用时手动选择一次 AGY 模型是正常的。选择额外非 AGY 模型仅用于跨提供商切换或可选的压缩回退。
 - 出站经过 `antigravity-acp` 时，插件按需替换精确匹配的 DSH 默认身份并剥离与 AGY 上游路由不兼容的 Web 开发上下文（如 `harness-dev-context`），不会影响非 AGY 模型或其他插件。
-- 默认采用低风险原版优先（`compactor.interceptNativeAutoCheckpoint: false`），直接运行未修改的原版 AGY 1.5.28，保留原始哈希与 Windows 数字签名；插件结合按模型先验表、SQLite 实测持久化与安全余量让 DSH 主动压缩抢先触发，并在漏网触发 AGY 原生自动检查点时按 `compactor.nativeCheckpointPolicy`（默认经 DSH 原生审批弹窗二选一，非交互自动回退 DSH 重新压缩）处理。如需强制硬阻断，可在设置页开启可选开关「强制硬阻断 AGY 自动检查点（`dsh-guarded`）」（开启后 Windows 修改副本的原始数字签名会失效，已安装的原版不受影响）。Android/Termux arm64 当前仅支持原版模式，`dsh-guarded` 不可用。
+- 始终直接运行未修改的官方 `agy`；插件结合按模型先验表、SQLite 实测持久化、90% 安全余量与官方步级钩子让 DSH 主动压缩抢先触发，并在漏网触发 AGY 原生自动检查点时按 `compactor.nativeCheckpointPolicy`（默认经 DSH 原生审批弹窗二选一，非交互自动回退 DSH 重新压缩）处理。
 
 ## 遇到问题
 
 | 现象 | 处理方式 |
 |---|---|
 | 显示未安装、未登录或登录过期 | 确认 AGY 在运行 DSH 的用户环境中可用，完成官方登录后刷新宿主状态 |
-| 兼容运行环境准备失败 | 下载失败时，检查宿主能否访问 Google 存储、磁盘空间是否充足，以及 Linux/Android 上的 `tar` 是否可用。启动失败时，检查目录执行权限和系统应用策略。请保留原有校验值 |
+| 官方 `agy` 解析或 SQLite 自检失败 | 检查手动配置的 `agy` 路径、本机登录状态、Google 存储访问与磁盘空间；若提示 `AGY_SQLITE_SCHEMA_INCOMPATIBLE` 或 `AGY_SQLITE_PROTOBUF_INCOMPATIBLE`，说明本机 `agy` 版本与当前插件 SQLite 契约不适配，请记录错误中的版本、DDL 哈希与差异字段并同步更新插件 |
 | 未看到 AGY 模型 | 确认插件已在当前 profile 启用且 DSH 版本满足 `^0.3.0-rc.2`（实测 rc.2/rc.3）。AGY 模型位于模型选择器的 **Antigravity (ACP)** 分组下 |
-| 历史版本（如 `agy-native`）的旧会话 | 历史 5 个预设保留在本地仓库 Git 历史版本（`v0.3.3` 及更早提交）中；当前纯 Provider 版本不再内置预设。如需继续本地 AGY CLI 对话，可通过设置页「导入原生 AGY 会话」以隔离副本导入到当前默认 DSH 预设 |
+| 历史版本（如 `agy-native`）的旧会话 | 历史 5 个预设保留在本地仓库 Git 历史版本（`v0.3.3` 及更早提交）中；当前纯 Provider 版本不再内置预设。如需继续本地 AGY CLI 对话，可通过设置页「导入原生 AGY 会话」以纯只读方式导入到当前默认 DSH 预设 |
 | 超限、摘要失败或会话恢复失败 | 参照[设置与恢复说明](host-actions.md)，保留原会话和状态目录 |
 
 ## 升级、回退与卸载
@@ -64,4 +64,4 @@
 dsh plugin --profile web remove agy2dsh
 ```
 
-卸载保留 DSH 会话、`$DSH_HOME/agy2dsh` 下的运行副本和绑定记录，以及 AGY 数据目录。若宿主提示遗留的 `agy2dsh` 设置行找不到对应插件，先确认卸载已生效，备份后仅清理属于本插件的配置。不要整目录删除登录或会话数据。
+卸载保留 DSH 会话、`$DSH_HOME/agy2dsh` 下的状态与绑定记录，以及 AGY 数据目录。若宿主提示遗留的 `agy2dsh` 设置行找不到对应插件，先确认卸载已生效，备份后仅清理属于本插件的配置。不要整目录删除登录或会话数据。

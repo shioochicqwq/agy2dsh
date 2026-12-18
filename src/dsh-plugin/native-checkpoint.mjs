@@ -39,7 +39,7 @@ export function nativeCommandReceipt(events, after, toolCallId) {
 
 function supportedResult(record, images) {
   let present = record.rawOutput != null && record.rawOutput !== ''
-  // AGY 1.5.28 can describe a binary read to ACP while keeping the actual
+  // AGY can describe a binary read to ACP while keeping the actual
   // bytes inside its native conversation. A description cannot replace them.
   const binaryLabel = text => typeof text === 'string' && /^Showing binary file of type\b/.test(text)
   let binary = binaryLabel(record.rawOutput)

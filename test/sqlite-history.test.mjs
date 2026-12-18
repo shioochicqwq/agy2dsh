@@ -19,7 +19,10 @@ const surface = [user('a'.repeat(110000)), assistant(text), user('b'.repeat(1200
 test('strict AGY handshake, new input boundary and explicit per-step byte limits', async () => {
   assert.ok(supportsImport(hello))
   assert.ok(!supportsImport({ ...hello, agentCapabilities: {} }))
-  assert.ok(!supportsImport({ ...hello, agentInfo: { ...hello.agentInfo, version: '1.5.29' } }))
+  assert.ok(supportsImport({ ...hello, agentInfo: { ...hello.agentInfo, version: '1.5.29' } }),
+    'compatible ACP handshake must not pin a specific AGY version string')
+  assert.ok(!supportsImport({ ...hello, agentInfo: { ...hello.agentInfo, name: 'Other ACP Server' } }))
+  assert.ok(!supportsImport({ ...hello, protocolVersion: 2 }))
   const input = user('continue')
   assert.deepEqual(projectionBoundary([...surface, input]), { history: surface, input: [input] })
   assert.throws(() => projectionBoundary(surface), /new input/)

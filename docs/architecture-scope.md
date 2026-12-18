@@ -11,10 +11,10 @@ Provider 层完整承担以下能力：
 - **无侵入提示词接管**：通过 `--agent agy2dsh-bridge`（声明 `tools: []` 与 `excludeDefaultComponents: true`）剥离 AGY 官方默认提示词与内置工具，在 Provider 边界精确替换默认身份并过滤与 AGY 上游路由不兼容的上下文（如 `harness-dev-context`）。
 - **ACP MCP 工具透传与并发调度**：通过 `newSession({ mcpServers })`（旧版 `< 1.5.26` 兼容 `--ide-mcp-port` 双通道）透传任意 DSH 内置或第三方工具，支持 `_meta["antigravity/alwaysLoad"]`、`notifications/tools/list_changed` 同进程热更新、单轮并发工具调用批量聚合以及超 10 KiB 纯文本工具输出自动落盘。
 - **步级钩子与隔离视图**：通过 `--gemini-dir` 挂载隔离临时视图注入 `PreInvocation` / `PostToolUse` / `Stop` 步级钩子，不改写宿主全局钩子配置。
-- **基于 `node:sqlite` 的无损历史重建与分叉**：只读解析 AGY SQLite 状态，使用 `VACUUM INTO` 派生独立快照副本重建/分叉历史，绝不原地改写活动库；在 `AgyStateStore` 中按模型持久化实测 `model_limits`。
-- **原版优先与原生检查点治理**：默认运行未修改的原版 AGY 1.5.28（保留原始哈希与 Windows 数字签名），偶发触发原生自动检查点时经 `ctx.userQuestions.ask` 原生审批弹窗决策，同时保留可选 `dsh-guarded` 开关。Android/Termux arm64 仅支持原版模式，`dsh-guarded` 不可用。
+- **基于 `node:sqlite` 的无损历史重建与分叉**：只读解析 AGY SQLite 状态，以已验证 DDL 白名单与核心表结构契约校验 SQLite 兼容性（不匹配明确抛出 `AGY_SQLITE_SCHEMA_INCOMPATIBLE` / `AGY_SQLITE_PROTOBUF_INCOMPATIBLE`），再使用独立快照重建/分叉历史，绝不原地改写活动库；在 `AgyStateStore` 中按模型持久化实测 `model_limits`，并记录已通过 SQLite 契约自检的 AGY 版本。
+- **官方 AGY 解析与原生检查点治理**：直接解析并使用未经修改的官方 `agy`（手动指定路径 → 本机已有 `agy` → 托管拉取 Google 官方 manifest 最新正式版并做 SHA-512 校验），不锁旧版本、不修改官方二进制、不禁用官方自动更新；本机 `agy` 升级后首次启动用空 seed 会话自动执行 SQLite 自检。通过 90% 安全余量与官方步级钩子让 DSH 主动压缩优先触发，偶发触发原生自动检查点时经 `ctx.userQuestions.ask` 原生审批弹窗决策。
 - **权限映射与进程隔离**：支持 `--sandbox` / `--dangerously-skip-permissions` 映射与 Linux `bubblewrap`（`bwrap`）进程沙箱。
-- **原生 AGY 旧会话只读扫描与隔离导入**：只读扫描 `~/.gemini/<appDataDir>/conversations/*.db`，经 `VACUUM INTO` 派生独立副本（原库零修改）并将可读对话与工具结果摘要投影写入新建的 DSH 会话（绑定 `antigravity-acp`，运行在用户当前默认 DSH 预设与 Agent Loop 上）。
+- **原生 AGY 旧会话只读扫描与纯投影导入**：只读扫描 `~/.gemini/<appDataDir>/conversations/*.db`，不修改原库也不创建或保留额外原生副本，直接将前端可见对话与原生工具结果摘要写入新建的 DSH 会话数据库（绑定 `antigravity-acp` 并自动匹配原工作区路径，运行在用户当前默认 DSH 预设与 Agent Loop 上）。
 
 ## 2. 明确不属于 `agy2dsh` 的职责
 

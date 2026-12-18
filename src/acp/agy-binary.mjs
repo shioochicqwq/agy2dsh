@@ -15,7 +15,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { accessSync, constants, createReadStream, existsSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
@@ -64,7 +64,7 @@ export function findOnPath(name, envPath = process.env.PATH || '') {
   return undefined
 }
 
-export function readBinaryVersion(executable, { disableAutoUpdate = false } = {}) {
+export function readBinaryVersion(executable) {
   if (!executable || !isExecutable(executable)) return null
   try {
     return execFileSync(executable, ['--version'], {
@@ -72,7 +72,7 @@ export function readBinaryVersion(executable, { disableAutoUpdate = false } = {}
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 5_000,
       // Never let a version probe inherit DSH/Git/API environment secrets.
-      env: { ...agyEnv(), ...(disableAutoUpdate ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}) },
+      env: agyEnv(),
     }).trim()
   } catch {
     return null
@@ -368,37 +368,13 @@ export async function inspectAgyBinary({
   return { found: false, source: null, path: null, version: null, managedDir }
 }
 
-/** A custom path cannot bypass the final serializer check. */
-export async function verifyNativeCheckpointBinary(copy, { executable, signal } = {}) {
-  if (!path.isAbsolute(copy.path || '') || !/^[a-f0-9]{64}$/.test(copy.sha256 || '')) {
-    throw new Error('Native auto-checkpoint interception requires an absolute patched executable path and a verified SHA-256 pin')
-  }
-  try {
-    const resolved = await fs.realpath(copy.path)
-    const selected = await fs.stat(resolved, { bigint: true })
-    if (!selected.isFile()) throw new Error()
-    await fs.access(resolved, constants.X_OK)
-    const original = await inspectAgyBinary({ executable, readVersion: false })
-    if (original.found) {
-      const baseline = await fs.stat(original.path, { bigint: true })
-      if (baseline.dev === selected.dev && baseline.ino === selected.ino) throw new Error()
-    }
-    const hash = createHash('sha256')
-    for await (const chunk of createReadStream(resolved, { signal })) hash.update(chunk)
-    const { BUILDS } = await import('./compatible-runtime.mjs')
-    if (hash.digest('hex') !== copy.sha256 || BUILDS[await agyPlatformKey()]?.dsh !== copy.sha256) throw new Error()
-    return resolved
-  } catch {
-    signal?.throwIfAborted()
-    throw new Error('Native auto-checkpoint interception requires a distinct executable copy matching the configured SHA-256 pin and the guarded runtime. Remove the custom path and pin to use automatic preparation.')
-  }
-}
-
 /**
  * Resolve an executable AGY binary, respecting pre-installed versions.
- * Only downloads into `managedDir` when no local `agy` exists AND `autoInstall` is true.
+ * Resolution order: explicit configured path -> existing local `agy` -> managed
+ * install. Only downloads the latest official manifest release into
+ * `managedDir` when no local `agy` exists AND `autoInstall` is true.
  */
-export async function resolveAgyBinary({
+export async function resolveAgyRuntime({
   executable,
   managedDir = defaultManagedBinDir(),
   autoInstall = false,
@@ -408,15 +384,34 @@ export async function resolveAgyBinary({
   platform = process.platform,
   arch = process.arch,
 } = {}) {
+  if (typeof executable === 'string' && executable.trim() && !findOnPath(executable.trim(), env?.PATH)) {
+    throw Object.assign(
+      new Error(`Antigravity CLI not found at "${executable}". Check the configured executable path, or clear it / run \`agy2dsh install-agy\` to use an installed or managed official agy.`),
+      { code: 'AGY_MISSING' },
+    )
+  }
   const inspected = await inspectAgyBinary({ executable, managedDir, env, homeDir, platform })
   if (inspected.found) {
-    return inspected.path
+    return inspected
+  }
+  if (typeof executable === 'string' && executable.trim()) {
+    throw Object.assign(
+      new Error(`Antigravity CLI not found at "${executable}". Check the configured executable path, or clear it / run \`agy2dsh install-agy\` to use an installed or managed official agy.`),
+      { code: 'AGY_MISSING' },
+    )
   }
   if (autoInstall) {
     const result = await updateAgyBinary(managedDir, { fetchImpl, platform, arch })
-    return result.path
+    return { found: true, source: 'managed', path: result.path, version: result.version, checkedAt: Date.now() }
   }
-  throw new Error(
-    `Antigravity CLI (agy) not found. Install the official CLI (or run \`agy2dsh install-agy\` / set \`acp.autoInstall: true\` or \`AGY_BIN=/path/to/agy\`).`,
+  throw Object.assign(
+    new Error(
+      `Antigravity CLI (agy) not found. Install the official CLI (or run \`agy2dsh install-agy\` / set \`acp.autoInstall: true\` or \`AGY_BIN=/path/to/agy\`).`,
+    ),
+    { code: 'AGY_MISSING' },
   )
+}
+
+export async function resolveAgyBinary(options = {}) {
+  return (await resolveAgyRuntime(options)).path
 }

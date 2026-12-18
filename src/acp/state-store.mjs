@@ -41,12 +41,31 @@ const IMPORTED_SOURCES = `
   CREATE TABLE IF NOT EXISTS imported_sources (
     sourceNativeId TEXT PRIMARY KEY COLLATE NOCASE,
     dshSessionId TEXT NOT NULL,
-    adoptedNativeId TEXT NOT NULL COLLATE NOCASE,
     presetId TEXT NOT NULL,
     importedAt TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS by_imported_session ON imported_sources(dshSessionId);
-  PRAGMA user_version = 4;
+`
+const AGY_RUNTIME_CHECKS = `
+  CREATE TABLE IF NOT EXISTS agy_runtime_checks (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version TEXT NOT NULL,
+    verifiedAt TEXT NOT NULL
+  );
+  PRAGMA user_version = 5;
+`
+const MIGRATE_IMPORTED_SOURCES_V5 = `
+  CREATE TABLE imported_sources_v5 (
+    sourceNativeId TEXT PRIMARY KEY COLLATE NOCASE,
+    dshSessionId TEXT NOT NULL,
+    presetId TEXT NOT NULL,
+    importedAt TEXT NOT NULL
+  );
+  INSERT INTO imported_sources_v5 (sourceNativeId, dshSessionId, presetId, importedAt)
+    SELECT sourceNativeId, dshSessionId, presetId, importedAt FROM imported_sources;
+  DROP TABLE imported_sources;
+  ALTER TABLE imported_sources_v5 RENAME TO imported_sources;
+  CREATE INDEX IF NOT EXISTS by_imported_session ON imported_sources(dshSessionId);
 `
 const SCHEMA = `
   CREATE TABLE metadata (migration TEXT NOT NULL);
@@ -75,6 +94,7 @@ const SCHEMA = `
   ${SESSION_EVIDENCE}
   ${MODEL_LIMITS}
   ${IMPORTED_SOURCES}
+  ${AGY_RUNTIME_CHECKS}
 `
 
 function isRecord(value) {
@@ -164,11 +184,21 @@ export class AgyStateStore {
       this.#write(() => {
         const { user_version: version } = this.#db.prepare('PRAGMA user_version').get()
         const { application_id: app } = this.#db.prepare('PRAGMA application_id').get()
-        if (version === 4 && app === APP_ID) return
-        if (version === 3 && app === APP_ID) return this.#db.exec(IMPORTED_SOURCES)
+        if (version === 5 && app === APP_ID) return
+        if (version === 4 && app === APP_ID) {
+          this.#db.exec(MIGRATE_IMPORTED_SOURCES_V5)
+          this.#db.exec(AGY_RUNTIME_CHECKS)
+          return
+        }
+        if (version === 3 && app === APP_ID) {
+          this.#db.exec(IMPORTED_SOURCES)
+          this.#db.exec(AGY_RUNTIME_CHECKS)
+          return
+        }
         if (version === 2 && app === APP_ID) {
           this.#db.exec(MODEL_LIMITS)
           this.#db.exec(IMPORTED_SOURCES)
+          this.#db.exec(AGY_RUNTIME_CHECKS)
           return
         }
         // A pre-existing binding alone cannot prove which persistence root
@@ -177,6 +207,7 @@ export class AgyStateStore {
           this.#db.exec(SESSION_EVIDENCE)
           this.#db.exec(MODEL_LIMITS)
           this.#db.exec(IMPORTED_SOURCES)
+          this.#db.exec(AGY_RUNTIME_CHECKS)
           return
         }
         if (version || app || this.#db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
@@ -316,8 +347,8 @@ export class AgyStateStore {
       this.#db.prepare('DELETE FROM history WHERE session=?').run(id)
       this.#db.prepare('DELETE FROM session_origins WHERE id=?').run(id)
       const refs = this.#db.prepare('DELETE FROM bindings WHERE session=?').run(id)
-      this.#db.prepare('DELETE FROM imported_sources WHERE dshSessionId=?').run(id)
-      return Boolean(row || refs.changes)
+      const imported = this.#db.prepare('DELETE FROM imported_sources WHERE dshSessionId=?').run(id)
+      return Boolean(row || refs.changes || imported.changes)
     })
     if (deleted) this.#seen.delete(id)
     return deleted
@@ -367,12 +398,11 @@ export class AgyStateStore {
   getImportedSource(sourceNativeId) {
     if (!this.#db.isOpen || typeof sourceNativeId !== 'string' || !sourceNativeId) return undefined
     const row = this.#db.prepare(
-      'SELECT sourceNativeId, dshSessionId, adoptedNativeId, presetId, importedAt FROM imported_sources WHERE sourceNativeId=?',
+      'SELECT sourceNativeId, dshSessionId, presetId, importedAt FROM imported_sources WHERE sourceNativeId=?',
     ).get(sourceNativeId)
     return row ? {
       sourceNativeId: row.sourceNativeId,
       dshSessionId: row.dshSessionId,
-      adoptedNativeId: row.adoptedNativeId,
       presetId: row.presetId,
       importedAt: row.importedAt,
     } : undefined
@@ -382,13 +412,12 @@ export class AgyStateStore {
     const out = new Map()
     if (!this.#db.isOpen) return out
     const rows = this.#db.prepare(
-      'SELECT sourceNativeId, dshSessionId, adoptedNativeId, presetId, importedAt FROM imported_sources',
+      'SELECT sourceNativeId, dshSessionId, presetId, importedAt FROM imported_sources',
     ).all()
     for (const row of rows) {
       out.set(row.sourceNativeId.toLowerCase(), {
         sourceNativeId: row.sourceNativeId,
         dshSessionId: row.dshSessionId,
-        adoptedNativeId: row.adoptedNativeId,
         presetId: row.presetId,
         importedAt: row.importedAt,
       })
@@ -396,10 +425,9 @@ export class AgyStateStore {
     return out
   }
 
-  markImportedSource({ sourceNativeId, dshSessionId, adoptedNativeId, presetId, importedAt = new Date().toISOString() }) {
+  markImportedSource({ sourceNativeId, dshSessionId, presetId, importedAt = new Date().toISOString() }) {
     requireId(sourceNativeId)
     requireId(dshSessionId)
-    requireId(adoptedNativeId)
     requireId(presetId)
     return this.#write(() => {
       const existing = this.getImportedSource(sourceNativeId)
@@ -410,15 +438,32 @@ export class AgyStateStore {
         })
       }
       this.#db.prepare(
-        'INSERT INTO imported_sources (sourceNativeId, dshSessionId, adoptedNativeId, presetId, importedAt) VALUES (?, ?, ?, ?, ?)',
-      ).run(sourceNativeId, dshSessionId, adoptedNativeId, presetId, importedAt)
-      return { sourceNativeId, dshSessionId, adoptedNativeId, presetId, importedAt }
+        'INSERT INTO imported_sources (sourceNativeId, dshSessionId, presetId, importedAt) VALUES (?, ?, ?, ?)',
+      ).run(sourceNativeId, dshSessionId, presetId, importedAt)
+      return { sourceNativeId, dshSessionId, presetId, importedAt }
     })
   }
 
   unmarkImportedSource(sourceNativeId) {
     if (!this.#db.isOpen || typeof sourceNativeId !== 'string' || !sourceNativeId) return false
     return this.#write(() => Boolean(this.#db.prepare('DELETE FROM imported_sources WHERE sourceNativeId=?').run(sourceNativeId).changes))
+  }
+
+  getVerifiedAgyVersion() {
+    if (!this.#db.isOpen) return undefined
+    const row = this.#db.prepare('SELECT version FROM agy_runtime_checks WHERE id=1').get()
+    return typeof row?.version === 'string' && row.version ? row.version : undefined
+  }
+
+  setVerifiedAgyVersion(version) {
+    if (!this.#db.isOpen || typeof version !== 'string' || !version.trim()) return false
+    const key = version.trim()
+    this.#write(() => {
+      this.#db.prepare(`INSERT INTO agy_runtime_checks (id, version, verifiedAt) VALUES (1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET version=excluded.version, verifiedAt=excluded.verifiedAt`)
+        .run(key, new Date().toISOString())
+    })
+    return true
   }
 
   #register(resource) {

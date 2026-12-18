@@ -1,4 +1,4 @@
-/** Read only typed AGY 1.5.28 fields. UI transcripts, rendered checkpoint
+/** Read only typed AGY fields. UI transcripts, rendered checkpoint
  * excerpts and paths in generated text are never input sources. */
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createToolTracker } from './agy-protocol-adapter.mjs'
 import { conversationStorePath, readConversationRows } from './conversation-store.mjs'
+import { sqliteProtobufError } from './native-history.mjs'
 import { fields, one } from './protobuf.mjs'
 import { stableStringify } from './reconcile.mjs'
 
@@ -97,7 +98,18 @@ export function readBoundaryFromDb(db, nativeId, trajectoryId) {
 }
 
 export function readNativeBoundary(context) {
-  return readConversationRows(context, (db, trajectoryId) => readBoundaryFromDb(db, context.nativeId, trajectoryId))
+  return readConversationRows(context, (db, trajectoryId) => {
+    try {
+      return readBoundaryFromDb(db, context.nativeId, trajectoryId)
+    } catch (error) {
+      if (error?.code) throw error
+      throw sqliteProtobufError(error?.message ?? String(error), {
+        agyVersion: context?.agyVersion ?? 'unknown',
+        field: 'gen_metadata.data',
+        cause: error,
+      })
+    }
+  })
 }
 
 function requireSource(condition, code) {

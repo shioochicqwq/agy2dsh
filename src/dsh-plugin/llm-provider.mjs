@@ -14,7 +14,6 @@ import { defaultGeminiDir, resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { beforeSessionCreation } from '../acp/conversation-store.mjs'
 import { collectConversations } from '../acp/conversation-lifetime.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
-import { prepareRuntime } from '../acp/compatible-runtime.mjs'
 import {
   REPLAY_TEXT_LIMIT,
   countTextLines,
@@ -28,7 +27,7 @@ import {
   isCompatibleAgyAgent,
   normalizeConfigOptions,
 } from '../acp/agy-protocol-adapter.mjs'
-import { AGY_PROVIDER_ID, nativeCheckpointBinary, resolveSharedConfig } from '../config.mjs'
+import { AGY_PROVIDER_ID, resolveSharedConfig } from '../config.mjs'
 import { collectFallbackSummary, currentCompactionSelection, trackCompactionRoute } from './compaction-route.mjs'
 export { getCompactionFallbackRoute } from './compaction-route.mjs'
 import { AGY2DSH_VERSION } from '../version.mjs'
@@ -313,7 +312,6 @@ async function probeCatalog({
       cwd,
       geminiDir,
       appDataDir,
-      extraEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: '1' },
       permissionPreset: 'workspace-write',
       onUpdate: (params) => {
         const u = params?.update
@@ -765,7 +763,6 @@ export function createAgyLlmAdapter(
   function buildHost({ primary = false } = {}) {
     const config = readConfig()
     if (typeof createHost === 'function') return createHost()
-    const pin = primary ? nativeCheckpointBinary(config) : undefined
     return new AgyBridgeHost({
       geminiDir: config.acp.geminiDir,
       appDataDir: config.acp.appDataDir,
@@ -773,9 +770,6 @@ export function createAgyLlmAdapter(
       autoInstall: config.acp.autoInstall,
       idleStopMs: config.acp.idleStopMs,
       turnTimeoutMs: config.acp.turnTimeoutMs,
-      nativeAutoCompactOverride: config.compactor.nativeAutoCompactOverride,
-      nativeCheckpointCopy: pin,
-      interceptNativeAutoCheckpoint: config.compactor.interceptNativeAutoCheckpoint,
       permissionPreset: config.permission.defaultPreset,
       sandbox: config.permission.sandbox,
       nativeInvocationHooks: config.acp.nativeInvocationHooks,
@@ -803,8 +797,7 @@ export function createAgyLlmAdapter(
       onWarn: reportWarning,
       progressiveDisclosure: config.acp.progressiveDisclosure,
       mcpChannelMode: config.acp.mcpChannelMode,
-      prepareWorker: signal => prepareRuntime({ executable: config.acp.executable,
-        intercept: config.compactor.interceptNativeAutoCheckpoint, signal }),
+      prepareWorker: signal => getService('agy2dsh')?.prepareRuntime?.(signal),
       ...(startTransport ? { startTransport } : {}),
       ...hostOptions,
     })

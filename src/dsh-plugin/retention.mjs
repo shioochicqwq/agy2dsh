@@ -83,7 +83,7 @@ export async function retentionPlan(agent, ts, signal, { input = [], results = [
   agent._assertSurface(digest, version)
   const contextWindow = ts.external?.contextWindow ?? info?.context?.contextWindow ??
     (agent._lastContextWindow?.model === selected.model ? agent._lastContextWindow.size : undefined)
-  // 1.5.28 records the actual generator limit separately from chat's local
+  // AGY records the actual generator limit separately from chat's local
   // serialization budget. Never carry that limit over to a different route.
   const sameBinding = !ts.external && selected.provider === agent.binding.provider && selected.model === agent.binding.model
   const agyService = agent._service?.('agy2dsh')
@@ -99,10 +99,7 @@ export async function retentionPlan(agent, ts, signal, { input = [], results = [
       agent.stateStore?.getModelLocalMax?.(selected.model) ??
       defaultLocalMaxContextTokens(selected.model)
   }
-  const hardBlocked = typeof agent._hardBlocked === 'function'
-    ? agent._hardBlocked()
-    : agent.config?.compactor?.interceptNativeAutoCheckpoint === true
-  const localMax = applyOriginalHeadroom(rawLocalMax, hardBlocked)
+  const localMax = applyOriginalHeadroom(rawLocalMax)
   const acceptedCheckpoint = Boolean(
     boundary?.classification === 'checkpoint' &&
     agent._matchesAcceptedCheckpoint?.(agent.nativeId, boundary),
