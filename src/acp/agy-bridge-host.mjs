@@ -630,6 +630,8 @@ export async function startDefaultBridgeTransport({
   progressiveDisclosure = 'native',
   mcpChannelMode = 'auto',
   turnTimeoutMs = 0,
+  guardPrefix,
+  nativeCheckpointPolicy,
   permissionPreset = 'danger-full-access',
   sandbox,
   nativeInvocationHooks = false,
@@ -637,9 +639,13 @@ export async function startDefaultBridgeTransport({
   signal,
   onCall,
   onUpdate,
+  connect = openAgyAcp,
 }) {
   const runtime = prepareWorker ? await prepareWorker(signal) : undefined
   const bin = runtime?.path ?? await resolveAgyBinary({ executable, autoInstall })
+  const effectiveGuardPrefix = typeof guardPrefix === 'boolean'
+    ? guardPrefix
+    : nativeCheckpointPolicy !== undefined ? nativeCheckpointPolicy !== 'keep-agy' : false
   signal?.throwIfAborted()
   const effectiveGeminiDir = geminiDir || defaultGeminiDir()
   await ensureBridgeAgentDefinition(effectiveGeminiDir)
@@ -743,9 +749,9 @@ export async function startDefaultBridgeTransport({
 
   let conn
   try {
-    conn = openAgyAcp({
+    conn = connect({
       executable: bin,
-      guardPrefix: true,
+      guardPrefix: effectiveGuardPrefix,
       cwd,
       geminiDir: hooks?.geminiDir || effectiveGeminiDir,
       ...(appDataDir && appDataDir !== DEFAULT_APP_DATA_DIR ? { appDataDir } : {}),
@@ -1088,6 +1094,7 @@ export class AgyBridgeHost {
     progressiveDisclosure = 'native',
     mcpChannelMode = 'auto',
     turnTimeoutMs = 0,
+    nativeCheckpointPolicy = 'ask',
     permissionPreset = 'danger-full-access',
     sandbox,
     nativeInvocationHooks = false,
@@ -1124,6 +1131,9 @@ export class AgyBridgeHost {
       progressiveDisclosure: progressiveDisclosure === 'fallback' ? 'fallback' : 'native',
       mcpChannelMode: ['auto', 'unified', 'dual'].includes(mcpChannelMode) ? mcpChannelMode : 'auto',
       turnTimeoutMs: Number.isFinite(turnTimeoutMs) && turnTimeoutMs > 0 ? turnTimeoutMs : 0,
+      nativeCheckpointPolicy: ['ask', 'dsh-recompact', 'keep-agy'].includes(nativeCheckpointPolicy)
+        ? nativeCheckpointPolicy
+        : 'ask',
       permissionPreset,
       sandbox,
       nativeInvocationHooks: nativeInvocationHooks === true,
@@ -2328,6 +2338,8 @@ export class AgyBridgeHost {
       progressiveDisclosure: this.#options.progressiveDisclosure,
       mcpChannelMode: this.#options.mcpChannelMode,
       turnTimeoutMs: this.#options.turnTimeoutMs,
+      nativeCheckpointPolicy: this.#options.nativeCheckpointPolicy,
+      guardPrefix: this.#options.nativeCheckpointPolicy !== 'keep-agy',
       permissionPreset: this.#options.permissionPreset,
       sandbox: this.#options.sandbox,
       nativeInvocationHooks: this.#options.nativeInvocationHooks,

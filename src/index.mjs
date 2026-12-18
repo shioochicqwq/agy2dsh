@@ -48,6 +48,28 @@ function loadHostSchema() {
 const schema = loadHostSchema()
 export const Config = schema && settingsSchema(schema)
 
+function waitForPrepare(promise, signal) {
+  if (!signal) return promise
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      signal.removeEventListener('abort', abort)
+      reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', abort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      },
+    )
+  })
+}
+
 export function apply(ctx, rawConfig = {}) {
   const current = () => normalizeConfig(readSettings(rawConfig))
   const stateStore = new AgyStateStore(current().stateFile)
@@ -96,7 +118,8 @@ export function apply(ctx, rawConfig = {}) {
   }
   let agyState = { state: 'pending', path: null, version: null, source: null }
   let sqliteCheck = { state: 'pending' }
-  async function prepare(signal) {
+  let prepareInFlight
+  async function runPrepare() {
     const { acp } = current()
     try {
       const selected = await resolveAgyRuntime({ executable: acp.executable, autoInstall: acp.autoInstall })
@@ -129,7 +152,6 @@ export function apply(ctx, rawConfig = {}) {
           geminiDir: acp.geminiDir,
           appDataDir: acp.appDataDir,
           agyVersion: version ?? 'unknown',
-          signal,
         })
         if (version) stateStore.setVerifiedAgyVersion?.(version)
         sqliteCheck = { state: 'verified', agyVersion: version ?? 'unknown' }
@@ -165,6 +187,18 @@ export function apply(ctx, rawConfig = {}) {
       }
       throw error
     }
+  }
+  function prepare(signal) {
+    signal?.throwIfAborted()
+    if (!prepareInFlight) {
+      const operation = runPrepare()
+      prepareInFlight = operation
+      operation.then(
+        () => { if (prepareInFlight === operation) prepareInFlight = undefined },
+        () => { if (prepareInFlight === operation) prepareInFlight = undefined },
+      )
+    }
+    return waitForPrepare(prepareInFlight, signal)
   }
 
   const api = {

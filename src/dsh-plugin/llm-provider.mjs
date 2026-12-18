@@ -770,6 +770,7 @@ export function createAgyLlmAdapter(
       autoInstall: config.acp.autoInstall,
       idleStopMs: config.acp.idleStopMs,
       turnTimeoutMs: config.acp.turnTimeoutMs,
+      nativeCheckpointPolicy: config.compactor.nativeCheckpointPolicy,
       permissionPreset: config.permission.defaultPreset,
       sandbox: config.permission.sandbox,
       nativeInvocationHooks: config.acp.nativeInvocationHooks,
