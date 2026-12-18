@@ -282,6 +282,28 @@ test('selfCheckAgySqlite validates a fresh seed session, deletes it immediately,
   assert.equal(existsSync(f.file(badId)), false, 'incompatible seed conversation store must still be deleted')
 })
 
+test('selfCheckAgySqlite never closes or deletes an existing conversation returned as a seed', async t => {
+  const f = fixture(t)
+  const sessionId = f.seed(BRIDGE_AGENT_NAME)
+  const methods = []
+  const deletes = []
+  await assert.rejects(selfCheckAgySqlite({
+    executable: '/fake/agy', geminiDir: f.cwd, agyVersion: '1.6.0',
+    connect: () => ({
+      async request(method) {
+        methods.push(method)
+        if (method === 'initialize') return hello
+        return { sessionId }
+      },
+      async shutdown() {},
+    }),
+    async deleteStore(...args) { deletes.push(args) },
+  }), { code: 'AGY_SQLITE_CHECK_FAILED' })
+  assert.deepEqual(methods, ['initialize', 'session/new'])
+  assert.deepEqual(deletes, [])
+  assert.ok(existsSync(f.file(sessionId)))
+})
+
 test('native import reports corrupted source protobuf as AGY_SQLITE_PROTOBUF_INCOMPATIBLE with the current agy version', async (t) => {
   const f = fixture(t)
   const sourceId = f.seed('')

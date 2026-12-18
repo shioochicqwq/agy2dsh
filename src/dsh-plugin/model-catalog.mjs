@@ -116,7 +116,7 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     return applyOriginalHeadroom(raw)
   }
 
-  function windowFor(id, fallbackSize) {
+  function windowFor(id, fallbackSize, { includePrior = false } = {}) {
     hydratePersistedLocalMax()
     const sharedSize = shared()?.contextWindowForModel?.(id)
     const modelSize = Number.isSafeInteger(sharedSize) && sharedSize > 0 ? sharedSize : observed.get(id)
@@ -124,7 +124,7 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
       ? modelSize
       : (Number.isSafeInteger(fallbackSize) && fallbackSize > 0 ? fallbackSize : undefined)
     const measuredLocal = observedLocalMaxFor(id)
-    const rawLocalMax = measuredLocal ?? (Number.isSafeInteger(base) && base > 0 ? defaultLocalMaxContextTokens(id) : undefined)
+    const rawLocalMax = measuredLocal ?? (includePrior || (Number.isSafeInteger(base) && base > 0) ? defaultLocalMaxContextTokens(id) : undefined)
     const effectiveLocal = applyOriginalHeadroom(rawLocalMax)
     if (Number.isSafeInteger(base) && base > 0 && Number.isSafeInteger(effectiveLocal) && effectiveLocal > 0) {
       return Math.min(base, effectiveLocal)
@@ -203,7 +203,7 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     let measured = 0, estimated = 0
     for (const model of models) {
       if (windowFor(model.id)) measured++
-      else if (model.context) estimated++
+      else if (windowFor(model.id, model.context?.contextWindow, { includePrior: true })) estimated++
     }
     return {
       source: pending ? 'probing' : !snapshot ? 'idle' : snapshot.issue ? 'fallback' : 'live',

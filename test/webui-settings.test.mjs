@@ -264,3 +264,30 @@ test('nativeCheckpointPolicy defaults to ask and saves changes without any binar
   ])
   assert.deepEqual(findAll(env.render(), n => n.props?.label === 'nativeCheckpoint'), [])
 })
+
+test('Web Settings queries quota only after authorized button click and renders the official remaining share', async () => {
+  const env = loadClient()
+  const calls = []
+  env.props.hostAction = async action => {
+    calls.push(action)
+    if (action === 'status') return { ok: true, binary: { found: true }, auth: 'authenticated', mcp: { detected: 'unified' }, actions: { quota: true } }
+    assert.equal(action, 'quota')
+    return { ok: true, checkedAt: '2026-12-18T10:00:00Z', groups: [
+      { name: 'Claude and GPT models', buckets: [{ label: 'Weekly', fraction: .9575, amount: null, resetAt: null }] },
+    ] }
+  }
+  const panel = () => env.expand(env.render())
+  const refresh = () => findAll(panel(), n => n.type === 'Button' && n.children[0] === 'quotaRefresh')[0]
+  assert.equal(refresh().props.disabled, true)
+  assert.deepEqual(calls, [])
+  const dispose = env.loadCatalog()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['status'])
+  assert.equal(refresh().props.disabled, false)
+  await refresh().props.onClick()
+  assert.deepEqual(calls, ['status', 'quota'])
+  const data = JSON.stringify(panel())
+  assert.match(data, /Claude and GPT models/)
+  assert.match(data, /95[.,]75\s*%/)
+  dispose()
+})

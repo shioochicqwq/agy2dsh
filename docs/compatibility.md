@@ -18,7 +18,9 @@ Android/Termux 上的宿主运行时还需要 DSH 侧保留 Termux 补丁（文�
 
 插件通过按模型 ID 隔离的冷启动先验默认表（Gemini 4 系列 `512k`、Claude 系列 `200k`、其余 `256k`）、`stateStore` 持久化实测 `localMaxContextTokens`、`90%` 安全余量以及官方步级钩子让 DSH 主动压缩优先触发。若仍漏网触发 AGY 原生自动检查点，按 `compactor.nativeCheckpointPolicy`（默认 `ask` 调用 `ctx.userQuestions.ask` 原生审批弹窗，无交互自动回退 `dsh-recompact`）处理。
 
-本机 `agy` 升级到新版本时，首次启动会自动创建一个空 seed 会话执行 SQLite 契约自检（`assertImportSchema` + `verifyWorkspace`），测完立即清理空会话；通过后把版本记入 `AgyStateStore`，不适配则在启动期明确报错（`AGY_SQLITE_SCHEMA_INCOMPATIBLE` / `AGY_SQLITE_PROTOBUF_INCOMPATIBLE`）并提示同步插件。
+本机 `agy` 升级到新版本时，首次启动会自动创建一个空 seed 会话执行 SQLite 契约自检（`assertImportSchema` + `verifyWorkspace`），测完立即清理空会话；通过后把版本记入 `AgyStateStore`，不适配则在启动期明确报错（`AGY_SQLITE_SCHEMA_INCOMPATIBLE` / `AGY_SQLITE_PROTOBUF_INCOMPATIBLE`）并提示同步插件。只有新建且可确认归属的空 seed 会被清理；不同 DSH profile 共享的 AGY 目录不再按文件年龄或 Agent 名猜测并删除孤儿库。
+
+运行中若只有可选的 Token 用量字段不兼容（例如 AGY 1.6.0 的 `gen_metadata.data` 内字段 17），用量按未知处理；可安全采用的 ACP 实测用量仍可回退使用。历史边界、检查点和实际会话内容的解析继续严格校验。
 
 ## DSH 插件生态兼容性
 
@@ -34,4 +36,4 @@ Android/Termux 上的宿主运行时还需要 DSH 侧保留 Termux 补丁（文�
 
 - **工具输出落盘**：AGY 的 MCP 纯文本内联上限为 10 KiB（10,240 UTF-8 字节）。`<= 10 KiB` 纯文本工具结果热内联交付；`> 10 KiB` 自动落盘至私有临时目录并返回 `<= 10 KiB` 头部预览与路径，165 秒慢命令恢复后同样复用落盘预览，保持热 ACP 会话 0 重建；多模态图片结果走统一 SQLite 历史重建。
 - **SQLite 重建分段**：重建使用独立 `VACUUM INTO` 副本，普通文本按 190,000 UTF-8 字节、工具结果按 48,000 字节的物理预算分段，支持多步消息、并行工具配对与图片。
-- **进程权限与隔离**：支持 `--sandbox` / `--dangerously-skip-permissions` 与 Linux `bubblewrap`；`read-only` 缺少可用 `bwrap` 时拒绝启动。Android/Termux 默认没有 `bwrap`，`workspace-write` 使用 AGY 原生 `--sandbox`，`read-only` 预设不可用。
+- **进程权限与隔离**：支持 `--sandbox` / `--dangerously-skip-permissions` 与 Linux `bubblewrap`；`read-only` 必须显式启用外部隔离且有可用的 `bwrap`，否则拒绝启动。Android/Termux 通常没有 `bwrap`；DSH 工具仍由 DSH 的权限系统执行，不能将它视为 AGY 子进程的文件系统隔离。

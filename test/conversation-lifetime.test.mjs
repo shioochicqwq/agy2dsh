@@ -63,6 +63,20 @@ function bridge(f, { exit, configure, forkStore, beforeReply, newSession, delete
   })
 }
 
+test('cleanup in one DSH profile leaves the other profile’s AGY stores alone', async t => {
+  const f = runtime(t)
+  const other = new AgyStateStore(join(f.cwd, 'another-profile.db'))
+  t.after(() => other.close())
+  const one = f.seed(BRIDGE_AGENT_NAME)
+  const two = f.seed(BRIDGE_AGENT_NAME)
+  f.store.set('active', { nativeId: one }, { resources: [{ nativeId: one, geminiDir: f.cwd, owned: true }] })
+  other.set('elsewhere', { nativeId: two }, { resources: [{ nativeId: two, geminiDir: f.cwd, owned: true }] })
+  assert.equal(f.store.isReferenced(two), false)
+  await retireBindings(f, 'active')
+  assert.equal(existsSync(f.file(one)), false)
+  assert.equal(existsSync(f.file(two)), true)
+})
+
 test('seeded tool material survives parent deletion without adopting other sources or arbitrary paths', async t => {
   const f = runtime(t)
   const nativeId = f.seed()

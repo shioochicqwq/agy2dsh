@@ -499,7 +499,7 @@ export function createAgyLlmAdapter(
       }
       if (!runtime?.path) return { issue: 'runtime' }
     }
-    return probeCatalog({
+    return await probeCatalog({
       executable: runtime?.path ?? config.acp.executable,
       autoInstall: config.acp.autoInstall,
       geminiDir: config.acp.geminiDir,
@@ -514,7 +514,7 @@ export function createAgyLlmAdapter(
 
   function resolveMetadata(provider, id, found) {
     const model = found ? { ...cloneModel(found), provider } : { provider, id, name: id }
-    const observed = catalog.windowFor(id, model.context?.contextWindow)
+    const observed = catalog.windowFor(id, model.context?.contextWindow, { includePrior: true })
     if (observed) model.context = { contextWindow: observed }
     return model
   }
