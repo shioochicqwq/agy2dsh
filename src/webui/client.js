@@ -72,6 +72,16 @@ window.__ModuleLoader__.load({
       'model.auth': 'Sign-in required',
       'model.denied': 'Access denied',
       'model.quota': 'Quota exhausted',
+      quotaLabel: 'AGY account quota',
+      quotaRefresh: 'Check quota',
+      quotaHelp: 'Reads the signed-in account using the official AGY 1.5.22+ CLI, without sending a model request.',
+      quotaDisabled: 'Not available. Enable the quota host action and install AGY.',
+      quotaCheckedAt: 'Last checked',
+      quotaRemaining: 'remaining',
+      'quota-no-data': 'AGY returned no metered quota for this account.',
+      'quota-unavailable': 'Quota unavailable. Check Google sign-in and AGY version.',
+      'quota-missing-cli': 'AGY CLI not found.',
+      'quota-refresh-limited': 'Please wait 15 seconds between quota checks.',
       'model.rate-limit': 'Rate limited',
       'model.quota-or-rate-limit': 'Quota or rate limit',
       'model.disabled': 'Discovery disabled',
@@ -166,6 +176,16 @@ window.__ModuleLoader__.load({
       'model.auth': '需要登录',
       'model.denied': '无访问权限',
       'model.quota': '配额耗尽',
+      quotaLabel: 'AGY 账号额度',
+      quotaRefresh: '查询额度',
+      quotaHelp: '通过官方 AGY 1.5.22+ CLI 查询已登录账号，不发送模型请求。',
+      quotaDisabled: '不可用。请安装 AGY 并启用 quota 宿主操作。',
+      quotaCheckedAt: '最近查询',
+      quotaRemaining: '剩余',
+      'quota-no-data': 'AGY 未返回此账号的可计量额度。',
+      'quota-unavailable': '无法查询额度，请检查 Google 登录状态和 AGY 版本。',
+      'quota-missing-cli': '未找到 AGY CLI。',
+      'quota-refresh-limited': '两次额度查询请至少间隔 15 秒。',
       'model.rate-limit': '请求频率受限',
       'model.quota-or-rate-limit': '配额或频率受限',
       'model.disabled': '探测已禁用',
@@ -558,6 +578,8 @@ window.__ModuleLoader__.load({
       const [running, setRunning] = R.useState(false)
       const [error, setError] = R.useState(null)
       const [docError, setDocError] = R.useState(false)
+      const [quota, setQuota] = R.useState(null)
+      const [quotaPending, setQuotaPending] = R.useState(false)
       const data = statusState.data
 
       R.useEffect(() => {
@@ -585,6 +607,19 @@ window.__ModuleLoader__.load({
           setRunning(false)
           setConfirm(null)
           setStatusTick(n => n + 1)
+        }
+      }
+
+      const checkQuota = async () => {
+        if (!data?.actions?.quota || quotaPending) return
+        setQuotaPending(true)
+        setQuota(null)
+        try {
+          setQuota(await call('quota'))
+        } catch {
+          setQuota({ ok: false, code: 'quota-unavailable' })
+        } finally {
+          setQuotaPending(false)
         }
       }
 
@@ -645,6 +680,31 @@ window.__ModuleLoader__.load({
           : statusState.loaded
             ? h('p', { style: styles.mutedStatus }, t('hostUnavailable'))
             : null,
+        h(SettingRow, {
+          label: t('quotaLabel'),
+          help: t('quotaHelp'),
+          divider: true,
+          control: h(Button, { type: 'button', variant: 'outline', size: 'sm',
+            disabled: !data?.actions?.quota || quotaPending, onClick: checkQuota }, t('quotaRefresh')),
+        }),
+        statusState.loaded && !data?.actions?.quota
+          ? h('p', { style: styles.mutedStatus }, t('quotaDisabled'))
+          : data?.actions?.quota && quota?.ok
+            ? h('div', { role: 'status' },
+                h('p', { style: styles.mutedStatus }, t('quotaCheckedAt') + ': ' + new Date(quota.checkedAt).toLocaleString()),
+                h('ul', null, ...quota.groups.map((group, gi) =>
+                  h('li', { key: gi }, group.name, h('ul', null, ...group.buckets.map((bucket, bi) => {
+                    const value = bucket.fraction !== null
+                      ? new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 2 }).format(bucket.fraction)
+                      : bucket.amount !== null ? new Intl.NumberFormat().format(bucket.amount) : null
+                    return h('li', { key: bi }, [bucket.label, value === null ? t('model.unknown') : t('quotaRemaining') + ': ' + value,
+                      bucket.resetAt && new Date(bucket.resetAt).toLocaleString()].filter(Boolean).join(' · '))
+                  }))))),
+              )
+            : data?.actions?.quota && quota
+              ? h('p', { role: 'status', style: styles.mutedStatus }, t(
+                ['quota-no-data', 'quota-refresh-limited', 'quota-missing-cli'].includes(quota.code) ? quota.code : 'quota-unavailable'))
+              : null,
         h(SettingRow, {
           label: t('document'),
           divider: true,

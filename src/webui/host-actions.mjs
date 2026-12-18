@@ -4,12 +4,13 @@ import { tmpdir } from 'node:os'
 import {
   defaultManagedBinDir, inspectAgyBinary, parseSemver, supportsNativePerToolMcpEagerness, updateAgyBinary,
 } from '../acp/agy-binary.mjs'
+import { probeAgyQuota } from '../acp/agy-quota.mjs'
 import { inspectAgyAuth, runNativeAgyLogin } from '../acp/agy-auth.mjs'
 import { formatSafeCwd, isAllowedImportPreset, isValidNativeUuid } from '../acp/native-import.mjs'
 
 export const HOST_ACTION_PATH = '/api/agy2dsh.host-actions'
 const HEADER = 'x-agy2dsh-action'
-const ACTIONS = new Set(['version', 'install', 'update', 'login'])
+const ACTIONS = new Set(['version', 'install', 'update', 'login', 'quota'])
 const READABLE_STATUS = new Set(['authenticated', 'unauthenticated', 'expired', 'invalid'])
 const MIN_FREE_BYTES = 1024 * 1024 * 1024
 const MAX_REQUEST_BYTES = 512
@@ -122,10 +123,12 @@ export function createHostActionHandler(getConfig, {
   inspectAuth = inspectAgyAuth,
   update = updateAgyBinary,
   login = runNativeAgyLogin,
+  readQuota = probeAgyQuota,
   preflight = requireFreeSpace,
   interactive = () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
 } = {}) {
   let busy = false
+  let nextQuotaAt = 0
   let versionSnapshot
   const importingIds = new Set()
   const authorized = (req, action) => Boolean(policy.origin && req.headers.get('origin') === policy.origin && policy.actions.has(action))
@@ -192,6 +195,7 @@ export function createHostActionHandler(getConfig, {
           auth: READABLE_STATUS.has(auth.status) ? auth.status : 'unknown',
           mcp: { configured: mode, detected: mode !== 'auto' ? mode : unified === null ? 'unknown' : unified ? 'unified' : 'dual' },
           actions: {
+            ...(authorized(req, 'quota') ? { quota: binary.found } : {}),
             install: authorized(req, 'install') && !binary.found,
             update: authorized(req, 'update') && binary.source === 'managed',
             login: authorized(req, 'login') && binary.found && interactive(),
@@ -199,6 +203,29 @@ export function createHostActionHandler(getConfig, {
         })
       } catch {
         return reply(503, { ok: false, code: 'diagnostics-unavailable' })
+      }
+    }
+    if (action === 'quota') {
+      if (!authorized(req, 'quota')) return unsupported()
+      if (req.signal.aborted) return reply(409, { ok: false, code: 'cancelled' })
+      if (busy || Date.now() < nextQuotaAt) return reply(429, { ok: false, code: 'quota-refresh-limited' })
+      busy = true
+      nextQuotaAt = Date.now() + 15_000
+      try {
+        const binary = await inspectBinary({ executable: acp.executable, managedDir, readVersion: true })
+        req.signal.throwIfAborted()
+        if (!binary.found || !binary.path) return reply(409, { ok: false, code: 'quota-missing-cli' })
+        const groups = await readQuota({
+          executable: binary.path, geminiDir: acp.geminiDir, appDataDir: acp.appDataDir, signal: req.signal, version: binary.version,
+        })
+        if (!groups.length) return reply(200, { ok: false, code: 'quota-no-data' })
+        return reply(200, { ok: true, checkedAt: new Date().toISOString(), groups })
+      } catch {
+        if (req.signal.aborted) return reply(409, { ok: false, code: 'cancelled' })
+        // AGY errors may contain sensitive filesystem or account details.
+        return reply(503, { ok: false, code: 'quota-unavailable' })
+      } finally {
+        busy = false
       }
     }
     if (action === 'list-native-sessions') {

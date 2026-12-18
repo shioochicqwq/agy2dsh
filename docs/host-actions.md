@@ -44,7 +44,11 @@
 插件在 DSH 已认证浏览器连接上挂载 `POST /api/agy2dsh.host-actions`，强制校验 `X-Agy2dsh-Action: 1`、`Content-Type: application/json`、`Sec-Fetch-Site !== 'cross-site'`、512 字节请求体上限与严格字段白名单，不暴露凭据或宿主机绝对路径：
 
 - 常规动作：`status`、`list-native-sessions`、`import-native-session`（只读部署拒绝导入并返回 `403 read-only-deployment`）。
-- 高权限管理动作（`version`、`install`、`update`、`login`）默认全部关闭，仅当宿主管理员显式配置 `AGY2DSH_WEB_ACTION_ORIGIN`（精确浏览器 Origin，仅限 HTTPS 或回环 HTTP）与 `AGY2DSH_WEB_ACTIONS` 白名单时才会开放。
+- 显式授权的本机 CLI 动作（`version`、`install`、`update`、`login`、`quota`）默认全部关闭，仅当宿主管理员显式配置 `AGY2DSH_WEB_ACTION_ORIGIN`（精确浏览器 Origin，仅限 HTTPS 或回环 HTTP）与 `AGY2DSH_WEB_ACTIONS` 白名单时才会开放。
+
+在现有 `AGY2DSH_WEB_ACTIONS` 中加入 `quota`（保留原有白名单值；如果只启用查询则设为 `AGY2DSH_WEB_ACTIONS=quota`），将 `AGY2DSH_WEB_ACTION_ORIGIN` 设为 DSH Web 的准确 Origin，再打开「宿主 CLI → 查询额度」。启用后，已认证的 Web 用户可看到宿主 AGY 登录账号的聚合额度；无需配置 API Key，也不绕过 DSH 权限。
+
+查询使用 AGY 1.5.22+ 的[官方 `agy usage --json`](https://antigravity.google/docs/cli/commands/usage/)，按需刷新，不运行模型、不创建对话或轮询。页面只展示 AGY 返回的额度组、剩余比例/数量和重置时间；未返回数值时显示未知，不从请求失败推测额度。直接使用 Gemini API Key 的账号不适用官方订阅额度查询。
 
 ## 进程权限与沙箱（宿主配置）
 

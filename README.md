@@ -84,7 +84,7 @@ dsh plugin --profile web add "$(pwd)"
 ### 4. 数据显示
 
 - Token 统计：读取 AGY 实际用量，分别统计输入、输出、缓存读写及推理 Token。
-- 额度探测：在 DSH 内查看 AGY 实时额度（*）。
+- 额度探测：在插件设置的「宿主 CLI」中查询 AGY 账号各模型组的剩余额度及重置时间；使用官方 `agy usage --json`，不发起模型推理。需 AGY 1.5.22+，并由宿主[启用额度查询](docs/host-actions.md#宿主-cli-与管理权限)。
 
 ### 5. 权限模式
 
