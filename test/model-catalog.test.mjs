@@ -337,7 +337,7 @@ test('pinned rc.2 LlmRuntime keeps offline catalog membership and rejects unveri
   assert.equal(first.badge.tone, 'warning')
   assert.equal(await ctx.llm.isModelInCatalog(provider, neon), true)
   assert.equal((await ctx.llm.resolveModelInfo(provider, neon)).badge, undefined)
-  assert.equal((await ctx.llm.resolveModelInfo(provider, 'unknown-model')).context, undefined)
+  assert.deepEqual((await ctx.llm.resolveModelInfo(provider, 'unknown-model')).context, { contextWindow: 230_400 })
   await assert.rejects(ctx.llm.discoverModels('agy2dsh', route), /disabled/)
   assert.equal((await ctx.llm.listModels(provider)).length, 3)
 })
