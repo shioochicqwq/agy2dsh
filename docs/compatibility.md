@@ -1,18 +1,20 @@
 # 平台与版本兼容范围
 
-`agy2dsh` 支持 **DSH `0.3.0-rc.2` 与 `0.3.0-rc.3`**（`engines.dsh: ^0.3.0-rc.2`）。以下按运行 DSH 的宿主判断，远程客户端的操作系统不决定宿主使用哪个 AGY 包。架构定位见[架构定位与职责边界](architecture-scope.md)。
+`agy2dsh` 支持 **DSH `0.3.0-rc.2`、`0.3.0-rc.3` 与 `0.3.0-rc.4`**（`engines.dsh: ^0.3.0-rc.2`）。以下按运行 DSH 的宿主判断，远程客户端的操作系统不决定宿主使用哪个 AGY 包。架构定位见[架构定位与职责边界](architecture-scope.md)。
 
 ## 当前支持范围
 
 | 项目 | 范围 |
 |---|---|
-| DSH | 任意基于 DSH `0.3.0-rc.2` / `0.3.0-rc.3` 的 Web / Desktop / 自定义 profile。`engines.dsh` 与可选 peer 声明 `^0.3.0-rc.2`（实测 rc.2、rc.3） |
+| DSH | 任意基于 DSH `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` 的 Web / Desktop / 自定义 profile。`engines.dsh` 与可选 peer 声明 `^0.3.0-rc.2`（实测 rc.2、rc.3、rc.4） |
 | 宿主 | Linux x64（glibc）、Windows x64、Android arm64/Termux。Node `^24.22.3` 或 `>=26.13.1`，使用宿主内置 `node:sqlite`、子进程、标准输入输出与本机回环通信 |
 | AGY 运行环境 | 使用未经修改的官方 `agy`（优先手动指定路径 → 本机已有 `agy` → 托管拉取 Google 官方 manifest 最新正式版并做 SHA-512 校验）。不锁旧版本、不修改官方二进制、不禁用官方自动更新；Android/Termux arm64 使用 Google 官方 Android NDK arm64 构建 |
 | 其他平台 | Linux musl、Linux ARM64、macOS、非 Termux Android 与手机 PRoot 不在自动兼容运行环境的支持范围内 |
 | 客户端 | 沿用标准 DSH 协议，兼容 DSH Web、DSH Desktop、未修改上游 `ccch1mneyyy/dsh-Go` Remote 与 `ds-harness-remote` |
 
 插件不维护固定的 AGY 历史副本，也不对官方二进制做任何修补：手动指定路径优先，其次使用本机已有 `agy`，仅在缺失时由托管目录拉取 Google 官方 manifest 最新正式版并通过 SHA-512 校验。绝不覆盖宿主已安装的 AGY。
+
+Android/Termux 上的宿主运行时还需要 DSH 侧保留 Termux 补丁（文件锁 flock 与硬链接回退），这属于 DSH Termux 构建的职责，不是 `agy2dsh` 的补丁；本机 `dsh-termux@0.3.0-rc.3-termux.1` 已包含这些宿主补丁。
 
 插件通过按模型 ID 隔离的冷启动先验默认表（Gemini 4 系列 `512k`、Claude 系列 `200k`、其余 `256k`）、`stateStore` 持久化实测 `localMaxContextTokens`、`90%` 安全余量以及官方步级钩子让 DSH 主动压缩优先触发。若仍漏网触发 AGY 原生自动检查点，按 `compactor.nativeCheckpointPolicy`（默认 `ask` 调用 `ctx.userQuestions.ask` 原生审批弹窗，无交互自动回退 `dsh-recompact`）处理。
 

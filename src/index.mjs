@@ -1,5 +1,5 @@
 /**
- * agy2dsh — Pure Antigravity ACP LLM Provider plugin for DSH 0.3.0-rc.2/rc.3.
+ * agy2dsh — Pure Antigravity ACP LLM Provider plugin for DSH 0.3.0-rc.2/rc.3/rc.4.
  *
  * Responsibilities:
  *   - Register the `agy2dsh` host service (runtime preparation, SQLite state

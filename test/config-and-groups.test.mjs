@@ -75,6 +75,7 @@ test('package.json, locale, and cordis.patch.yml support DSH ^0.3.0-rc.2 as a pu
   assert.equal(DSH_PINNED_VERSION, '0.3.0-rc.2')
   assert.equal(isSupportedDshVersion('0.3.0-rc.2'), true)
   assert.equal(isSupportedDshVersion('0.3.0-rc.3'), true)
+  assert.equal(isSupportedDshVersion('0.3.0-rc.4'), true)
   assert.equal(isSupportedDshVersion('0.3.0'), true)
   assert.equal(isSupportedDshVersion('0.3.0-alpha.1'), false)
   assert.equal(isSupportedDshVersion('0.2.3-alpha.3'), false)
@@ -85,6 +86,7 @@ test('package.json, locale, and cordis.patch.yml support DSH ^0.3.0-rc.2 as a pu
   assert.ok(pkg.files.includes('docs/*.md'))
   assert.ok(pkg.description.includes('0.3.0-rc.2'))
   assert.ok(pkg.description.includes('rc.3'))
+  assert.ok(pkg.description.includes('rc.4'))
   assert.equal(AGY_PROVIDER_ID, 'antigravity-acp')
   for (const removedExport of ['./agent-factory', './compaction', './compact-command', './profile-fs', './pi-edit', './progressive-tools']) {
     assert.equal(removedExport in pkg.exports, false, `unexpected removed export ${removedExport}`)
@@ -93,6 +95,7 @@ test('package.json, locale, and cordis.patch.yml support DSH ^0.3.0-rc.2 as a pu
     const { meta } = JSON.parse(readFileSync(join(ROOT, 'locale', lang + '.json'), 'utf8'))
     assert.ok(meta.description.includes('0.3.0-rc.2'), lang)
     assert.ok(meta.description.includes('rc.3'), lang)
+    assert.ok(meta.description.includes('rc.4'), lang)
     assert.doesNotMatch(meta.description, /AGY Native|Optimized|Experimental|E2/, lang)
   }
 

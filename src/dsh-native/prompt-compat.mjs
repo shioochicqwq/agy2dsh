@@ -187,7 +187,7 @@ export function stripDshHarnessIdentityBlocks(blocks) {
 }
 
 /**
- * Build a minimal Cordis plugin note / assertion helper for DSH 0.3.0-rc.2/rc.3
+ * Build a minimal Cordis plugin note / assertion helper for DSH 0.3.0-rc.2/rc.3/rc.4
  * where `system-prompt.config.includeHarnessIdentity: false` is set declaratively.
  */
 export const name = 'agy2dsh-prompt-compat'
@@ -195,7 +195,7 @@ export const inject = []
 
 export function apply(ctx) {
   // Declarative `includeHarnessIdentity: false` in cordis.patch.yml suppresses
-  // the order -1000 opener natively inside @deepseek-ai/dsh-system-prompt 0.3.0-rc.2/rc.3.
+  // the order -1000 opener natively inside @deepseek-ai/dsh-system-prompt 0.3.0-rc.2/rc.3/rc.4.
   // No replacement identity section is ever registered here.
   if (ctx?.logger?.debug) {
     ctx.logger.debug('agy2dsh-prompt-compat active (includeHarnessIdentity=false; no replacement identity)')

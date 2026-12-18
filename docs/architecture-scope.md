@@ -4,7 +4,7 @@
 
 ## 1. 核心职责：将 AGY ACP 合法转为 DSH Provider
 
-`agy2dsh` 是一个**纯模型提供商（Pure LLM Provider）插件**，其核心且唯一的职责是：通过官方 Antigravity CLI（`agy acp`）协议，将 AGY 推理能力以标准 DeepSeek Harness（DSH）`LlmAdapter`（提供商 ID：`antigravity-acp`）的形式接入 DSH `0.3.0-rc.2`/`0.3.0-rc.3`。
+`agy2dsh` 是一个**纯模型提供商（Pure LLM Provider）插件**，其核心且唯一的职责是：通过官方 Antigravity CLI（`agy acp`）协议，将 AGY 推理能力以标准 DeepSeek Harness（DSH）`LlmAdapter`（提供商 ID：`antigravity-acp`）的形式接入 DSH `0.3.0-rc.2`/`0.3.0-rc.3`/`0.3.0-rc.4`。
 
 Provider 层完整承担以下能力：
 

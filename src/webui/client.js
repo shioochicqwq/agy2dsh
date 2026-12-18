@@ -1,4 +1,4 @@
-// Official DSH browser module ABI (0.3.0-rc.2/rc.3). No bundled React, CSS or renderer.
+// Official DSH browser module ABI (0.3.0-rc.2/rc.3/rc.4). No bundled React, CSS or renderer.
 window.__ModuleLoader__.load({
   id: 'agy2dsh',
   factory(require) {

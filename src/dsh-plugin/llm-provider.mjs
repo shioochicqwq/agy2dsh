@@ -1,5 +1,5 @@
 /**
- * First-class DSH 0.3.0-rc.2/rc.3 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
+ * First-class DSH 0.3.0-rc.2/rc.3/rc.4 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
  *
  * Pure LLM Provider powering ANY built-in or third-party DSH preset, agent loop,
  * tool plugin, and compactor whenever an `antigravity-acp` model is selected.

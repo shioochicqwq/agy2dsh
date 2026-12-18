@@ -2,7 +2,7 @@
  * Shared decision policy and DSH native interactive prompt when an AGY native
  * auto-checkpoint leaks through despite headroom and official hooks.
  *
- * Uses DSH 0.3.0-rc.2/rc.3's native `ctx.userQuestions.ask()` surface with
+ * Uses DSH 0.3.0-rc.2/rc.3/rc.4's native `ctx.userQuestions.ask()` surface with
  * `intent: { kind: 'approval', ... }` (no custom frontend modal). In headless,
  * scheduled, subagent, `approval.policy === 'never'`, or other non-interactive
  * environments without a live answerer, deterministically falls back to

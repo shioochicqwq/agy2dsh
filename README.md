@@ -12,7 +12,7 @@
 
 支持：
 
-- DSH `0.3.0-rc.2` 与 `0.3.0-rc.3`（`engines.dsh: ^0.3.0-rc.2`）
+- DSH `0.3.0-rc.2`、`0.3.0-rc.3` 与 `0.3.0-rc.4`（`engines.dsh: ^0.3.0-rc.2`）
 - Linux x64（glibc）
 - Windows x64
 - Android arm64 / Termux（使用 Google 官方 Android NDK arm64 构建）
