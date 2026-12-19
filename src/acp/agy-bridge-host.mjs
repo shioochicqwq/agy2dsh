@@ -32,6 +32,7 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openAgyAcp } from './agy-acp.mjs'
 import { openInvocationHooks } from './invocation-hooks.mjs'
+import { admissionTokens } from './context-admission.mjs'
 import { AgyApiError, currentAgyModel, finalApiError, trailingWarningIndex } from './agy-protocol-adapter.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
 import {
@@ -1476,6 +1477,8 @@ export class AgyBridgeHost {
     }
     this.#step = step
     let beforeRetirement = true
+    const unpublishedSpills = new Set()
+    let cleaningSpills = false
 
     const onAbort = () => {
       step.aborted = true
@@ -1516,6 +1519,8 @@ export class AgyBridgeHost {
       }
 
       const agy = this.#process
+      const oldToolsKey = agy?.toolsKey
+      const oldSystemKey = this.#conversation?.systemKey
       let processMoves = !agy || agy.cwd !== cwd
       let toolsRefreshedInPlace = false
       const toolsChanged = Boolean(agy && agy.toolsKey !== toolsKey)
@@ -1643,36 +1648,58 @@ export class AgyBridgeHost {
 
       const rawLocalMax = !selection ? this.#resolveLocalMax(options.model) : undefined
       const localBudget = !selection ? applyOriginalHeadroom(rawLocalMax) : undefined
-      if (!selection && Number.isSafeInteger(localBudget) && localBudget > 0) {
-        const overheadTokens = liveBoundary?.overheadTokens ??
-          Math.ceil(((liveBoundary?.systemBytes ?? Buffer.byteLength(effectiveSystem, 'utf8')) + (liveBoundary?.toolBytes ?? 0)) / 4)
-        if (plan.kind === 'resume' && liveBoundary) {
-          const liveUsed = Math.max(liveBoundary.usage?.total ?? 0, liveBoundary.estimatedTokensUsed ?? 0)
-          const deltaTokens = estimateContent([...resumeToolResults(plan), ...plan.input])
-          if (liveBoundary.classification === 'unexpected' || liveUsed + deltaTokens >= localBudget) {
-            if (!(resumeToolResults(plan).length > 0 && this.#pending?.state === 'parked' && this.#lateBatch.length > 0)) {
-              plan = { kind: 'fresh', replay: messages }
-              planReason = 'input_overflow'
-            } else {
-              this.#deferredRebuild = true
-            }
-          }
-        }
-        if (plan.kind === 'fresh') {
-          const freshEstimate = estimateContent(messages) + overheadTokens
-          if (freshEstimate >= localBudget) {
-            throw Object.assign(
-              new Error(`AGY local context budget (${localBudget} tokens) exceeded (~${freshEstimate} tokens); compact before retrying.`),
-              { code: 'AGY_PREFIX_TRIM' },
-            )
-          }
-        }
-      }
-
-      let replay, history, resumedInput, resultBlocksById, spilledDeliveryById
+      const checkBudget = Number.isSafeInteger(localBudget) && localBudget > 0
+      // AGY's serializer uses the last generation and its local estimate. Do
+      // not add those two views or strip cache traffic and generation output.
+      const liveUsed = liveBoundary && Math.max(liveBoundary.usage?.total ?? 0, liveBoundary.estimatedTokensUsed ?? 0)
+      let replay, history, resumedInput, resultBlocksById, spilledDeliveryById, freshEstimate
       const filterOutboundBlocks = (blocks, role) => {
         const cleaned = stripHarnessDevContextFromBlocks(blocks, { role, onWarn: this.#options.onWarn })
         return cleaned.length > 0 ? cleaned : (blocks.length > 0 ? [{ type: 'text', text: '[Context omitted]' }] : blocks)
+      }
+      const projectResumeDeliveries = async (results, pending) => {
+        const detached = results.length > 0 && pending?.state === 'detached'
+        const deliveredIds = detached ? pending.deliveredIds : undefined
+        const effectiveResults = deliveredIds?.size
+          ? results.filter(r => !deliveredIds.has(String(r.toolCallId ?? r.source?.callId ?? '')))
+          : results
+        return await Promise.all(effectiveResults.map(async result => {
+          const callId = String(result.toolCallId ?? result.source?.callId ?? '')
+          const spilled = spilledDeliveryById?.get(callId)
+          if (spilled && !detached) return { callId, payload: spilled }
+          const resultOptions = { allMessages: messages, resolveImage,
+            resultBlocks: spilled?.mcp?.content ?? resultBlocksById?.get(callId) }
+          const payload = detached
+            ? await lateToolResultPrompt(result, resultOptions)
+            : await toolResultDelivery(result, resultOptions)
+          return { callId, payload }
+        }))
+      }
+      const projectedResumeTokens = (deliveries, prompts) => admissionTokens([
+        ...prompts.flat(),
+        ...deliveries.flatMap(({ payload }) => Array.isArray(payload)
+          ? payload : [...(payload.mcp?.content ?? []), ...(payload.prompt ?? [])]),
+      ])
+      const resumeOverflow = (deliveries, prompts) => checkBudget && liveBoundary &&
+        (liveBoundary.classification === 'unexpected' || liveUsed + projectedResumeTokens(deliveries, prompts) >= localBudget)
+      const rejectBudget = estimate => {
+        throw Object.assign(
+          new Error(`AGY local context budget (${localBudget} tokens) exceeded (~${estimate} tokens); compact before retrying.`),
+          { code: 'AGY_PREFIX_TRIM' },
+        )
+      }
+      const admitFreshReplay = () => {
+        if (!checkBudget || plan.kind !== 'fresh') return
+        const projectedOverhead = Math.ceil((Buffer.byteLength(effectiveSystem, 'utf8') +
+          (eagerTools.length || lazyTools.length ? Buffer.byteLength(toolsKey, 'utf8') : 0)) / 4)
+        // A previous request's native overhead is only relevant with the
+        // same prompt and tool schema, including after in-place MCP refresh.
+        const nativeOverhead = oldSystemKey === systemKey && oldToolsKey === toolsKey
+          ? liveBoundary?.overheadTokens ??
+            Math.ceil(((liveBoundary?.systemBytes ?? 0) + (liveBoundary?.toolBytes ?? 0)) / 4)
+          : 0
+        freshEstimate = admissionTokens(replay, history) + Math.max(projectedOverhead, nativeOverhead)
+        if (freshEstimate >= localBudget) rejectBudget(freshEstimate)
       }
       const prepare = async () => {
         if (this.#process?.canImport && plan.kind === 'resume') {
@@ -1706,7 +1733,13 @@ export class AgyBridgeHost {
               // to a DSH-readable private temp file and return a <=10 KiB inline
               // head preview + read/grep locator on the HOT ACP session (0 rebuild!).
               try {
-                const spilled = await this.#setup(this.#spillLargeTextToolResult(result, blocks, messages))
+                const spilled = await this.#setup(this.#spillLargeTextToolResult(result, blocks, messages).then(async output => {
+                  // A timed-out/aborted preparation can leave the underlying
+                  // filesystem write running; do not keep its unpublished copy.
+                  if (cleaningSpills) await fs.unlink(output.spilled.path).catch(() => {})
+                  else unpublishedSpills.add(output.spilled.path)
+                  return output
+                }))
                 spilledDeliveryById.set(callId, spilled)
               } catch (err) {
                 this.#options.onWarn?.(`agy2dsh: failed to spill large tool result (${err?.message ?? err}); falling back to SQLite history rebuild`)
@@ -1718,24 +1751,14 @@ export class AgyBridgeHost {
           const tail = await this.#setup(Promise.all(plan.input.map(async m =>
             projectPrompt(filterOutboundBlocks(await toAcpContentBlocks(m.content, resolveImage), m.role), m.id, 0, m.role))))
           const budget = stepByteLimit('user')
-          // A detached result may arrive with a larger envelope than a live
-          // reply. Use the actual envelope rather than a guessed allowance.
-          const late = []
-          if (!anyNeedsSqlite && isDetachedResume) {
-            for (const result of results) {
-              const callId = String(result.toolCallId ?? result.source?.callId ?? '')
-              if (deliveredIds?.has(callId)) continue
-              const spilled = spilledDeliveryById.get(callId)
-              late.push(...(await lateToolResultPrompt(result, {
-                allMessages: messages,
-                resultBlocks: spilled?.mcp?.content ?? resultBlocksById.get(callId),
-              })))
-            }
-          }
           const prompts = tail.map(item => item.prompt)
           const hasPromptParts = tail.some(item => Boolean(item?.promptParts))
+          // Use the same projected MCP previews and detached envelopes as
+          // dispatch. An already-delivered receipt is not part of this delta.
+          const deliveries = anyNeedsSqlite ? [] : await this.#setup(projectResumeDeliveries(results, this.#pending))
+          const late = deliveries.flatMap(({ payload }) => Array.isArray(payload) ? payload : [])
           const promptOverflow = Buffer.byteLength(promptText([...late, ...prompts.flat()])) > budget
-          const needsRebuild = anyNeedsSqlite || hasPromptParts || promptOverflow
+          const needsRebuild = anyNeedsSqlite || hasPromptParts || promptOverflow || resumeOverflow(deliveries, prompts)
           if (needsRebuild) {
             if (results.length > 0 && this.#pending?.state === 'parked' && this.#lateBatch.length > 0) {
               // Never silently drop late concurrent sibling tool calls on rebuild:
@@ -1765,12 +1788,31 @@ export class AgyBridgeHost {
             checkStepBudget(msg.role, body, { messageId: msg.id, reason: 'unsupported-worker' })
           }
         }
+        if (plan.kind === 'resume' && !this.#process?.canImport && checkBudget && liveBoundary) {
+          const deliveries = await this.#setup(projectResumeDeliveries(resumeToolResults(plan), this.#pending))
+          const prompts = await this.#setup(Promise.all(plan.input.map(async m =>
+            filterOutboundBlocks(await inputBlocks(m, resolveImage), m.role))))
+          if (resumeOverflow(deliveries, prompts)) {
+            if (resumeToolResults(plan).length > 0 && this.#pending?.state === 'parked' && this.#lateBatch.length > 0) {
+              this.#deferredRebuild = true
+              resumedInput = []
+              plan = { ...plan, deferRebuildForLateBatch: true }
+            } else {
+              plan = { kind: 'fresh', replay: messages }
+              planReason = 'input_overflow'
+            }
+          }
+        }
         if (plan.kind === 'resume') return
+        // prepare() is also called by checkpoint and session/load fallbacks.
+        // A plan promotion must not reuse projections left by an earlier plan.
+        history = undefined
         if (!this.#process?.canImport) {
           replay = filterOutboundBlocks(
             await this.#setup(replayPrompt(plan.replay, { allMessages: messages, resolveImage })),
             'user',
           )
+          admitFreshReplay()
           return
         }
         // A checkpoint before a tool result or a foreign provider's reply
@@ -1807,6 +1849,7 @@ export class AgyBridgeHost {
         }
         replay = projection.prompt
         checkStepBudget('user', promptText(replay))
+        admitFreshReplay()
       }
       // Preserve an already parked ACP handoff if validation fails. A new
       // process advertises its exact storage capability during initialize.
@@ -1966,7 +2009,7 @@ export class AgyBridgeHost {
           step.controller.signal.throwIfAborted()
           await this.#setup(this.#unloadConversation())
           const prevUsed = this.#contextTokens
-          const estimated = estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
+          const estimated = freshEstimate ?? estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
           candidate.rebuilt = true
           candidate.imported = true
           candidate.estimatedContextTokens = Math.max(estimated, prevUsed > 0 ? prevUsed : 0)
@@ -2024,7 +2067,7 @@ export class AgyBridgeHost {
         candidate.lastGeneration = this.#initialGeneration(sid, options.model)
         if (previous) {
           candidate.rebuilt = true
-          candidate.estimatedContextTokens = estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
+          candidate.estimatedContextTokens = freshEstimate ?? estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
         }
         this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
         this.#conversation = candidate
@@ -2100,39 +2143,14 @@ export class AgyBridgeHost {
           await step.done.promise
           return
         }
-        const deliveredIds = detached ? pending?.deliveredIds : undefined
-        const effectiveResults = deliveredIds?.size
-          ? results.filter((r) => !deliveredIds.has(String(r.toolCallId ?? r.source?.callId ?? '')))
-          : results
-        // Image resolution may outlive cancellation. Race only the read, never
-        // the side effect that dispatches the continuation or settles MCP.
-        const deliveries = effectiveResults.length > 0
-          ? await Promise.race([
-              Promise.all(effectiveResults.map(async (result) => {
-                const callId = String(result.toolCallId ?? result.source?.callId ?? '')
-                const spilled = spilledDeliveryById?.get(callId)
-                if (spilled) {
-                  if (!detached) return { callId, payload: spilled }
-                  return {
-                    callId,
-                    payload: await lateToolResultPrompt(result, {
-                      allMessages: messages,
-                      resultBlocks: spilled.mcp.content,
-                    }),
-                  }
-                }
-                const resultOptions = { allMessages: messages, resolveImage, resultBlocks: resultBlocksById?.get(callId) }
-                const payload = detached
-                  ? await lateToolResultPrompt(result, resultOptions)
-                  : await toolResultDelivery(result, resultOptions)
-                return { callId, payload }
-              })),
-              step.interrupted.promise,
-            ])
-          : []
+        // Use the same delivery projection as admission. A hold deadline
+        // may have changed a parked result into a detached prompt meanwhile.
+        const deliveries = results.length > 0
+          ? await Promise.race([projectResumeDeliveries(results, pending), step.interrupted.promise]) : []
         const tailBlocks = resumedInput ?? await Promise.race([
           Promise.all(plan.input.map(async m => filterOutboundBlocks(await inputBlocks(m, resolveImage), m.role))), step.interrupted.promise,
         ])
+        if (resumeOverflow(deliveries, tailBlocks)) rejectBudget(liveUsed + projectedResumeTokens(deliveries, tailBlocks))
         step.controller.signal.throwIfAborted()
         if (detached) {
           this.#releasePending()
@@ -2140,6 +2158,7 @@ export class AgyBridgeHost {
           this.#prompt(outbound.length > 0
             ? outbound
             : [{ type: 'text', text: 'Continue the current task from the completed tool results. Do not repeat completed calls.' }])
+          for (const { callId } of deliveries) unpublishedSpills.delete(spilledDeliveryById?.get(callId)?.spilled.path)
         } else {
           const steer = [...deliveries.flatMap((d) => d.payload.prompt ?? []), ...tailBlocks.flat()]
           if (steer.length > 0) {
@@ -2167,6 +2186,7 @@ export class AgyBridgeHost {
               if (item && !item.settled) {
                 item.settled = true
                 item.settle(payload.mcp)
+                unpublishedSpills.delete(payload.spilled?.path)
               }
             }
             if (this.#lateBatch.length > 0) {
@@ -2198,9 +2218,11 @@ export class AgyBridgeHost {
       if (!beforeRetirement || !this.#pending) this.#fail(err)
       throw err
     } finally {
+      cleaningSpills = true
       options.signal?.removeEventListener('abort', onAbort)
       if (this.#step === step) this.#step = undefined
       this.#armIdleStop()
+      if (unpublishedSpills.size > 0) await Promise.allSettled([...unpublishedSpills].map(file => fs.unlink(file)))
     }
   }
 
