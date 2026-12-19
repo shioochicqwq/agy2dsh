@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { apply as applyRoot } from '../src/index.mjs'
 import { AGY_PROVIDER_ID as provider, isSupportedDshVersion, normalizeConfig } from '../src/config.mjs'
+import { deriveModelEfforts } from '../src/acp/agy-protocol-adapter.mjs'
 import { nativeTokenPath } from '../src/acp/agy-auth.mjs'
 import { AgyStateStore } from '../src/acp/state-store.mjs'
 import { conversationStorePath } from '../src/acp/conversation-store.mjs'
@@ -17,6 +18,30 @@ import { createHostActionHandler, hostActionPolicy } from '../src/webui/host-act
 const neon = 'gemini-4-neon'
 const claude = 'claude-sonnet-5-5'
 const route = { provider }
+
+
+test('ACP catalog orders thinking levels without changing current or default effort', () => {
+  const nativeOrder = ['high', 'xhigh', 'medium', 'low']
+  const availableModels = nativeOrder.map(id => ({ modelId: `${neon}-${id}` }))
+  const inactive = deriveModelEfforts({ baseModelId: neon, availableModels, currentModelId: claude })
+  assert.deepEqual(inactive.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(inactive.defaultEffort, 'high')
+
+  const effortOption = { currentValue: 'medium', options: [{ value: 'medium', name: 'Native Medium' }] }
+  const active = deriveModelEfforts({ baseModelId: neon, availableModels, currentModelId: neon, effortOption })
+  assert.deepEqual(active.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(active.efforts[1].name, 'Native Medium')
+  assert.equal(active.defaultEffort, 'medium')
+})
+
+test('ACP thought_level fallback orders known levels and preserves custom options', () => {
+  const options = ['high', 'custom', 'xhigh', 'medium', 'low'].map(value => ({ value, name: value }))
+  const effortOption = { currentValue: 'high', options }
+  const result = deriveModelEfforts({ baseModelId: neon, currentModelId: neon, effortOption })
+  assert.deepEqual(result.efforts.map(e => e.id), ['low', 'custom', 'medium', 'high', 'xhigh'])
+  assert.equal(result.defaultEffort, 'high')
+  assert.equal(options[0].value, 'high')
+})
 
 function isolated(t) {
   const root = mkdtempSync(join(tmpdir(), 'agy-catalog-'))

@@ -126,6 +126,17 @@ const KNOWN_EFFORT_NAMES = {
 	max: 'Max',
 };
 
+
+const EFFORT_ORDER = new Map(['off', ...Object.keys(KNOWN_EFFORT_NAMES)].map((id, rank) => [id, rank]));
+
+function orderEffortsForDisplay(efforts) {
+	// Keep provider-specific levels in their original slots; only order known levels.
+	const known = efforts.filter(({ id }) => EFFORT_ORDER.has(id))
+		.sort((a, b) => EFFORT_ORDER.get(a.id) - EFFORT_ORDER.get(b.id));
+	let i = 0;
+	return efforts.map((entry) => EFFORT_ORDER.has(entry.id) ? known[i++] : entry);
+}
+
 /** The active AGY model acknowledgement; absent when an older reply omits
  * config options. Do not treat a different reported value as successful. */
 export function currentAgyModel(configOptions) {
@@ -195,7 +206,7 @@ export function deriveModelEfforts({ baseModelId, availableModels, currentModelI
 		}
 		if (matched.length > 0) {
 			return {
-				efforts: matched,
+				efforts: orderEffortsForDisplay(matched),
 				...(baseModelId === currentModelId && effortOption?.currentValue && seen.has(effortOption.currentValue)
 					? { defaultEffort: effortOption.currentValue }
 					: { defaultEffort: matched[0].id }),
@@ -208,7 +219,7 @@ export function deriveModelEfforts({ baseModelId, availableModels, currentModelI
 	}
 	if (baseModelId === currentModelId && effortChoices.length > 0) {
 		return {
-			efforts: effortChoices.map((c) => ({ id: c.value, name: c.name })),
+			efforts: orderEffortsForDisplay(effortChoices.map((c) => ({ id: c.value, name: c.name }))),
 			...(effortOption?.currentValue ? { defaultEffort: effortOption.currentValue } : {}),
 		};
 	}
