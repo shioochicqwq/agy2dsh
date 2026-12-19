@@ -11,6 +11,10 @@ export const ANTIGRAVITY_IDENTITY = [
 const DSH_OPENER = 'You are an AI agent powered by DeepSeek Harness.'
 const CREATOR_ADDENDUM = 'You help the user customize DeepSeek Harness itself.'
 const CODING_PERSONA = model => `You are a coding agent powered by the ${model} model.`
+// A mid-session model switch leaves the leading system message's stock persona
+// frozen at the model that rendered it. Match any stock coding persona so the
+// DSH harness identity is still replaced with the AGY identity.
+const STOCK_CODING_PERSONA_RE = /^You are a coding agent powered by the [^\n]+? model\.(?=\n|$)/
 
 export function antigravityIdentityFor({ provider, enabled = true } = {}) {
   return enabled && provider === 'antigravity-acp'
@@ -43,6 +47,15 @@ export function withAgyIdentity(system, { provider, model, enabled = true } = {}
     // Creator's exact extra instruction remains active after replacing its identity.
     if (text === `${prefix} ${CREATOR_ADDENDUM}` || text.startsWith(`${prefix} ${CREATOR_ADDENDUM}\n\n`)) {
       return `${ANTIGRAVITY_IDENTITY}\n\n${text.slice(prefix.length + 1)}`
+    }
+  }
+  if (!persona) {
+    const match = STOCK_CODING_PERSONA_RE.exec(text)
+    if (match) {
+      persona = match[0]
+      if (text.startsWith(`${persona} ${CREATOR_ADDENDUM}`)) {
+        return `${ANTIGRAVITY_IDENTITY}\n\n${text.slice(persona.length + 1)}`
+      }
     }
   }
   const minimal = 'You are a helpful software engineer assistant.'
