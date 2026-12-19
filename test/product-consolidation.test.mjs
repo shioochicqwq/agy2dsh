@@ -26,6 +26,8 @@ test('Antigravity identity is exact, provider-local and idempotent; does not rew
     assert.equal(withAgyIdentity(original, { ...selected, provider: 'cpa' }), original)
     assert.equal(withAgyIdentity('Summarize the conversation.', selected), 'Summarize the conversation.')
   }
+  const stale = `${opener}\n\nYou are a coding agent powered by the deepseek-flash model.\n\nKeep project instructions.`
+  assert.equal(withAgyIdentity(stale, route), ANTIGRAVITY_IDENTITY + '\n\nKeep project instructions.')
   assert.equal(withAgyIdentity(system, { ...route, enabled: false }), system)
   assert.equal(withAgyIdentity(`${opener}\n\nYou are my custom persona.`, route),
     `${opener}\n\nYou are my custom persona.`)
