@@ -150,7 +150,7 @@ async function appendContinuationAndRestore(session, turn) {
   session.append('step/end', { turn, step: 1 })
   session.append('turn/end', { turn, reason: 'complete' })
   return restoreReleasedV4Artifact({
-    header: session.header,
+    header: { ...session.header, delegationDepth: session.header.delegationDepth ?? 0 },
     inheritedEventCount: 0,
     events: session.snapshotEvents(),
   }, KNOWN_SESSION_EVENT_TYPES)
