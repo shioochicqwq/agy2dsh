@@ -16,6 +16,7 @@ import { prepareHistory, writeHistory } from '../src/acp/native-history.mjs'
 import { hasNativeGaps } from '../src/acp/native-sources.mjs'
 import {
   importNativeSession,
+  projectNativeStepsToEvents,
   scanNativeSessions,
 } from '../src/acp/native-import.mjs'
 import { proto } from '../src/acp/protobuf.mjs'
@@ -40,6 +41,23 @@ async function loadDshModule(specifier) {
     return await import(pathToFileURL(req.resolve(specifier)).href)
   }
 }
+
+test('native import reserves a single empty system head for assistant-first history, but not for empty history', () => {
+  assert.deepEqual(projectNativeStepsToEvents({
+    steps: [{ idx: 0, type: 14, text: '  ' }, { idx: 1, type: 101, text: 'Not imported' }],
+  }), { events: [], turns: 0 })
+
+  const { events, turns } = projectNativeStepsToEvents({
+    steps: [{ idx: 0, type: 15, text: 'Imported reply' }, { idx: 1, type: 14, text: 'Next question' }],
+  })
+  const surface = events.filter(([, , options]) => options?.surfaceOp)
+  assert.equal(turns, 2)
+  assert.deepEqual(events.slice(0, 2), [['turn/start', { turn: 1 }], ['step/start', { turn: 1, step: 1 }]])
+  assert.deepEqual(surface.map(([type]) => type), ['system/message', 'assistant/message', 'user/message'])
+  assert.deepEqual(surface[0][1].message.content, [])
+  assert.equal(surface[1][1].message.content[0].text, 'Imported reply')
+  assert.equal(surface[2][1].content[0].text, 'Next question')
+})
 
 async function populateNativeConversation(f, {
   agent = '',
@@ -111,6 +129,31 @@ async function createRealDshSession({ cwd, presetId }) {
   const session = Session.fromData(data, { mode: 'create' })
   const validateLog = (events) => validateSessionLog(header, events, 0)
   return { session, sessionId: id, validateSessionLog: validateLog }
+}
+
+// A normal continuation admits preset instructions after the imported
+// history; native persisted-log restore is stricter than live Session.append.
+async function appendContinuationAndRestore(session, turn) {
+  const { restoreReleasedV4Artifact } = await loadDshModule('@deepseek-ai/dsh-session-format-v3-to-v4')
+  const { KNOWN_SESSION_EVENT_TYPES } = await loadDshModule('@deepseek-ai/dsh-session')
+  session.append('turn/start', { turn })
+  session.append('step/start', { turn, step: 1 })
+  session.append('system/message', {
+    turn, step: 1,
+    message: {
+      id: `msg_${randomUUID()}`,
+      role: 'system',
+      source: { kind: 'system-prompt', sections: [{ name: 'fixture', order: 0, state: 'active', contentIndex: 0 }] },
+      content: [{ type: 'text', text: 'Preset instructions for the continuation.' }],
+    },
+  }, { surfaceOp: 'append' })
+  session.append('step/end', { turn, step: 1 })
+  session.append('turn/end', { turn, reason: 'complete' })
+  return restoreReleasedV4Artifact({
+    header: session.header,
+    inheritedEventCount: 0,
+    events: session.snapshotEvents(),
+  }, KNOWN_SESSION_EVENT_TYPES)
 }
 
 function createFakeAcpConnector() {
@@ -275,7 +318,7 @@ test('pure Provider import is read-only, preserves source SHA-256, projects DSH 
   assert.deepEqual(readdirSync(f.dir).filter((name) => name.endsWith('.db')), [`${src.nativeId}.db`])
   assert.equal(store.listResources(imported.sessionId).length, 0)
 
-  // Projected DSH event log strictly satisfies DSH 0.3.0-rc.2 format v4 validation
+  // Verify live projection first, then verify the released V4 restore gate.
   const snapshot = liveSession.snapshotEvents()
   validateLogFn(snapshot)
   const derived = liveSession.deriveMessages()
@@ -288,6 +331,11 @@ test('pure Provider import is read-only, preserves source SHA-256, projects DSH 
   assert.match(assistantText, /The repository is demo-repo v1\.0\.0\./)
   const selectionEvent = snapshot.findLast((e) => e.type === 'model/selection')
   assert.equal(selectionEvent?.data?.provider, 'antigravity-acp')
+  const surface = snapshot.filter((event) => event.surfaceOp)
+  assert.deepEqual(surface.map((event) => event.type), ['system/message', 'user/message', 'assistant/message'])
+  assert.deepEqual(surface[0].data.message.content, [])
+  assert.deepEqual(surface[0].data.message.source, { kind: 'system-prompt', sections: [] })
+  await appendContinuationAndRestore(liveSession, 2)
 
   // Duplicate import is blocked and scan shows imported badge
   await assert.rejects(
@@ -393,6 +441,8 @@ test('checkpointed native AGY conversations project the checkpoint summary and p
   assert.match(derived[0].content[0].text, /Auth refactor checkpoint/)
   assert.match(derived[0].content[0].text, /JWT middleware refactor/)
   assert.equal(derived[1].content[0].text, 'Now update login tests.')
+  assert.equal(liveSession.snapshotEvents().find((event) => event.surfaceOp)?.type, 'system/message')
+  await appendContinuationAndRestore(liveSession, 3)
 })
 
 test('host-actions enforces strict validation, read-only gating, and safe sanitized output for native session import', async () => {

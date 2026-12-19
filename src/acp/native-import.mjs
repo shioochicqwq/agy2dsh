@@ -551,6 +551,30 @@ export function projectNativeStepsToEvents({
     turnOpen = true
     events.push(['turn/start', { turn }])
   }
+  const openStep = () => {
+    openTurn()
+    step++
+    events.push(['step/start', { turn, step }])
+    stepOpen = true
+    if (turn === 1 && step === 1) {
+      // Reserve DSH's protected surface head before history. The preset will
+      // admit the real system prompt on continuation; this adds no prompt text.
+      events.push([
+        'system/message',
+        {
+          turn,
+          step,
+          message: {
+            id: makeMessageId(),
+            role: 'system',
+            source: { kind: 'system-prompt', sections: [] },
+            content: [],
+          },
+        },
+        { surfaceOp: 'append' },
+      ])
+    }
+  }
   const closeStep = () => {
     if (!stepOpen) return
     events.push(['step/end', { turn, step }])
@@ -563,19 +587,26 @@ export function projectNativeStepsToEvents({
     turnOpen = false
   }
 
-  if (checkpointPrefix) {
+  const appendUserMessage = (text) => {
     openTurn()
-    const header = checkpointPrefix.title ? `[Imported AGY checkpoint: ${checkpointPrefix.title}]` : '[Imported AGY checkpoint summary]'
+    const reserveHead = turn === 1 && step === 0
+    if (reserveHead) openStep()
     events.push([
       'user/message',
       {
         id: makeMessageId(),
         role: 'user',
         source: { kind: 'user' },
-        content: [{ type: 'text', text: `${header}\n\n${checkpointPrefix.summary.trim()}` }],
+        content: [{ type: 'text', text }],
       },
       { surfaceOp: 'append' },
     ])
+    if (reserveHead) closeStep()
+  }
+
+  if (checkpointPrefix) {
+    const header = checkpointPrefix.title ? `[Imported AGY checkpoint: ${checkpointPrefix.title}]` : '[Imported AGY checkpoint summary]'
+    appendUserMessage(`${header}\n\n${checkpointPrefix.summary.trim()}`)
     closeTurn()
   }
 
@@ -586,10 +617,7 @@ export function projectNativeStepsToEvents({
       const text = assistantChunks.map((c) => c.trim()).filter(Boolean).join('\n\n')
       assistantChunks = []
       if (!text) return
-      if (!turnOpen) openTurn()
-      step++
-      events.push(['step/start', { turn, step }])
-      stepOpen = true
+      openStep()
       events.push([
         'assistant/message',
         {
@@ -614,17 +642,7 @@ export function projectNativeStepsToEvents({
         closeTurn()
         const text = (item.text || '').trim()
         if (!text) continue
-        openTurn()
-        events.push([
-          'user/message',
-          {
-            id: makeMessageId(),
-            role: 'user',
-            source: { kind: 'user' },
-            content: [{ type: 'text', text }],
-          },
-          { surfaceOp: 'append' },
-        ])
+        appendUserMessage(text)
       } else if (item.type === 15) {
         if (item.text?.trim()) assistantChunks.push(item.text.trim())
         for (const call of item.calls ?? []) {
