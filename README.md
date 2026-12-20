@@ -1,6 +1,6 @@
 # agy2dsh
 
-通过 Antigravity CLI 提供的官方 ACP 接入 DeepSeek Harness（DSH），将其转化为标准 DSH `LlmAdapter`，把上下文压缩、前端交互、工具调度、权限模式与系统提示词交由 DSH 及其插件生态自由掌控。
+agy2dsh 是 DeepSeek Harness（DSH）的 Antigravity ACP 适配插件，通过官方 ACP 协议与扩展机制，实现 Antigravity 与 DSH 工具生态、会话管理及交互界面的集成。插件通过 Antigravity CLI（`agy acp`）将 Antigravity 的模型能力注册为标准 DSH `LlmAdapter`，上下文压缩、前端交互、工具调度、权限模式与系统提示词由 DSH 及其插件生态提供和管理。
 
 架构边界与历史预设说明见 [架构定位与职责边界](docs/architecture-scope.md)。
 
@@ -20,7 +20,7 @@
 
 DSH 版本兼容性以对应 [Release](https://github.com/shioochicqwq/agy2dsh/releases) 的说明为准。
 
-插件会自动扫描匹配本地的 AGY，如果未安装 AGY CLI 则会安装。
+插件会自动查找并匹配本地 AGY；若未安装 AGY CLI，则按官方来源下载并安装。
 
 ### 从 GitHub Releases 安装（推荐）
 
@@ -60,26 +60,26 @@ dsh plugin --profile web add "$(pwd)"
 
 ## 核心功能
 
-### 1. 走出 AGY
+### 1. Antigravity ACP 集成
 
-- 通过 Antigravity ACP 接入 DSH，复用 AGY 登录状态，自动发现可用模型及推理档位，无需 API Key 或反代服务。
-- 通过官方 `--agent agy2dsh-bridge` 参数加载 `config/agents/agy2dsh-bridge.md`，声明 `tools: []` 与 `excludeDefaultComponents: true`，剥离 AGY 官方提示词与内置工具，由 DSH 完整掌控系统提示词。
+- 通过 Antigravity ACP 接入 DSH，复用 AGY 登录状态，自动发现可用模型及推理档位，无需 API Key 或反向代理服务。
+- 通过官方 `--agent agy2dsh-bridge` 参数加载 `config/agents/agy2dsh-bridge.md`，使用官方 Custom Agent 的 `tools: []` 与 `excludeDefaultComponents: true` 配置来控制 AGY 默认提示词与内置工具；会话中的具体系统提示词和工具由 DSH 提供和管理。
 - 在 `antigravity-acp` 出站边界过滤 DSH 默认系统提示词头 **You are an AI agent powered by DeepSeek Harness.** 和 `harness-dev-context`，使用 AGY 原生 Identity，避免因 DSH 默认身份触发上游 429，不影响其他提供商与自定义身份。
 
-### 2. 使用你喜欢的 Agent Loop / 工具 / 提示词
+### 2. Agent Loop、工具与提示词
 
 - 默认支持 DSH 原生四种 Agent 预设。
 - 支持并行工具调用、工具懒加载、动态工具更新及多模态工具结果，优化提示词缓存与超长工具输出处理。
-- 兼容 DSH 插件生态，可搭配第三方插件使用，自由修改 Agent Loop、提示词及工具集等。
+- 兼容 DSH 插件生态，可与第三方插件配合使用，并支持修改或替换 Agent Loop、提示词及工具集。
 
-### 3. 接管上下文
+### 3. 上下文同步与管理
 
-- 使用 DSH 压缩器，避免 AGY 静默截断历史，自动适应不同模型的实际上下文容量。
+- 使用 DSH 压缩器管理上下文，适配不同模型的实际上下文容量，减少 AGY 静默截断历史的情况。
 - 针对 AGY ACP 的输入限制，自动将超过 10 KiB 的纯文本工具输出保存为文件并提供预览，支持超长单段文本拆分输入。
 - 当压缩器使用 `antigravity-acp` 模型且输入超过 ACP 限制时，自动收缩超长纯文本工具输出，并支持配置可选的非 AGY 压缩回退模型。
-- 支持通过官方钩子实现步级上下文管理，避免在轮次中途上下文超限。
+- 支持通过官方步级钩子进行轮次内上下文管理，降低中途上下文超限的风险。
 - 基于 AGY 的 SQLite 重建历史，支持会话内切换 AGY / 非 AGY 模型、回退、分叉及跨模型续接。
-- 官方自动压缩机制仍有小概率被触发，插件保留 90% 安全余量与官方步级钩子，并在漏网触发时允许移除 AGY 压缩产生的自动检查点并由 DSH 重新压缩。
+- AGY 自动压缩机制仍可能被触发；插件保留 90% 安全余量与官方步级钩子，以优先触发 DSH 压缩，并支持在 AGY 自动压缩生成检查点后移除该检查点，由 DSH 重新压缩。
 
 ### 4. 数据显示
 
@@ -88,7 +88,7 @@ dsh plugin --profile web add "$(pwd)"
 
 ### 5. 权限模式
 
-- 统一使用 DSH 官方三档权限模式，摆脱 AGY 复杂的权限审批。
+- 与 DSH 权限系统集成：使用 DSH 官方三档权限模式，权限策略由 DSH 管理，并通过参数映射应用于 AGY 调用。
 - Linux 宿主支持可选 bubblewrap（`bwrap`）进程级文件系统隔离，在 `read-only` 缺少可用隔离时拒绝启动。
 
 ### 6. 原生会话导入
