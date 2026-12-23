@@ -1,6 +1,6 @@
 # 安装、升级与卸载
 
-`agy2dsh` 是面向 **DSH `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4`** 的纯 Antigravity ACP 模型提供商插件（零内置预设、不劫持 `agent-loop`）。兼容运行环境支持 **Linux x64（glibc）、Windows x64 与 Android arm64/Termux**。使用远程客户端时，请在运行 DSH 的宿主安装。架构边界见[架构定位与职责边界](architecture-scope.md)，平台与版本范围见[兼容说明](compatibility.md)。
+`agy2dsh` 是面向 **DSH `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` / `0.4.0-alpha.1`（预览）** 的纯 Antigravity ACP 模型提供商插件（零内置预设、不劫持 `agent-loop`）。兼容运行环境支持 **Linux x64（glibc）、Windows x64 与 Android arm64/Termux**。使用远程客户端时，请在运行 DSH 的宿主安装。架构边界见[架构定位与职责边界](architecture-scope.md)，平台与版本范围见[兼容说明](compatibility.md)。
 
 ## 安装
 
@@ -50,7 +50,7 @@
 |---|---|
 | 显示未安装、未登录或登录过期 | 确认 AGY 在运行 DSH 的用户环境中可用，完成官方登录后刷新宿主状态 |
 | 官方 `agy` 解析或 SQLite 自检失败 | 检查手动配置的 `agy` 路径、本机登录状态、Google 存储访问与磁盘空间；若提示 `AGY_SQLITE_SCHEMA_INCOMPATIBLE` 或 `AGY_SQLITE_PROTOBUF_INCOMPATIBLE`，说明本机 `agy` 版本与当前插件 SQLite 契约不适配，请记录错误中的版本、DDL 哈希与差异字段并同步更新插件 |
-| 未看到 AGY 模型 | 确认插件已在当前 profile 启用且 DSH 版本满足 `^0.3.0-rc.2`（实测 rc.2/rc.3/rc.4）。AGY 模型位于模型选择器的 **Antigravity (ACP)** 分组下 |
+| 未看到 AGY 模型 | 确认插件已在当前 profile 启用且 DSH 版本满足 `^0.3.0-rc.2` 或 `0.4.0-alpha.1`。AGY 模型位于模型选择器的 **Antigravity (ACP)** 分组下 |
 | 历史版本（如 `agy-native`）的旧会话 | 历史 5 个预设保留在本地仓库 Git 历史版本（`v0.3.3` 及更早提交）中；当前纯 Provider 版本不再内置预设。如需继续本地 AGY CLI 对话，可通过设置页「导入原生 AGY 会话」以纯只读方式导入到当前默认 DSH 预设 |
 | 超限、摘要失败或会话恢复失败 | 参照[设置与恢复说明](host-actions.md)，保留原会话和状态目录 |
 

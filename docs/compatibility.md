@@ -1,12 +1,12 @@
 # 平台与版本兼容范围
 
-`agy2dsh` 支持 **DSH `0.3.0-rc.2`、`0.3.0-rc.3` 与 `0.3.0-rc.4`**（`engines.dsh: ^0.3.0-rc.2`）。以下按运行 DSH 的宿主判断，远程客户端的操作系统不决定宿主使用哪个 AGY 包。架构定位见[架构定位与职责边界](architecture-scope.md)。
+`agy2dsh` 支持 **DSH `0.3.0-rc.2`、`0.3.0-rc.3` 与 `0.3.0-rc.4`**，并新增 **`0.4.0-alpha.1` 预览兼容**（`engines.dsh: ^0.3.0-rc.2 || 0.4.0-alpha.1`）。其他 0.4 版本未声明兼容。以下按运行 DSH 的宿主判断，远程客户端的操作系统不决定宿主使用哪个 AGY 包。架构定位见[架构定位与职责边界](architecture-scope.md)。
 
 ## 当前支持范围
 
 | 项目 | 范围 |
 |---|---|
-| DSH | 任意基于 DSH `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` 的 Web / Desktop / 自定义 profile。`engines.dsh` 与可选 peer 声明 `^0.3.0-rc.2`（实测 rc.2、rc.3、rc.4） |
+| DSH | DSH `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` 的 Web / Desktop / 自定义 profile，及 `0.4.0-alpha.1` 预览版本。`engines.dsh` 与可选 peer 声明 `^0.3.0-rc.2 \|\| 0.4.0-alpha.1`；实测版本以 CI 和 Release 为准 |
 | 宿主 | Linux x64（glibc）、Windows x64、Android arm64/Termux。Node `^24.22.3` 或 `>=26.13.1`，使用宿主内置 `node:sqlite`、子进程、标准输入输出与本机回环通信 |
 | AGY 运行环境 | 使用未经修改的官方 `agy`（优先手动指定路径 → 本机已有 `agy` → 托管拉取 Google 官方 manifest 最新正式版并做 SHA-512 校验）。不锁旧版本、不修改官方二进制、不禁用官方自动更新；Android/Termux arm64 使用 Google 官方 Android NDK arm64 构建 |
 | 其他平台 | Linux musl、Linux ARM64、macOS、非 Termux Android 与手机 PRoot 不在自动兼容运行环境的支持范围内 |

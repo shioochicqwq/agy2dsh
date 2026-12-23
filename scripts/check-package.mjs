@@ -11,7 +11,7 @@ const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 assert.equal(manifest.name, 'agy2dsh')
 assert.match(manifest.version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
 assert.equal(AGY2DSH_VERSION, manifest.version)
-assert.equal(manifest.engines.dsh, '^0.3.0-rc.2')
+assert.equal(manifest.engines.dsh, '^0.3.0-rc.2 || 0.4.0-alpha.1')
 assert.equal(DSH_SUPPORTED_RANGE, manifest.engines.dsh)
 assert.equal(isSupportedDshVersion(DSH_PINNED_VERSION), true)
 assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh'], DSH_SUPPORTED_RANGE)
@@ -36,7 +36,10 @@ for (const required of ['README.md', 'LICENSE', 'NOTICE', 'cordis.patch.yml', 'b
 const output = execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
   ['pack', '--dry-run', '--json', '--ignore-scripts'],
   { cwd: root, encoding: 'utf8', shell: process.platform === 'win32', env: { ...process.env, npm_config_loglevel: 'error' } })
-const [packed] = JSON.parse(output)
+// npm 11 emits an array, while npm 12 keys the report by package name.
+const packReport = JSON.parse(output)
+const packed = Array.isArray(packReport) ? packReport[0] : packReport[manifest.name]
+assert.ok(packed, 'missing npm pack report for package')
 assert.equal(packed.name, manifest.name)
 assert.equal(packed.version, manifest.version)
 const entries = packed.files.map(file => file.path)

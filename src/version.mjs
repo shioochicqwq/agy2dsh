@@ -39,11 +39,14 @@ function comparePrerelease(left, right) {
   return 0
 }
 
-/** Match the release set declared by `engines.dsh` (`^0.3.0-rc.2`). */
+/** Match the release set declared by `engines.dsh`; unvalidated 0.4 releases are not admitted. */
 export function isSupportedDshVersion(raw) {
   const version = parseVersion(raw)
   const minimum = parseVersion(DSH_PINNED_VERSION)
   if (!version || !minimum) return false
+  if (version.major === 0 && version.minor === 4 && version.patch === 0) {
+    return comparePrerelease(version.prerelease, ['alpha', 1]) === 0
+  }
   if (version.major !== 0 || version.minor !== 3) return false
   if (version.patch !== 0) return version.patch > 0
   return comparePrerelease(version.prerelease, minimum.prerelease) >= 0

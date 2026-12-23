@@ -583,7 +583,7 @@ export function projectNativeStepsToEvents({
   const closeTurn = () => {
     closeStep()
     if (!turnOpen) return
-    events.push(['turn/end', { turn, reason: 'complete' }])
+    events.push(['turn/end', { turn, reason: { kind: 'completed' } }])
     turnOpen = false
   }
 
@@ -675,7 +675,9 @@ export function projectNativeStepsToEvents({
 
 async function resolveDefaultAgyModel(ctx) {
   try {
-    const defaultSel = await ctx?.get?.('agentDefaultModel')?.getSelection?.()
+    const defaults = ctx?.get?.('agentDefaultModel')
+    const defaultSel = await (typeof defaults?.currentSelection === 'function'
+      ? defaults.currentSelection() : defaults?.getSelection?.())
     if (defaultSel?.provider === AGY_PROVIDER_ID && typeof defaultSel.model === 'string' && defaultSel.model) {
       return {
         provider: AGY_PROVIDER_ID,
@@ -696,19 +698,23 @@ async function resolveDefaultAgyModel(ctx) {
   return { provider: AGY_PROVIDER_ID, model: 'gemini-4-neon' }
 }
 
-function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
+export async function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
   const request = presetId ? { agentPreset: presetId } : {}
   if (typeof cwd === 'string' && cwd && existsSync(cwd)) {
     const resolvedCwd = path.resolve(cwd)
     try {
-      const workspaces = ctx?.get?.('workspaceRegistry')?.list?.() ?? []
-      const match = workspaces.find((ws) => typeof ws?.path === 'string' && path.resolve(ws.path) === resolvedCwd)
+      const registry = ctx?.get?.('workspaceRegistry')
+      // DSH 0.4 stores canonical directories on workspace environments instead
+      // of Workspace.path. Use the registry's own canonical lookup when present.
+      const match = typeof registry?.findByMainDirectory === 'function'
+        ? (await registry.findByMainDirectory(resolvedCwd))?.[0]
+        : (registry?.list?.() ?? []).find((ws) => typeof ws?.path === 'string' && path.resolve(ws.path) === resolvedCwd)
       if (match?.id) {
         request.workspaceId = match.id
         return request
       }
     } catch {
-      /* ignore workspace lookup failure */
+      /* The explicit cwd remains usable if workspace lookup fails. */
     }
     request.cwd = resolvedCwd
   }
@@ -782,7 +788,8 @@ export async function importNativeSession({
     if (!controller?.create) {
       throw makeImportError('DSH sessionController is unavailable', 'AGY_IMPORT_UNAVAILABLE')
     }
-    const created = await controller.create(resolveSessionCreateRequest(ctx, { cwd: inspected.cwd, presetId: normalizedPresetId }))
+    const request = await resolveSessionCreateRequest(ctx, { cwd: inspected.cwd, presetId: normalizedPresetId })
+    const created = await controller.create(request)
     sessionId = created.sessionId
     createdPresetId = created.agentPreset
     session = ctx.get('sessions')?.get?.(sessionId)

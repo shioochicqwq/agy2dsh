@@ -83,6 +83,8 @@ async function loadDshModules() {
   ])
   return {
     load,
+    dshVersion,
+    isDsh04: /^0\.4\./.test(dshVersion),
     Context: cordis.Context,
     Loader: loader.Loader,
     AgentPresetRegistry: dshAgentPresetRegistry.AgentPresetRegistry,
@@ -685,7 +687,10 @@ test('DSH 0.3.0-rc.2 Basic compacts between DSH tool steps and continues the sam
       }
     }())
     await ctx.plugin(mods.TokenMeter)
+    // 0.4 defaults to embedding a recent-message quote in the replacement
+    // summary. This test specifically asserts the old retained-tail policy.
     await ctx.plugin(mods.BasicCompactionEngine, { headroomTokens: 128, retainTokens: 1,
+      ...(mods.isDsh04 ? { retainTail: true, maxTokens: 4096, minSummaryTokens: 256 } : {}),
       summarizationProvider: 'fixture-summary', summarizationModel: 'digest' })
     const { agent, dispose } = await ctx.agents.create({
       sessionId: `sess_${randomUUID()}`, meta: { cwd: workDir, agentPreset: 'standard' },
@@ -905,14 +910,22 @@ test('Pure Provider never calls ctx.agents.setFactory or mutates agentPresets an
 
     // Now a third-party custom agent-loop plugin claims ctx.agents.setFactory freely without conflict!
     const customCreated = []
-    const disposeThirdPartyFactory = ctx.agents.setFactory({
-      async createAgent(_agentCtx, opts) {
-        customCreated.push(opts)
-        return {
-          agent: { id: opts.sessionId ?? 'custom-agent', session: { id: opts.sessionId ?? 'custom-agent' }, whenIdle: async () => {} },
-          dispose: async () => {},
-        }
+    const createFixtureAgent = async (_agentCtx, opts) => {
+      customCreated.push(opts)
+      return {
+        agent: { id: opts.sessionId ?? 'custom-agent', session: { id: opts.sessionId ?? 'custom-agent' }, whenIdle: async () => {} },
+        dispose: async () => {},
+      }
+    }
+    // 0.4 centralizes lifecycle ownership in AgentFactory.start; the old
+    // fixture still exercises the released 0.3 custom factory contract.
+    const disposeThirdPartyFactory = ctx.agents.setFactory(mods.isDsh04 ? {
+      async start(ownerCtx, request) {
+        assert.equal(request.kind, 'create')
+        return createFixtureAgent(ownerCtx, request)
       },
+    } : {
+      createAgent: createFixtureAgent,
       async resumeAgent() {
         throw new Error('not used')
       },

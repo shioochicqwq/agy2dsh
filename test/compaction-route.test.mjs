@@ -213,6 +213,8 @@ for (const preset of ['standard', 'third-party']) {
     const host = createRequire(join(cli, 'package.json'))
     assert.equal(isSupportedDshVersion(host('./package.json').version), true,
       `unsupported DSH ${host('./package.json').version}`)
+    const isDsh04 = /^0\.4\./.test(host('./package.json').version)
+    const quoteOptions = isDsh04 ? { quoteTokens: 256, maxSummaryOmissions: 0 } : {}
     const load = name => import(pathToFileURL(host.resolve(`@deepseek-ai/${name}`)).href)
     const { Context } = await load('cordis')
     const { BlockAssembler, createAssistantMessage, createToolResultMessage, createUserMessage, LlmAdapter, LlmRuntime } = await load('dsh-llm')
@@ -286,7 +288,7 @@ for (const preset of ['standard', 'third-party']) {
 
     const scope = ctx.isolate('compaction')
     if (preset === 'standard') {
-      await scope.plugin(BasicCompactionEngine)
+      await scope.plugin(BasicCompactionEngine, quoteOptions)
     } else {
       // A third-party summarizer can keep a frozen call and use the receipt.
       await scope.plugin(class ExternalEngine extends BasicCompactionEngine {
@@ -302,7 +304,31 @@ for (const preset of ['standard', 'third-party']) {
           const summary = assembler.blocks()
           return { summary, rawOutput: summary, llmStreamCall: true, usage: assembler.usage, ...(getCompactionFallbackRoute(finish) ?? primary) }
         }
-      })
+      }, quoteOptions)
+    }
+
+    const source = { kind: 'model', ...primary }
+    const fixtureAgent = session => ({
+      session, options: primary, model: { current: () => primary },
+      runMaintenance: fn => fn(new AbortController().signal),
+    })
+    function addAnsweredHistory(session, history) {
+      // 0.4 compacts answered history, not unanswered user messages. Exercise
+      // the real selection policy instead of manufacturing a compaction range.
+      let turn = 0
+      for (const text of history) {
+        turn++
+        session.append('turn/start', { turn })
+        session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        session.append('step/start', { turn, step: 1 })
+        const message = createAssistantMessage({
+          content: [{ type: 'text', text: 'FIXTURE_ANSWERED_RECENT' }], source,
+        })
+        session.append('assistant/message', { turn, step: 1, message, stream: [] }, { surfaceOp: 'append' })
+        session.append('step/end', { turn, step: 1 })
+        session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      }
+      return turn
     }
 
     async function compact(expected, inTurn = false, signal = new AbortController().signal) {
@@ -314,20 +340,21 @@ for (const preset of ['standard', 'third-party']) {
         const detach = ctx.sessions.enter(session)
         try {
           ctx.sessions.announce(session)
-          if (inTurn) session.append('turn/start', { turn: 1 })
           // Every individual step fits. The combined history reaches 160 KB.
           const history = Array(expected === primary ? 1 : 4).fill('history '.repeat(5000))
-          for (const text of [...history, 'retained request']) {
+          const priorTurns = isDsh04 ? addAnsweredHistory(session, history) : 0
+          if (inTurn) session.append('turn/start', { turn: priorTurns + 1 })
+          for (const text of [...(isDsh04 ? [] : history), 'retained request']) {
             session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }), { surfaceOp: 'append' })
           }
-          const agent = { session, options: primary, runMaintenance: fn => fn(new AbortController().signal) }
+          const agent = fixtureAgent(session)
           const nodes = session.surface.nodes
           const request = inTurn
             ? scope.compaction.compactRegion(nodes[0], nodes.at(-2), agent, signal)
             : scope.compaction.compactNow(agent, signal)
           if (expected) assert.ok(await request)
           else await assert.rejects(request)
-          if (inTurn) session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+          if (inTurn) session.append('turn/end', { turn: priorTurns + 1, reason: { kind: 'completed' } })
           await ctx.sessions.flush(session)
         } finally { detach() }
       } finally { await data.close() }
@@ -336,7 +363,7 @@ for (const preset of ['standard', 'third-party']) {
         const events = await restored.readEvents()
         const rows = events.filter(e => e.type === 'compaction/summary')
         const end = events.find(e => e.type === 'compaction/end')
-        assert.equal(end?.data.turn, inTurn ? 1 : null)
+        assert.equal(end?.data.turn, inTurn ? (isDsh04 ? 5 : 1) : null)
         assert.equal(rows.length, expected ? 1 : 0)
         if (!expected) return assert.ok(end?.data.error)
         assert.ok(end && !end.data.error)
@@ -346,6 +373,13 @@ for (const preset of ['standard', 'third-party']) {
         assert.deepEqual(row.rawOutput, row.summary)
         assert.deepEqual(row.usage, usage)
         assert.equal(row.llmStreamCall, true)
+        if (isDsh04) {
+          const checkpoint = events.find(e => e.type === 'user/message' && e.surfaceOp?.op === 'replace')
+          const text = checkpoint?.data.content.map(block => block.text ?? '').join('\n') ?? ''
+          assert.match(text, /<recent-messages>/, '0.4 default compaction embeds recent answered dialogue')
+          assert.match(text, /FIXTURE_ANSWERED_RECENT/)
+          assert.doesNotMatch(text, /retained request/, 'unanswered request is not part of the checkpoint')
+        }
       } finally { await restored.close?.() }
     }
 
@@ -405,7 +439,7 @@ for (const preset of ['standard', 'third-party']) {
         session.append('step/start', { turn: 1, step: 1 })
         const callMsg = createAssistantMessage({
           content: [{ type: 'tool-call', id: 'tc-big', name: 'read', arguments: '{"path":"huge.log"}' }],
-          source: { ...primary },
+          source,
         })
         session.append('assistant/message', { turn: 1, step: 1, message: callMsg, stream: [] }, { surfaceOp: 'append' })
         const callSeq = session.append('tool/call', { turn: 1, step: 1, callId: 'tc-big', name: 'read', arguments: '{"path":"huge.log"}' }).seq
@@ -416,9 +450,17 @@ for (const preset of ['standard', 'third-party']) {
         })
         session.append('tool/result', { turn: 1, step: 1, message: toolMsg }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] })
         session.append('step/end', { turn: 1, step: 1 })
+        if (isDsh04) {
+          // Unread tool pairs are kept by the new manual compactor. Mark the
+          // result as consumed before requesting AGY's shrink recovery path.
+          session.append('step/start', { turn: 1, step: 2 })
+          const message = createAssistantMessage({ content: [{ type: 'text', text: 'Read log.' }], source })
+          session.append('assistant/message', { turn: 1, step: 2, message, stream: [] }, { surfaceOp: 'append' })
+          session.append('step/end', { turn: 1, step: 2 })
+        }
         session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
         session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'retained request' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
-        const agent = { session, options: primary, runMaintenance: fn => fn(new AbortController().signal) }
+        const agent = fixtureAgent(session)
         assert.ok(await scope.compaction.compactNow(agent, new AbortController().signal))
         await ctx.sessions.flush(session)
       } finally { detach() }
