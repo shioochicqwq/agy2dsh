@@ -1,6 +1,6 @@
 # 安装、升级与卸载
 
-`agy2dsh` 是面向 **DSH `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` / `0.4.0-alpha.1`（预览）** 的纯 Antigravity ACP 模型提供商插件（零内置预设、不劫持 `agent-loop`）。兼容运行环境支持 **Linux x64（glibc）、Windows x64 与 Android arm64/Termux**。使用远程客户端时，请在运行 DSH 的宿主安装。架构边界见[架构定位与职责边界](architecture-scope.md)，平台与版本范围见[兼容说明](compatibility.md)。
+`agy2dsh` 是面向 **DSH `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` / `0.3.0-rc.5` / `0.4.0-alpha.1`（预览）** 的纯 Antigravity ACP 模型提供商插件（零内置预设、不劫持 `agent-loop`）。兼容运行环境支持 **Linux x64（glibc）、Windows x64 与 Android arm64/Termux**。使用远程客户端时，请在运行 DSH 的宿主安装。架构边界见[架构定位与职责边界](architecture-scope.md)，平台与版本范围见[兼容说明](compatibility.md)。
 
 ## 安装
 

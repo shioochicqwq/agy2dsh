@@ -12,7 +12,7 @@ agy2dsh 是 DeepSeek Harness（DSH）的 Antigravity ACP 适配插件，通过�
 
 支持：
 
-- DSH `0.3.0-rc.2`、`0.3.0-rc.3` 与 `0.3.0-rc.4`；新增 `0.4.0-alpha.1` 预览兼容（`engines.dsh: ^0.3.0-rc.2 || 0.4.0-alpha.1`）。其他 0.4 版本须重新验证。
+- DSH `0.3.0-rc.2`、`0.3.0-rc.3`、`0.3.0-rc.4` 与 `0.3.0-rc.5`；新增 `0.4.0-alpha.1` 预览兼容（`engines.dsh: ^0.3.0-rc.2 || 0.4.0-alpha.1`）。其他 0.4 版本须重新验证。
 - Linux x64（glibc）
 - Windows x64
 - Android arm64 / Termux（使用 Google 官方 Android NDK arm64 构建）
