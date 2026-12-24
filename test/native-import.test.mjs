@@ -17,6 +17,7 @@ import { hasNativeGaps } from '../src/acp/native-sources.mjs'
 import {
   importNativeSession,
   projectNativeStepsToEvents,
+  resolveSessionCreateRequest,
   scanNativeSessions,
 } from '../src/acp/native-import.mjs'
 import { proto } from '../src/acp/protobuf.mjs'
@@ -57,6 +58,36 @@ test('native import reserves a single empty system head for assistant-first hist
   assert.deepEqual(surface[0][1].message.content, [])
   assert.equal(surface[1][1].message.content[0].text, 'Imported reply')
   assert.equal(surface[2][1].content[0].text, 'Next question')
+  assert.ok(events.filter(([type]) => type === 'turn/end').every(([, data]) => data.reason.kind === 'completed'))
+})
+
+test('native session creation matches 0.4 workspace environments and retains 0.3 path fallback', async (t) => {
+  const f = fixture(t)
+  const cwd = f.cwd
+  const current = {
+    async findByMainDirectory(directory) {
+      assert.equal(directory, cwd)
+      return [{ id: 'workspace-04', defaultEnvironmentId: 'env-04' }]
+    },
+    list() { throw new Error('0.4 native-import must not inspect legacy workspace paths') },
+  }
+  const ctx = registry => ({ get: name => name === 'workspaceRegistry' ? registry : undefined })
+  assert.deepEqual(
+    await resolveSessionCreateRequest(ctx(current), { cwd, presetId: 'standard' }),
+    { workspaceId: 'workspace-04', agentPreset: 'standard' },
+  )
+  assert.deepEqual(
+    await resolveSessionCreateRequest(ctx({ list: () => [{ id: 'workspace-03', path: cwd }] }), { cwd }),
+    { workspaceId: 'workspace-03' },
+  )
+  assert.deepEqual(
+    await resolveSessionCreateRequest(ctx({ findByMainDirectory: async () => [] }), { cwd }),
+    { cwd },
+  )
+  assert.deepEqual(
+    await resolveSessionCreateRequest(ctx({ findByMainDirectory: async () => { throw new Error('unavailable') } }), { cwd }),
+    { cwd },
+  )
 })
 
 async function populateNativeConversation(f, {
@@ -148,7 +179,7 @@ async function appendContinuationAndRestore(session, turn) {
     },
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn, step: 1 })
-  session.append('turn/end', { turn, reason: 'complete' })
+  session.append('turn/end', { turn, reason: { kind: 'completed' } })
   return restoreReleasedV4Artifact({
     header: { ...session.header, delegationDepth: session.header.delegationDepth ?? 0 },
     inheritedEventCount: 0,
@@ -295,6 +326,11 @@ test('pure Provider import is read-only, preserves source SHA-256, projects DSH 
   let validateLogFn
 
   const imported = await importNativeSession({
+    ctx: { get(name) {
+      return name === 'agentDefaultModel'
+        ? { currentSelection: () => ({ provider: 'antigravity-acp', model: 'gemini-4-hydrogen', reasoningEffort: 'high' }) }
+        : undefined
+    } },
     config,
     stateStore: store,
     sourceNativeId: src.nativeId,
@@ -331,6 +367,8 @@ test('pure Provider import is read-only, preserves source SHA-256, projects DSH 
   assert.match(assistantText, /The repository is demo-repo v1\.0\.0\./)
   const selectionEvent = snapshot.findLast((e) => e.type === 'model/selection')
   assert.equal(selectionEvent?.data?.provider, 'antigravity-acp')
+  assert.equal(selectionEvent.data.model, 'gemini-4-hydrogen')
+  assert.equal(selectionEvent.data.reasoningEffort, 'high')
   const surface = snapshot.filter((event) => event.surfaceOp)
   assert.deepEqual(surface.map((event) => event.type), ['system/message', 'user/message', 'assistant/message'])
   assert.deepEqual(surface[0].data.message.content, [])
