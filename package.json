@@ -1,6 +1,6 @@
 {
   "name": "agy2dsh",
-  "version": "0.4.5",
+  "version": "0.5.0-alpha.1",
   "description": "Pure Antigravity ACP LLM Provider plugin for DeepSeek Harness 0.3.0-rc.2/rc.3/rc.4 and 0.4.0-alpha.1 with structured SQLite history, MCP tool bridging, Android/Termux arm64 support, and full third-party plugin compatibility.",
   "type": "module",
   "main": "./src/index.mjs",
