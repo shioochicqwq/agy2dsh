@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.2/rc.3/rc.4 checks,
+ * Practical CLI helper for agy2dsh (wraps real DSH 0.3.0-rc.2/rc.3/rc.4/rc.5 checks,
  * official `agy` binary inspection/managed installation, native Google OAuth
  * status/login, and pure Provider profile configuration snippets).
  */
@@ -164,7 +164,7 @@ function cmdPatchSnippet(flags) {
 
 function cmdRemoteGuide() {
   console.log(`Upstream dsh-Go Remote Compatibility (${UPSTREAM_DSH_GO.repo} ${UPSTREAM_DSH_GO.verifiedRelease})
-No custom protocol is required. DSH 0.3.0-rc.2/rc.3/rc.4 serves the catalog as models/catalog;
+No custom protocol is required. DSH 0.3.0-rc.2/rc.3/rc.4/rc.5 serves the catalog as models/catalog;
 update any client that still calls session/modelCatalog:
 
 Option A — SSH Tunnel to dsh web:
