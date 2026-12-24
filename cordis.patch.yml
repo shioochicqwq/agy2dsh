@@ -1,4 +1,4 @@
-# agy2dsh bundle patch supporting DSH ^0.3.0-rc.2 (tested rc.2, rc.3, and rc.4). Load after dsh-web-app.
+# agy2dsh bundle patch supporting DSH ^0.3.0-rc.2 (tested rc.2, rc.3, rc.4, and rc.5). Load after dsh-web-app.
 #
 # Pure LLM Provider plugin: registers the `agy2dsh` host service and the
 # `antigravity-acp` LlmAdapter without disabling stock `agent-loop`, calling
