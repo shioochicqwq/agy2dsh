@@ -554,6 +554,11 @@ export function findToolName(messages, toolCallId) {
   return 'tool'
 }
 
+/** Stable placeholder emitted for an offloaded image attachment. */
+export function offloadedImagePlaceholder(attachment) {
+  return `[Omitted image attachment ${attachment?.attachmentId ?? ''}]`
+}
+
 /** Convert DSH content blocks into ACP ContentBlock[] (resolving image attachments via callback). */
 export async function toAcpContentBlocks(content, resolveImage) {
   if (typeof content === 'string') {
@@ -567,7 +572,7 @@ export async function toAcpContentBlocks(content, resolveImage) {
       out.push({ type: 'text', text: block.text })
     } else if (block.type === 'image') {
       if (block.offloaded === true) {
-        out.push({ type: 'text', text: `[Omitted image attachment ${block.attachment?.attachmentId ?? ''}]` })
+        out.push({ type: 'text', text: offloadedImagePlaceholder(block.attachment) })
         continue
       }
       if (typeof block.data === 'string') {

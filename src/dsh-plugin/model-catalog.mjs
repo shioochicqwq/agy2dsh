@@ -215,6 +215,13 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     }
   }
 
+  function findModel(id) {
+    if (typeof id !== 'string' || !id) return undefined
+    const snapshot = enabled ? current : disabled
+    const models = snapshot?.models ?? fallback
+    return models.find(model => model.id === id)
+  }
+
   function reportModelOutcome(model, reason) {
     if (!model) return
     if (reason?.kind === 'error') lastCall = modelFailure(reason.failure ?? reason.error)
@@ -225,6 +232,7 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     resolve,
     invalidate,
     status,
+    findModel,
     windowFor,
     observedLocalMaxFor,
     localMaxFor,

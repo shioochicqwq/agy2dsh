@@ -1463,7 +1463,7 @@ export class AgyBridgeHost {
     const system = withAgyIdentity(sanitizedSystem, {
       provider: options.provider,
       model: options.model,
-      enabled: !selection && options.agyIdentity === true,
+      enabled: options.agyIdentity === true,
     })
     const step = {
       emitter,
@@ -1510,7 +1510,7 @@ export class AgyBridgeHost {
       const lazyKey = stableStringify(lazyTools)
       const toolsKey = stableStringify({ eagerTools, lazyTools })
       const buildEffectiveSystem = (lazyServerName) => {
-        const deferredPrompt = progressiveMode === 'native'
+        const deferredPrompt = !step.summaryOnly && progressiveMode === 'native'
           ? formatDeferredMcpPromptSection(lazyTools, lazyServerName)
           : ''
         return deferredPrompt

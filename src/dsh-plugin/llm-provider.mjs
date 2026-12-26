@@ -18,6 +18,7 @@ import {
   REPLAY_TEXT_LIMIT,
   countTextLines,
   findToolName,
+  offloadedImagePlaceholder,
   planCompactionHandoff,
   reconcileCompactionMessages,
   utf8HeadSlice,
@@ -41,6 +42,14 @@ const COMPACTION_SAFE_TOKENS_RATIO = 0.85
 const COMPACTION_SAFE_REPLAY_RATIO = 0.85
 const MIN_SHRINKABLE_TOOL_BYTES = 512
 const TOOL_OMISSION_HEAD_BYTES = 180
+// Matches `@earendil-works/pi-ai/utils/estimate` (`ESTIMATED_IMAGE_CHARS = 4800`, `CHARS_PER_TOKEN = 3.5`),
+// used by DSH's native `dsh-llm-pi-ai` adapter for `imageRequestPricing()`.
+const ESTIMATED_IMAGE_VISUAL_TOKENS = Math.ceil(4800 / 3.5)
+
+function textOnlyImagePlaceholder(attachment) {
+  const digest = String(attachment?.attachmentId ?? '').slice('sha256:'.length, 'sha256:'.length + 8)
+  return `[image omitted because this model accepts text only; attachment sha256:${digest}]`
+}
 
 function estimateMessageBytes(msg) {
   let bytes = 32
@@ -811,8 +820,27 @@ export function createAgyLlmAdapter(
     providerRetryPolicy() {
       return undefined
     },
-    imageRequestPricing() {
-      return undefined
+    imageRequestPricing(provider, model) {
+      if (provider && provider !== AGY_PROVIDER_ID) return undefined
+      if (typeof model !== 'string' || !model) return undefined
+      const found = catalog.findModel(model)
+      if (Array.isArray(found?.inputModalities) && !found.inputModalities.includes('image')) {
+        return {
+          priceImages: (images) =>
+            images.map((block) => ({
+              visualTokens: 0,
+              text: textOnlyImagePlaceholder(block?.attachment),
+            })),
+        }
+      }
+      return {
+        priceImages: (images) =>
+          images.map((block) =>
+            block?.offloaded === true
+              ? { visualTokens: 0, text: offloadedImagePlaceholder(block?.attachment) }
+              : { visualTokens: ESTIMATED_IMAGE_VISUAL_TOKENS, text: '' },
+          ),
+      }
     },
     imageRequestTarget(_provider, _model, image) {
       return {
