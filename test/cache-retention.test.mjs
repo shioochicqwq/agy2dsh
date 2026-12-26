@@ -77,6 +77,57 @@ function makeHost(t, { logs = [], warnings = [], promptImpl, cancelImpl, options
   return { f, host, prompts, loads, created, logs, warnings }
 }
 
+test('a missing final SQLite usage never turns a cumulative tool response into step usage without usage_update', async t => {
+  let boundary
+  const { host, f } = makeHost(t, {
+    options: { readBoundary: () => boundary },
+    async promptImpl({ sessionId }, { onUpdate, onCall }) {
+      boundary = { generation: 0, usage: { input: 1080, output: 31, cacheRead: 0, total: 1111 } }
+      onUpdate({ sessionId, update: { sessionUpdate: 'tool_call', title: 'Run mcp_dsh-tools_demo' } })
+      await onCall('demo', {}, sessionId)
+      boundary = { generation: 1 }
+      onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } } })
+      return { stopReason: 'end_turn', usage: { inputTokens: 2380, outputTokens: 62, totalTokens: 2442 } }
+    },
+  })
+  const tools = [{ name: 'demo', description: 'Demo', parameters: { type: 'object', properties: {} } }]
+  const messages = [user('call demo')]
+  const run = () => collect(host.stream({ ...primary, messages, tools }, { cwd: f.cwd }))
+  const first = await run()
+  assert.equal(first.at(-1).reason.kind, 'tool-calls')
+  assert.equal(first.find(c => c.type === 'usage').usage.totalTokens, 1111)
+  const call = assistantMessage(first, first.at(-1))
+  messages.push(call, { role: 'tool', toolCallId: call.content[0].id, toolName: 'demo', content: [{ type: 'text', text: 'ok' }] })
+  const last = await run()
+  assert.equal(last.at(-1).reason.kind, 'stop')
+  assert.equal(last.find(c => c.type === 'usage'), undefined)
+})
+
+test('internal AGY generations suppress cumulative fallback only for the affected prompt', async t => {
+  let boundary = { generation: null }
+  const { host, f, created } = makeHost(t, {
+    options: { readBoundary: () => boundary },
+    async promptImpl({ sessionId, call }, { onUpdate }) {
+      // An internal tool validation error can provoke a second generation before DSH sees a call.
+      boundary = call === 3 ? undefined : { generation: call }
+      onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } })
+      const inputTokens = call === 1 ? 2380 : 1300
+      return { stopReason: 'end_turn', usage: { inputTokens, outputTokens: 2, totalTokens: inputTokens + 2 } }
+    },
+  })
+  const messages = []
+  for (const expected of [undefined, 1302, 1302, 1302]) {
+    messages.push(user('next?'))
+    const chunks = await collect(host.stream({ ...primary, messages }, { cwd: f.cwd }))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    assert.equal(chunks.find(c => c.type === 'usage')?.usage.totalTokens, expected)
+    messages.push(assistantMessage(chunks, chunks.at(-1)))
+    // A late WAL flush is visible before the next prompt, not a new call in it.
+    if (!boundary) boundary = { generation: 3 }
+  }
+  assert.equal(created.length, 1)
+})
+
 test('multiple small input messages on a matching hot session merge into one session/prompt without SQLite rebuild', async (t) => {
   const logs = []
   const warnings = []

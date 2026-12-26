@@ -33,7 +33,7 @@ import { fileURLToPath } from 'node:url'
 import { openAgyAcp } from './agy-acp.mjs'
 import { openInvocationHooks } from './invocation-hooks.mjs'
 import { admissionTokens } from './context-admission.mjs'
-import { AgyApiError, currentAgyModel, finalApiError, trailingWarningIndex } from './agy-protocol-adapter.mjs'
+import { AgyApiError, currentAgyModel, finalApiError, normalizeAcpUsage, trailingWarningIndex } from './agy-protocol-adapter.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
 import {
   defaultGeminiDir,
@@ -56,7 +56,6 @@ import {
 import { collectConversations, retainReplayHistory } from './conversation-lifetime.mjs'
 import { checkStepBudget, prepareHistory, supportsImport, verifyWorkspace } from './native-history.mjs'
 import { readNativeBoundary } from './native-sources.mjs'
-import { estimateContent } from '../dsh-plugin/retention.mjs'
 import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from '../dsh-plugin/model-catalog.mjs'
 import { makeAcceptedCheckpoint, matchesAcceptedCheckpoint } from '../dsh-plugin/native-checkpoint-policy.mjs'
 import { projectPrompt, promptText } from './prompt-projection.mjs'
@@ -942,51 +941,11 @@ class DshStepEmitter {
 
   usage(turnUsage) {
     if (this.finished || !turnUsage) return
-    const count = (...values) => {
-      for (const value of values) {
-        if (value === undefined || value === null) continue
-        const n = Number(value)
-        return Number.isFinite(n) && n >= 0 ? n : 0
-      }
-      return 0
-    }
-    const rawInput = count(turnUsage.inputTokens, turnUsage.input_tokens)
-    const outputTokens = count(turnUsage.outputTokens, turnUsage.output_tokens)
-    const cacheReadTokens = count(
-      turnUsage.cachedReadTokens, turnUsage.cacheReadTokens,
-      turnUsage.cached_read_tokens, turnUsage.cache_read_tokens,
-    )
-    const cacheWriteTokens = count(
-      turnUsage.cachedWriteTokens, turnUsage.cacheWriteTokens,
-      turnUsage.cached_write_tokens, turnUsage.cache_write_tokens,
-    )
-    const reasoningTokens = count(
-      turnUsage.thoughtTokens, turnUsage.reasoningTokens,
-      turnUsage.thought_tokens, turnUsage.reasoning_tokens,
-    )
-    const reportedTotal = count(turnUsage.totalTokens, turnUsage.total_tokens)
-    let inputTokens = rawInput
-    if (
-      !turnUsage.preSplit &&
-      cacheReadTokens > 0 &&
-      rawInput >= cacheReadTokens &&
-      reportedTotal > 0 &&
-      Math.abs(reportedTotal - (rawInput + outputTokens + reasoningTokens)) <=
-        Math.abs(reportedTotal - (rawInput + cacheReadTokens + outputTokens + reasoningTokens))
-    ) {
-      inputTokens = Math.max(0, rawInput - cacheReadTokens - cacheWriteTokens)
-    }
-    const totalTokens = reportedTotal > 0
-      ? reportedTotal
-      : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
-    if (
-      inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 &&
-      cacheWriteTokens === 0 && reasoningTokens === 0 && totalTokens === 0
-    ) return
+    const usage = normalizeAcpUsage(turnUsage)
+    if (!usage) return
+    const { cacheReadTokens, cacheWriteTokens, reasoningTokens, ...counts } = usage
     this.usageData = {
-      inputTokens,
-      outputTokens,
-      totalTokens,
+      ...counts,
       ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
       ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
       ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
@@ -1081,7 +1040,6 @@ export class AgyBridgeHost {
   #loading = undefined
   #idleStop = undefined
   #spillDir = undefined
-  #contextTokens = 0
   #contextWindow = undefined
   #localMaxContextTokens = undefined
   #localMaxByModel = new Map()
@@ -1381,28 +1339,27 @@ export class AgyBridgeHost {
   }
 
   #initialGeneration(conversationId, modelId) {
-    const boundary = this.#inspectBoundary(conversationId, modelId)
-    return Number.isSafeInteger(boundary?.generation) ? boundary.generation : -1
+    const generation = this.#inspectBoundary(conversationId, modelId)?.generation
+    // null denotes an empty store. An unreadable store has no known starting index.
+    return generation === null ? -1 : generation
   }
 
   #resolveStepUsage(conversationId, { responseUsage, hadToolCalls = false, final = false } = {}) {
-    let boundary = this.#inspectBoundary(conversationId, this.#conversation?.model)
-    const prevGen = this.#conversation?.id === conversationId
-      ? (this.#conversation.lastGeneration ?? -1)
-      : -1
-    const hasFreshUsage = (candidate) =>
-      Boolean(candidate && Number.isSafeInteger(candidate.generation) && candidate.generation > prevGen && candidate.usage)
-    if (!hasFreshUsage(boundary)) {
+    const conv = this.#conversation?.id === conversationId ? this.#conversation : undefined
+    const prevGen = conv?.lastGeneration
+    const advanced = row => Number.isSafeInteger(row?.generation) && row.generation > (prevGen ?? -1)
+    let boundary = this.#inspectBoundary(conversationId, conv?.model)
+    if (!advanced(boundary) || !boundary.usage) {
       // Brief synchronous re-read in case SQLite WAL just flushed the completed generation.
-      const retryBoundary = this.#inspectBoundary(conversationId, this.#conversation?.model)
-      if (hasFreshUsage(retryBoundary)) boundary = retryBoundary
+      const retry = this.#inspectBoundary(conversationId, conv?.model)
+      if (advanced(retry) && retry.generation >= (boundary?.generation ?? -1)) boundary = retry
     }
-    if (hasFreshUsage(boundary)) {
-      if (this.#conversation?.id === conversationId) {
-        this.#conversation.lastGeneration = boundary.generation
-        this.#conversation.rebuilt = false
-        this.#conversation.estimatedContextTokens = boundary.usage.total
-      }
+    const fresh = advanced(boundary)
+    if (fresh && conv && (final || boundary.usage)) {
+      // A completed generation without counters still belongs to this prompt.
+      conv.lastGeneration = boundary.generation
+    }
+    if (fresh && boundary.usage) {
       return {
         boundary,
         turnUsage: {
@@ -1416,18 +1373,10 @@ export class AgyBridgeHost {
         },
       }
     }
-    // Context occupancy is never billed as incremental input tokens. Without a
-    // fresh SQLite generation there is no authoritative per-step usage; only a
-    // final single-step turn (or a turn where no context occupancy was ever
-    // observed) may trust its own ACP response usage. Multi-step tool turns
-    // report cumulative usage there, which would double count.
-    const contextObserved = this.#contextTokens > 0 ||
-      (this.#conversation?.id === conversationId && this.#conversation.rebuilt &&
-        (this.#conversation.estimatedContextTokens ?? 0) > 0)
-    if (final && responseUsage && (!hadToolCalls || !contextObserved)) {
-      return { boundary, turnUsage: responseUsage }
-    }
-    return { boundary, turnUsage: undefined }
+    // session/prompt usage is cumulative across model calls, even if ACP
+    // omitted usage_update or a tool failed validation inside AGY.
+    const multiple = fresh && Number.isSafeInteger(prevGen) && boundary.generation > prevGen + 1
+    return { boundary, turnUsage: final && !hadToolCalls && !multiple ? responseUsage : undefined }
   }
 
   /** Stream one DSH `LlmAdapter.stream(options)` step as canonical `StreamChunk`s. */
@@ -1572,6 +1521,11 @@ export class AgyBridgeHost {
       const liveBoundary = this.#conversation?.id
         ? this.#inspectBoundary(this.#conversation.id, this.#conversation.model ?? options.model)
         : undefined
+      // A late generation visible between prompts belongs to the previous
+      // prompt. Never advance past an in-flight tool continuation here.
+      if (!this.#turn && Number.isSafeInteger(liveBoundary?.generation)) {
+        this.#conversation.lastGeneration = Math.max(this.#conversation.lastGeneration ?? -1, liveBoundary.generation)
+      }
       if (this.#conversation && !this.#conversation.acceptedCheckpoint &&
           step.saved?.bridgeAcceptedCheckpoint?.conversationId === this.#conversation.id) {
         this.#conversation.acceptedCheckpoint = step.saved.bridgeAcceptedCheckpoint
@@ -1652,7 +1606,7 @@ export class AgyBridgeHost {
       // AGY's serializer uses the last generation and its local estimate. Do
       // not add those two views or strip cache traffic and generation output.
       const liveUsed = liveBoundary && Math.max(liveBoundary.usage?.total ?? 0, liveBoundary.estimatedTokensUsed ?? 0)
-      let replay, history, resumedInput, resultBlocksById, spilledDeliveryById, freshEstimate
+      let replay, history, resumedInput, resultBlocksById, spilledDeliveryById
       const filterOutboundBlocks = (blocks, role) => {
         const cleaned = stripHarnessDevContextFromBlocks(blocks, { role, onWarn: this.#options.onWarn })
         return cleaned.length > 0 ? cleaned : (blocks.length > 0 ? [{ type: 'text', text: '[Context omitted]' }] : blocks)
@@ -1698,7 +1652,7 @@ export class AgyBridgeHost {
           ? liveBoundary?.overheadTokens ??
             Math.ceil(((liveBoundary?.systemBytes ?? 0) + (liveBoundary?.toolBytes ?? 0)) / 4)
           : 0
-        freshEstimate = admissionTokens(replay, history) + Math.max(projectedOverhead, nativeOverhead)
+        const freshEstimate = admissionTokens(replay, history) + Math.max(projectedOverhead, nativeOverhead)
         if (freshEstimate >= localBudget) rejectBudget(freshEstimate)
       }
       const prepare = async () => {
@@ -2008,13 +1962,8 @@ export class AgyBridgeHost {
           this.#saveState(step, receipt, undefined, { acceptedCheckpoint: null })
           step.controller.signal.throwIfAborted()
           await this.#setup(this.#unloadConversation())
-          const prevUsed = this.#contextTokens
-          const estimated = freshEstimate ?? estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
-          candidate.rebuilt = true
           candidate.imported = true
-          candidate.estimatedContextTokens = Math.max(estimated, prevUsed > 0 ? prevUsed : 0)
           this.#conversation = candidate
-          this.#contextTokens = 0
           this.#deferredRebuild = false
           if (this.#agyVersion() !== 'unknown') {
             try { this.#options.stateStore?.setVerifiedAgyVersion?.(this.#agyVersion()) } catch { /* best-effort */ }
@@ -2065,13 +2014,8 @@ export class AgyBridgeHost {
         }
         await this.#setup(this.#unloadConversation())
         candidate.lastGeneration = this.#initialGeneration(sid, options.model)
-        if (previous) {
-          candidate.rebuilt = true
-          candidate.estimatedContextTokens = freshEstimate ?? estimateContent(messages) + Math.ceil(Buffer.byteLength(effectiveSystem, 'utf8') / 4)
-        }
         this.#saveState(step, null, undefined, { acceptedCheckpoint: null })
         this.#conversation = candidate
-        this.#contextTokens = 0
         this.#deferredRebuild = false
       } else {
         await this.#setup(this.#configure(options.model, options.reasoningEffort))
@@ -2526,7 +2470,6 @@ export class AgyBridgeHost {
       }
       if (stage) return candidate
       this.#conversation = candidate
-      this.#contextTokens = 0
     } finally {
       if (this.#loading === loading) this.#loading = undefined
     }
@@ -3031,9 +2974,6 @@ export class AgyBridgeHost {
         return
       }
       case 'usage_update': {
-        if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used >= 0) {
-          this.#contextTokens = update.used
-        }
         if (typeof update.size === 'number' && Number.isInteger(update.size) && update.size > 0) {
           this.#contextWindow = update.size
           const modelId = this.#conversation?.model

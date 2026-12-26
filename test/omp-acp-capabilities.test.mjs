@@ -770,7 +770,9 @@ async function checkParkedRestore(failAfterTool) {
       assert.match(failed.at(-1).reason.failure.message, /NOT_FOUND .*Requested entity was not found/)
       assert.equal(failed.at(-1).replayState, undefined)
       assert.ok(!failed.some(c => c.type === 'text-delta' && c.text.trim()))
-      assert.equal(failed.find(c => c.type === 'usage')?.usage.totalTokens, 15)
+      // The prompt ended after the tool. Its 15-token aggregate cannot be
+      // assigned to the failed step when no generation counters are available.
+      assert.equal(failed.find(c => c.type === 'usage'), undefined)
     }
     await hostA.dispose({ deleteOwned: false })
 
@@ -779,6 +781,7 @@ async function checkParkedRestore(failAfterTool) {
       hostB.stream({ provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, tr1, u2], tools }),
     )
     assert.equal(s2.at(-1).reason.kind, 'stop')
+    assert.equal(s2.find(c => c.type === 'usage')?.usage.totalTokens, 15, 'the restored single-step prompt has its own usage')
     assert.equal(loadedIds.length, 1, 'the parked checkpoint must be forked, not reopened as a new session')
     assert.notEqual(loadedIds[0], conversationId, 'a fork is a new conversation UUID')
     const resumed = prompts.at(-1)

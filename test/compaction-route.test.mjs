@@ -205,28 +205,105 @@ test('rc.2 keeps concurrent custom ranges isolated through developer filtering, 
   assert.equal((await Array.fromAsync(ctx.llm.stream({ ...external, messages: [prompt('stale')] }))).at(-1).reason.kind, 'stop')
 })
 
+async function compactionRuntime(root, cleanup) {
+  const host = createRequire(join(cli, 'package.json'))
+  assert.equal(isSupportedDshVersion(host('./package.json').version), true,
+    `unsupported DSH ${host('./package.json').version}`)
+  const load = name => import(pathToFileURL(host.resolve(`@deepseek-ai/${name}`)).href)
+  const { Context } = await load('cordis')
+  const llm = await load('dsh-llm')
+  const { BasicCompactionEngine } = await load('dsh-compaction-basic')
+  const ctx = new Context()
+  cleanup.defer(() => ctx.fiber.dispose())
+  await ctx.plugin((await load('dsh-session-store')).SessionStore)
+  await ctx.plugin(await load('dsh-session-persistence-jsonl'), { root: root.path })
+  await ctx.plugin((await load('dsh-session-data-persisted')).PersistedSessionDataService)
+  await ctx.plugin((await load('dsh-session-projection')).SessionProjectionRegistry)
+  await ctx.plugin(llm.LlmRuntime)
+  await ctx.plugin((await load('dsh-token-meter')).TokenMeter)
+  return { ctx, llm, load, BasicCompactionEngine }
+}
+
+test('RC Basic keeps the manual no-savings guard and sees cached ACP pressure on the next pre-step', async t => {
+  if (!cli) return t.skip('Pinned DSH runtime unavailable')
+  const f = fixture(t)
+  using root = mkdtempDisposableSync(join(tmpdir(), 'agy-pressure-'))
+  await using cleanup = new AsyncDisposableStack()
+  const { ctx, llm, load, BasicCompactionEngine } = await compactionRuntime(root, cleanup)
+  await ctx.plugin((await load('dsh-system-prompt')).SystemPrompt, { includeHarnessIdentity: false })
+  await ctx.plugin((await load('dsh-tools')).default)
+  await ctx.plugin(await load('dsh-tool-registry-native'))
+  await ctx.plugin((await load('dsh-agent')).AgentRegistry)
+  await ctx.plugin((await load('dsh-agent-loop')).AgentLoop)
+  await ctx.plugin(BasicCompactionEngine, { thresholdRatio: 0.01, retainTokens: 1 })
+
+  const configOptions = [{ id: 'model', currentValue: primary.model, options: [{ value: primary.model }] }]
+  const replies = ['REPLY_0 ' + 'abcd'.repeat(126), 'YES', 'done']
+  const adapter = createAgyLlmAdapter({ acp: { geminiDir: f.cwd }, compactor: { fallbackEnabled: false } }, {
+    ctx, enableLiveProbe: false,
+    hostOptions: { readBoundary: () => ({ generation: null, maxContextTokens: 256_000 }) },
+    startTransport: async ({ onUpdate }) => {
+      const exit = Promise.withResolvers()
+      return { exited: exit.promise, close: () => exit.resolve(0), connection: {
+        initialize: async () => hello,
+        newSession: async () => ({ sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }),
+        closeSession: async () => ({}),
+        loadSession: async ({ sessionId }) => ({ sessionId, configOptions }),
+        setSessionConfigOption: async ({ configId, value }) => ({ configOptions: [{ id: configId, currentValue: value }] }),
+        async prompt({ sessionId, prompt }) {
+          const text = prompt.some(p => p.text?.includes('CONTEXT CHECKPOINT COMPACTION')) ? 'OK' : replies.shift()
+          onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } })
+          const usage = text === 'YES'
+            ? { inputTokens: 1902, cachedReadTokens: 200, outputTokens: 202, thoughtTokens: 200, totalTokens: 2304 }
+            : { inputTokens: 1000, outputTokens: 128, totalTokens: 1128 }
+          return { stopReason: 'end_turn', usage }
+        },
+      } }
+    },
+  })
+  cleanup.defer(() => adapter.disposeAll())
+  ctx.llm.registerAdapter([primary.provider], adapter)
+  const { agent, dispose } = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: f.cwd }, agentOptions: primary,
+  })
+  cleanup.defer(() => dispose())
+  const { session } = agent
+  const events = type => session.snapshotEvents().filter(e => e.type === type).map(e => e.data)
+  async function send(text) {
+    agent.send(llm.createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }), 'next-turn', true)
+    await agent.whenIdle()
+    const { reason } = events('turn/end').at(-1)
+    assert.equal(reason.kind, 'completed', JSON.stringify(reason))
+  }
+
+  await send('ALPHA')
+  const previous = session.surface.nodes.slice()
+  await assert.rejects(ctx.compaction.compactNow(agent, new AbortController().signal))
+  assert.match(events('compaction/end')[0].error, /103 estimated framed tokens >= 10\)/)
+  assert.deepEqual(session.surface.nodes, previous)
+  await send('next?')
+  assert.equal(events('compaction/summary').length, 0)
+  // 256000 × 90% local headroom × 1% pressure. The UI displays prompt tokens only.
+  assert.equal(ctx.tokenMeter.measure(session).totalTokens, 2304)
+  assert.equal(ctx.tokenMeter.contextPressure(session).pressureTokens, 2102)
+  await send('continue')
+  const rows = events('compaction/summary')
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].shadowedTokenCount, 156)
+  assert.deepEqual(rows[0].summary, [{ type: 'text', text: 'OK' }])
+  assert.deepEqual({ provider: rows[0].provider, model: rows[0].model }, primary)
+  assert.equal(replies.length, 0)
+})
+
 // Exercise the installed rc.2 waterfall, summarizer, region commit, and JSONL
 // replay. Only the two providers and the idle-agent reservation are scripted.
 for (const preset of ['standard', 'third-party']) {
   test(`rc.2 persists each successful summary route independently (${preset})`, { timeout: 20_000 }, async t => {
     if (!cli) return t.skip('Pinned DSH runtime unavailable')
-    const host = createRequire(join(cli, 'package.json'))
-    assert.equal(isSupportedDshVersion(host('./package.json').version), true,
-      `unsupported DSH ${host('./package.json').version}`)
-    const load = name => import(pathToFileURL(host.resolve(`@deepseek-ai/${name}`)).href)
-    const { Context } = await load('cordis')
-    const { BlockAssembler, createAssistantMessage, createToolResultMessage, createUserMessage, LlmAdapter, LlmRuntime } = await load('dsh-llm')
-    const { BasicCompactionEngine } = await load('dsh-compaction-basic')
     using root = mkdtempDisposableSync(join(tmpdir(), 'agy-summary-'))
     await using cleanup = new AsyncDisposableStack()
-    const ctx = new Context()
-    cleanup.defer(() => ctx.fiber.dispose())
-    await ctx.plugin((await load('dsh-session-store')).SessionStore)
-    await ctx.plugin(await load('dsh-session-persistence-jsonl'), { root: root.path })
-    await ctx.plugin((await load('dsh-session-data-persisted')).PersistedSessionDataService)
-    await ctx.plugin((await load('dsh-session-projection')).SessionProjectionRegistry)
-    await ctx.plugin(LlmRuntime)
-    await ctx.plugin((await load('dsh-token-meter')).TokenMeter)
+    const { ctx, llm, BasicCompactionEngine } = await compactionRuntime(root, cleanup)
+    const { BlockAssembler, createAssistantMessage, createToolResultMessage, createUserMessage, LlmAdapter } = llm
 
     const config = normalizeConfig({ compactor: { fallbackProvider: 'first', fallbackModel: 'alpha' } })
     ctx.provide('agy2dsh', { config })

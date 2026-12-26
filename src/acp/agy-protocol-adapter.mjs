@@ -921,31 +921,37 @@ export function emptyStatsState() {
 	};
 }
 
-export function normalizeAcpUsage(raw, modelId) {
+export function normalizeAcpUsage(raw) {
 	if (!raw || typeof raw !== 'object') return undefined;
-	const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
-	const rawInput = num(raw.inputTokens);
-	const cacheRead = num(raw.cachedReadTokens ?? raw.cacheReadTokens);
-	const cacheWrite = num(raw.cachedWriteTokens ?? raw.cacheWriteTokens);
-	const output = num(raw.outputTokens);
-	const reasoning = num(raw.thoughtTokens ?? raw.reasoningTokens);
-	// In ACP 1.5.25, inputTokens is prompt tokens (which may include cachedReadTokens when totalTokens == inputTokens + outputTokens + thoughtTokens).
-	// Compute uncachedInputTokens carefully so billed = uncached + cacheRead + cacheWrite matches prompt tokens without double-counting.
-	const totalReported = num(raw.totalTokens);
-	let uncachedInput = rawInput;
-	if (cacheRead > 0 && rawInput >= cacheRead && totalReported > 0 && Math.abs(totalReported - (rawInput + output + reasoning)) <= Math.abs(totalReported - (rawInput + cacheRead + output + reasoning))) {
-		uncachedInput = Math.max(0, rawInput - cacheRead - cacheWrite);
+	const count = (value) => {
+		const n = Number(value);
+		return Number.isFinite(n) && n >= 0 ? n : 0;
+	};
+	let inputTokens = count(raw.inputTokens ?? raw.input_tokens);
+	let outputTokens = count(raw.outputTokens ?? raw.output_tokens);
+	const cacheReadTokens = count(raw.cachedReadTokens ?? raw.cacheReadTokens ?? raw.cached_read_tokens ?? raw.cache_read_tokens);
+	const cacheWriteTokens = count(raw.cachedWriteTokens ?? raw.cacheWriteTokens ?? raw.cached_write_tokens ?? raw.cache_write_tokens);
+	const reasoningTokens = count(raw.thoughtTokens ?? raw.reasoningTokens ?? raw.thought_tokens ?? raw.reasoning_tokens);
+	const reported = count(raw.totalTokens ?? raw.total_tokens);
+	const cache = cacheReadTokens + cacheWriteTokens;
+
+	// DSH pressure sums uncached input, cache and output. AGY 1.6.1 already
+	// splits cache and includes thoughts in output. Prefer that exact match,
+	// even when the cache and thought counts happen to coincide.
+	if (!raw.preSplit && reported > 0 && reported !== inputTokens + cache + outputTokens) {
+		// Older responses may include cache in input or report thoughts separately.
+		// Only convert when the counters reconcile exactly with the provider total.
+		const combined = inputTokens + outputTokens;
+		if (inputTokens >= cache && (reported === combined || reported === combined + reasoningTokens)) {
+			inputTokens -= cache;
+		}
+		if (reported === inputTokens + cache + outputTokens + reasoningTokens) outputTokens += reasoningTokens;
 	}
-	const totalTokens = totalReported > 0 ? totalReported : (uncachedInput + cacheRead + cacheWrite + output + reasoning);
-	if (totalTokens === 0 && rawInput === 0 && output === 0) return undefined;
+	const totalTokens = inputTokens + cache + outputTokens;
+	if (!totalTokens) return undefined;
 	return {
-		// DSH TokenUsage: counts are disjoint; inputTokens is uncached input.
-		inputTokens: uncachedInput,
-		outputTokens: output,
-		cacheReadTokens: cacheRead,
-		cacheWriteTokens: cacheWrite,
-		reasoningTokens: reasoning,
-		totalTokens,
+		inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens,
+		...(!reported || reported === totalTokens ? { totalTokens } : {}),
 	};
 }
 

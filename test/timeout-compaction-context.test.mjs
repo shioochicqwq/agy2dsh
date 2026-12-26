@@ -202,6 +202,8 @@ test('AgyBridgeHost & LlmAdapter: tracks real per-model contextWindow from usage
   const usageChunk = chunks.find((c) => c.type === 'usage')
   assert.equal(usageChunk.usage.inputTokens, 4320, 'no double-counting when inputTokens includes cachedReadTokens')
   assert.equal(usageChunk.usage.cacheReadTokens, 10000)
+  assert.equal(usageChunk.usage.outputTokens, 590)
+  assert.equal(usageChunk.usage.reasoningTokens, 180)
   assert.equal(usageChunk.usage.totalTokens, 14910)
 
   const resolved = await adapter.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
