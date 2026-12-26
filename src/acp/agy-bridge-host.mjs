@@ -347,7 +347,7 @@ export function toUnifiedMcpTools(eagerTools = [], lazyTools = []) {
 /**
  * Render a compact `<mcp_servers>` catalog for deferred tools registered on
  * AGY's native lazy MCP server (`dsh-deferred`). Appended to
- * `_meta.antigravity.systemPrompt.append` for non-summary calls with lazy tools,
+ * `_meta.antigravity.systemPrompt.append` ONLY when `lazyTools.length > 0`,
  * allowing `agy2dsh-bridge` to keep `excludeDefaultComponents: true` (zero AGY
  * boilerplate or local tools) while driving AGY's native `read_resource` +
  * `call_mcp_tool` progressive disclosure flow.
@@ -1453,9 +1453,9 @@ export class AgyBridgeHost {
       const lazyKey = stableStringify(lazyTools)
       const toolsKey = stableStringify({ eagerTools, lazyTools })
       const buildEffectiveSystem = (lazyServerName) => {
-        // Summaries keep the tool schemas and MCP registrations for history
-        // replay, but cannot call tools. Omit only our invocation guide.
-        const deferredPrompt = !step.summaryOnly && progressiveMode === 'native'
+        // Keep the system prefix stable for possible cache reuse during compaction.
+        // Summary requests still reject tool calls.
+        const deferredPrompt = progressiveMode === 'native'
           ? formatDeferredMcpPromptSection(lazyTools, lazyServerName)
           : ''
         return deferredPrompt

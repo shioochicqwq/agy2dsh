@@ -349,7 +349,7 @@ test('RC Standard keeps one ACP identity across /compact, automatic re-compactio
 const stockSystem = 'You are an AI agent powered by DeepSeek Harness.\n\n' +
   `You are a coding agent powered by the ${primary.model} model.`
 
-test('summary keeps MCP registration, paired history and custom instructions but omits the lazy invocation guide', async t => {
+test('summary preserves the normal MCP prefix and paired history without executing tools', async t => {
   const f = fixture(t)
   const requests = []
   const tools = [
@@ -390,8 +390,8 @@ test('summary keeps MCP registration, paired history and custom instructions but
   assert.ok(main.created.startsWith(system + '\n\n<mcp_servers>'))
   assert.match(main.created, /dsh-tools[\s\S]*web_search: Search web/)
   assert.equal(main.loaded, main.created)
-  assert.equal(summary.created, system)
-  assert.equal(summary.loaded, system)
+  assert.equal(summary.created, main.created)
+  assert.equal(summary.loaded, main.loaded)
   assert.match(summary.input, /Summarize in Spanish\./)
   assert.ok(summary.rows.includes('web_search') && summary.rows.includes('cedar') && summary.rows.includes('CEDAR-413'))
   assert.deepEqual(summary.eagerTools, main.eagerTools)
