@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdtempDisposableSync } from 'node:fs'
+import { existsSync, mkdtempDisposableSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -10,6 +10,7 @@ import { AgyBridgeHost, BRIDGE_AGENT_NAME, classifyDshFailure } from '../src/acp
 import { admissionTokens } from '../src/acp/context-admission.mjs'
 import { planCompactionHandoff, reconcileCompactionMessages, replayPrompt, toAcpContentBlocks, transcriptDigest } from '../src/acp/reconcile.mjs'
 import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, isSupportedDshVersion, normalizeConfig } from '../src/config.mjs'
+import { ANTIGRAVITY_IDENTITY } from '../src/dsh-native/agy-identity.mjs'
 import { createAgyLlmAdapter, getCompactionFallbackRoute, shrinkCompactionToolOutputs } from '../src/dsh-plugin/llm-provider.mjs'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
 
@@ -224,8 +225,184 @@ async function compactionRuntime(root, cleanup) {
   await ctx.plugin((await load('dsh-session-projection')).SessionProjectionRegistry)
   await ctx.plugin(llm.LlmRuntime)
   await ctx.plugin((await load('dsh-token-meter')).TokenMeter)
-  return { ctx, llm, load, BasicCompactionEngine }
+  return { ctx, llm, load, host, BasicCompactionEngine }
 }
+
+// Capture both ACP setup calls and the selected rows actually imported into
+// SQLite. The last input (including Basic's instruction) travels via prompt.
+function capturePrompts(f, requests, reply) {
+  const configOptions = [{ id: 'model', currentValue: primary.model, options: [{ value: primary.model }] }]
+  return async ({ onUpdate }) => {
+    const exit = Promise.withResolvers()
+    let created, loaded, rows
+    return { exited: exit.promise, close: () => exit.resolve(0), connection: {
+      initialize: async () => hello,
+      async newSession({ _meta }) {
+        created = _meta?.antigravity.systemPrompt.append
+        return { sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }
+      },
+      async loadSession({ sessionId, _meta }) {
+        loaded = _meta?.antigravity.systemPrompt.append
+        rows = f.withDb(sessionId, db => Buffer.concat(db.prepare('SELECT step_payload FROM steps ORDER BY idx').all()
+          .map(row => row.step_payload)))
+        return { sessionId, configOptions }
+      },
+      setSessionConfigOption: async ({ configId, value }) => ({ configOptions: [{ id: configId, currentValue: value }] }),
+      closeSession: async () => ({}),
+      async prompt({ sessionId, prompt }) {
+        const input = prompt.map(p => p.text).join('')
+        requests.push({ created, loaded, rows, input })
+        const text = reply(input)
+        onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } })
+        return { stopReason: 'end_turn' }
+      },
+    } }
+  }
+}
+
+test('RC Standard keeps one ACP identity across /compact, automatic re-compaction and resume', async t => {
+  if (!cli) return t.skip('Pinned DSH runtime unavailable')
+  const f = fixture(t)
+  using root = mkdtempDisposableSync(join(tmpdir(), 'agy-identity-'))
+  await using cleanup = new AsyncDisposableStack()
+  const { ctx, llm, load, host, BasicCompactionEngine } = await compactionRuntime(root, cleanup)
+  const { parseEntryYaml } = await load('cordis-plugin-include')
+  const preset = host.resolve('@deepseek-ai/dsh-web-app/presets/standard.patch.yml')
+  const { plugins } = parseEntryYaml(readFileSync(preset, 'utf8'))[0].insert[0].config
+  await ctx.plugin((await load('dsh-system-prompt')).SystemPrompt)
+  await ctx.plugin(await load('dsh-persona'), plugins.find(p => p.id === 'persona').config)
+  ctx.provide('webApp', { getAdvertisedUrl: () => 'http://localhost:9000/' })
+  await ctx.plugin(await load('dsh-harness-dev-context'))
+  await ctx.plugin((await load('dsh-tools')).default)
+  await ctx.plugin(await load('dsh-tool-registry-native'))
+  await ctx.plugin((await load('dsh-agent')).AgentRegistry)
+  await ctx.plugin((await load('dsh-agent-loop')).AgentLoop)
+  await ctx.plugin(BasicCompactionEngine)
+  await ctx.plugin((await load('dsh-commands')).CommandRuntime)
+  await ctx.plugin(await load('dsh-command-compact'))
+  const requests = []
+  let summaries = 0
+  const adapter = createAgyLlmAdapter({ acp: { geminiDir: f.cwd } }, {
+    ctx, enableLiveProbe: false,
+    startTransport: capturePrompts(f, requests, input =>
+      input.includes('CONTEXT CHECKPOINT COMPACTION') ? `SUMMARY_${++summaries}` : 'OK'),
+  })
+  cleanup.defer(() => adapter.disposeAll())
+  // Keep Basic's defaults. A 90k effective window triggers at 24,464
+  // estimated tokens and retains the last 14,400 tokens verbatim.
+  adapter.observeLocalMax(primary.model, 100_000)
+  ctx.llm.registerAdapter([primary.provider], adapter)
+  const sessionId = randomUUID()
+  let handle = await ctx.agents.create({ sessionId, meta: { cwd: f.cwd }, agentOptions: primary })
+  cleanup.defer(() => handle.dispose())
+  async function send(text) {
+    const { agent } = handle
+    agent.send(llm.createUserMessage({ source: { kind: 'user' }, content: prompt(text).content }), 'next-turn', true)
+    await agent.whenIdle()
+    const end = agent.session.snapshotEvents().findLast(e => e.type === 'turn/end')
+    assert.equal(end.data.reason.kind, 'completed', JSON.stringify(end.data.reason))
+  }
+  const { session } = handle.agent
+  const checkpoints = () => session.snapshotEvents().filter(e => e.type === 'compaction/summary')
+  const quoted = 'You are an AI agent powered by DeepSeek Harness.'
+  await send(quoted + '\nORIGINAL ' + 'abcd'.repeat(650))
+  const head = structuredClone(session.deriveMessages()[0])
+  assert.equal(head.role, 'system')
+  assert.match(JSON.stringify(head.content), /powered by DeepSeek Harness/)
+  assert.match(JSON.stringify(head.content), /DeepSeek Harness Web GUI/)
+  await ctx.commands.execute(handle.agent, '/compact', [], new AbortController().signal)
+  assert.equal(checkpoints().length, 1)
+  const manual = requests.at(-1)
+  assert.match(manual.input, /CONTEXT CHECKPOINT COMPACTION/)
+  assert.ok(manual.rows.includes(quoted), 'quoted user text survives the projection')
+  assert.ok(!manual.rows.includes('Current DeepSeek Harness Web GUI URL'))
+  await send('MIDDLE ' + 'abcd'.repeat(12_000))
+  await send('RETAINED ' + 'abcd'.repeat(15_000))
+  await send('continue')
+  assert.equal(checkpoints().length, 2)
+  const automatic = requests.find(r => r !== manual && r.input.includes('CONTEXT CHECKPOINT COMPACTION'))
+  assert.equal(automatic.input, manual.input)
+  assert.ok(automatic.rows.includes('SUMMARY_1') && automatic.rows.includes('MIDDLE'))
+  assert.ok(!automatic.rows.includes('ORIGINAL') && !automatic.rows.includes('RETAINED'))
+  await ctx.sessions.flush(session)
+  await handle.dispose()
+  handle = await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions: primary })
+  await send('after resume')
+  // On resume DSH may reseed the head with a new message ID.
+  assert.deepEqual(handle.agent.session.deriveMessages()[0].content, head.content)
+  assert.ok(requests.at(-1).rows.includes('SUMMARY_2') && requests.at(-1).rows.includes('RETAINED'))
+  for (const { created, loaded, input } of requests) {
+    assert.equal(created, ANTIGRAVITY_IDENTITY, `session/new: ${input.slice(0, 55)}`)
+    assert.equal(loaded, ANTIGRAVITY_IDENTITY, `session/load: ${input.slice(0, 55)}`)
+  }
+})
+
+const stockSystem = 'You are an AI agent powered by DeepSeek Harness.\n\n' +
+  `You are a coding agent powered by the ${primary.model} model.`
+
+test('third-party summaries respect the prompt toggle, persona, final instruction and provider boundary', async t => {
+  const f = fixture(t)
+  const requests = [], delegated = []
+  const ctx = {
+    workingDirectory: { current: () => f.cwd },
+    llm: { async *stream(o) { delegated.push(o); yield* summary('fallback'); yield stop } },
+  }
+  const creator = 'You help the user customize DeepSeek Harness itself.'
+  const custom = 'Summarize as a librarian.\n\n' + stockSystem
+  const existing = stockSystem + '\n\n<identity>Custom</identity>'
+  const startTransport = capturePrompts(f, requests, input => {
+    if (input.includes('overflow')) throw Object.assign(new Error('AGY_PREFIX_TRIM'), { code: 'AGY_PREFIX_TRIM' })
+    if (input.includes('limited')) return '⚠ RESOURCE_EXHAUSTED (code 429): quota reached'
+    return 'OK'
+  })
+  for (const [system, expected, enabled, instruction = 'Summarize in French.'] of [
+    [stockSystem, stockSystem, false],
+    [custom, custom],
+    [existing, existing],
+    [`${stockSystem} ${creator}`, `${ANTIGRAVITY_IDENTITY}\n\n${creator}`],
+    [stockSystem, ANTIGRAVITY_IDENTITY, true, 'limited'],
+    [stockSystem, ANTIGRAVITY_IDENTITY, true, 'overflow'],
+  ]) {
+    const adapter = createAgyLlmAdapter({
+      acp: { geminiDir: f.cwd }, prompt: { identity: { enabled } },
+      compactor: { fallbackProvider: 'other', fallbackModel: 'backup' },
+    }, { ctx, enableLiveProbe: false, startTransport })
+    try {
+      const messages = [prompt(stockSystem), prompt(instruction)]
+      const chunks = await Array.fromAsync(adapter.stream({ ...primary, purpose: 'compaction', system, messages }))
+      const reason = chunks.at(-1).reason
+      if (instruction === 'limited') {
+        assert.equal(reason.failure.status, 429)
+        assert.equal(reason.failure.code, 'QUOTA')
+      } else assert.equal(reason.kind, 'stop', JSON.stringify(reason))
+      const { created, loaded, input, rows } = requests.at(-1)
+      assert.equal(created, expected)
+      assert.equal(loaded, expected)
+      assert.ok(input.includes(instruction) && rows.includes(stockSystem))
+      assert.deepEqual(messages, [prompt(stockSystem), prompt(instruction)])
+    } finally { await adapter.disposeAll() }
+  }
+  assert.equal(requests.length, 6)
+  assert.equal(delegated.length, 1)
+  assert.equal(delegated[0].provider, 'other')
+  assert.equal(delegated[0].system, stockSystem)
+  assert.deepEqual(delegated[0].messages, [prompt(stockSystem), prompt('overflow')])
+  assert.ok(!('agyIdentity' in delegated[0]))
+})
+
+test('compaction budgets price the projected identity once before deciding to shrink a tool result', () => {
+  const options = { ...primary, purpose: 'compaction', agyIdentity: true, system: stockSystem, messages: [
+    prompt('Read'), { role: 'assistant', content: [{ type: 'tool-call', id: 'a', name: 'read', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'a', toolName: 'read', content: 'x'.repeat(2050) }, prompt('Summarize'),
+  ] }
+  const disabled = shrinkCompactionToolOutputs({ ...options, agyIdentity: false })
+  const projected = shrinkCompactionToolOutputs({ ...options, system: ANTIGRAVITY_IDENTITY })
+  assert.ok(projected.estimatedTokens > disabled.estimatedTokens)
+  assert.deepEqual(shrinkCompactionToolOutputs(options), projected)
+  assert.equal(shrinkCompactionToolOutputs(options, { targetTokens: disabled.estimatedTokens }).shrunkCount, 1)
+  assert.equal(shrinkCompactionToolOutputs(options, { targetTokens: projected.estimatedTokens }).shrunkCount, 0)
+  assert.equal(options.messages[2].content.length, 2050)
+})
 
 test('RC Basic keeps the manual no-savings guard and sees cached ACP pressure on the next pre-step', async t => {
   if (!cli) return t.skip('Pinned DSH runtime unavailable')

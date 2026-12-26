@@ -15,7 +15,7 @@ import { beforeSessionCreation } from '../acp/conversation-store.mjs'
 import { collectConversations } from '../acp/conversation-lifetime.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
 import { bindHostPricing, imagePrice, priceMessage, pricePrefix } from '../acp/request-pricing.mjs'
-import { stripHarnessDevContext } from '../dsh-native/prompt-compat.mjs'
+import { projectAgySystem } from '../dsh-native/prompt-compat.mjs'
 import {
   REPLAY_TEXT_LIMIT,
   countTextLines,
@@ -49,7 +49,7 @@ const TOOL_OMISSION_HEAD_BYTES = 180
 // measurement can include a retained tail, a different route or a usage anchor.
 function estimateCompactionInput(options) {
   const { system, messages } = splitSystemAndConversation(options)
-  const prompt = stripHarnessDevContext(system)
+  const prompt = projectAgySystem(system, options)
   let estimatedTokens = pricePrefix(prompt, options.tools)
   let totalBytes = Buffer.byteLength(prompt)
   for (const message of messages) {

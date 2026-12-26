@@ -19,9 +19,8 @@
  */
 import { randomUUID } from 'node:crypto'
 import { AGY2DSH_VERSION } from '../version.mjs'
-import { withAgyIdentity } from '../dsh-native/agy-identity.mjs'
 import {
-  stripHarnessDevContext,
+  projectAgySystem,
   stripHarnessDevContextFromBlocks,
   stripHarnessDevContextFromText,
 } from '../dsh-native/prompt-compat.mjs'
@@ -1408,13 +1407,7 @@ export class AgyBridgeHost {
     // not prove that its effective serialized prefix matches this selection.
     const selection = planCompactionHandoff(options)
     const { system: composed, messages } = splitSystemAndConversation(selection ?? options)
-    // Unconditionally strip Web-only `@deepseek-ai/dsh-harness-dev-context` at the AGY request boundary.
-    const sanitizedSystem = stripHarnessDevContext(composed, { onWarn: this.#options.onWarn })
-    const system = withAgyIdentity(sanitizedSystem, {
-      provider: options.provider,
-      model: options.model,
-      enabled: !selection && options.agyIdentity === true,
-    })
+    const system = projectAgySystem(composed, options, this.#options.onWarn)
     const step = {
       emitter,
       messages,

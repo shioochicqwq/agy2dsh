@@ -15,6 +15,7 @@
  *     `<system-reminder>` runtime-context lines.
  *   - Never implements quota or rate-limit bypasses.
  */
+import { withAgyIdentity } from './agy-identity.mjs'
 
 export const DSH_HARNESS_IDENTITY_OPENER = 'You are an AI agent powered by DeepSeek Harness.'
 
@@ -61,6 +62,14 @@ function emitStripWarning(onWarn, message) {
   } catch {
     /* diagnostics must never break outbound prompt filtering */
   }
+}
+
+// Basic reuses the original DSH system head. Project it only at the AGY
+// boundary, identically for generation, summaries and their budget checks.
+export function projectAgySystem(system, { provider, model, agyIdentity }, onWarn) {
+  return withAgyIdentity(stripHarnessDevContext(system, { onWarn }), {
+    provider, model, enabled: agyIdentity === true,
+  })
 }
 
 /**
