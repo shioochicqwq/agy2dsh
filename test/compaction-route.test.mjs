@@ -232,16 +232,20 @@ async function compactionRuntime(root, cleanup) {
 // SQLite. The last input (including Basic's instruction) travels via prompt.
 function capturePrompts(f, requests, reply) {
   const configOptions = [{ id: 'model', currentValue: primary.model, options: [{ value: primary.model }] }]
-  return async ({ onUpdate }) => {
+  return async ({ onUpdate, onCall, eagerTools, lazyTools }) => {
+    const servers = lazyTools.length ? [{ name: 'dsh-tools', command: 'fixture', args: [], env: [] }] : []
     const exit = Promise.withResolvers()
-    let created, loaded, rows
-    return { exited: exit.promise, close: () => exit.resolve(0), connection: {
+    let created, loaded, rows, loadedId
+    const connection = {
       initialize: async () => hello,
-      async newSession({ _meta }) {
+      async newSession({ _meta, mcpServers }) {
+        assert.deepEqual(mcpServers, servers)
         created = _meta?.antigravity.systemPrompt.append
         return { sessionId: f.seed(BRIDGE_AGENT_NAME), configOptions }
       },
-      async loadSession({ sessionId, _meta }) {
+      async loadSession({ sessionId, _meta, mcpServers }) {
+        assert.deepEqual(mcpServers, servers)
+        loadedId = sessionId
         loaded = _meta?.antigravity.systemPrompt.append
         rows = f.withDb(sessionId, db => Buffer.concat(db.prepare('SELECT step_payload FROM steps ORDER BY idx').all()
           .map(row => row.step_payload)))
@@ -250,13 +254,18 @@ function capturePrompts(f, requests, reply) {
       setSessionConfigOption: async ({ configId, value }) => ({ configOptions: [{ id: configId, currentValue: value }] }),
       closeSession: async () => ({}),
       async prompt({ sessionId, prompt }) {
+        assert.equal(sessionId, loadedId)
         const input = prompt.map(p => p.text).join('')
-        requests.push({ created, loaded, rows, input })
-        const text = reply(input)
+        requests.push({ created, loaded, rows, input, eagerTools, lazyTools })
+        const text = await reply(input, onCall)
         onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } })
         return { stopReason: 'end_turn' }
       },
-    } }
+    }
+    return {
+      connection, sessionMcpServers: servers, lazyServerName: 'dsh-tools',
+      exited: exit.promise, close: () => exit.resolve(0),
+    }
   }
 }
 
@@ -340,6 +349,65 @@ test('RC Standard keeps one ACP identity across /compact, automatic re-compactio
 const stockSystem = 'You are an AI agent powered by DeepSeek Harness.\n\n' +
   `You are a coding agent powered by the ${primary.model} model.`
 
+test('summary keeps MCP registration, paired history and custom instructions but omits the lazy invocation guide', async t => {
+  const f = fixture(t)
+  const requests = []
+  const tools = [
+    { name: 'read', parameters: { type: 'object' } },
+    { name: 'web_search', deferLoading: true, description: 'Search web',
+      parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+  ]
+  const messages = [
+    { role: 'system', content: [...stockSystem.split('\n\n'), 'Keep project instructions.'].map(text => ({ type: 'text', text })) },
+    prompt('Find the reference'),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'search-1', name: 'web_search', arguments: '{"query":"cedar"}' }] },
+    { role: 'tool', toolCallId: 'search-1', toolName: 'web_search', content: 'Reference: CEDAR-413' },
+  ]
+  const blocked = []
+  const adapter = createAgyLlmAdapter({ acp: { geminiDir: f.cwd } }, {
+    enableLiveProbe: false,
+    ctx: { workingDirectory: { current: () => f.cwd } },
+    startTransport: capturePrompts(f, requests, async (input, onCall) => {
+      if (input.includes('probe rejection')) blocked.push(await onCall('web_search', { query: 'forbidden' }))
+      return 'OK'
+    }),
+  })
+  t.after(() => adapter.disposeAll())
+  const sessionId = randomUUID()
+  async function dispatch(instruction, purpose) {
+    const chunks = await Array.fromAsync(adapter.stream({ ...primary, tools, sessionId, purpose,
+      messages: [...messages, prompt(instruction)] }))
+    assert.ok(!chunks.some(c => c.type === 'block-start' && c.blockType === 'tool-call'))
+    const finish = chunks.at(-1)
+    assert.equal(finish.type, 'finish')
+    return finish.reason
+  }
+  const system = ANTIGRAVITY_IDENTITY + '\n\nKeep project instructions.'
+  assert.equal((await dispatch('Continue')).kind, 'stop')
+  assert.equal((await dispatch('Summarize in Spanish.', 'compaction')).kind, 'stop')
+  assert.equal(requests.length, 2)
+  const [main, summary] = requests
+  assert.ok(main.created.startsWith(system + '\n\n<mcp_servers>'))
+  assert.match(main.created, /dsh-tools[\s\S]*web_search: Search web/)
+  assert.equal(main.loaded, main.created)
+  assert.equal(summary.created, system)
+  assert.equal(summary.loaded, system)
+  assert.match(summary.input, /Summarize in Spanish\./)
+  assert.ok(summary.rows.includes('web_search') && summary.rows.includes('cedar') && summary.rows.includes('CEDAR-413'))
+  assert.deepEqual(summary.eagerTools, main.eagerTools)
+  assert.deepEqual(summary.lazyTools, main.lazyTools)
+  assert.equal(summary.eagerTools[0].name, 'read')
+  assert.equal(summary.lazyTools[0].name, 'web_search')
+  assert.deepEqual(summary.lazyTools[0].inputSchema, tools[1].parameters)
+
+  const reason = await dispatch('probe rejection', 'compaction')
+  assert.equal(requests.length, 3)
+  assert.equal(reason.kind, 'error')
+  assert.match(reason.failure.message, /compaction requested a tool; no execution occurred/)
+  assert.equal(blocked.length, 1)
+  assert.equal(blocked[0].isError, true)
+})
+
 test('third-party summaries respect the prompt toggle, persona, final instruction and provider boundary', async t => {
   const f = fixture(t)
   const requests = [], delegated = []
@@ -348,7 +416,7 @@ test('third-party summaries respect the prompt toggle, persona, final instructio
     llm: { async *stream(o) { delegated.push(o); yield* summary('fallback'); yield stop } },
   }
   const creator = 'You help the user customize DeepSeek Harness itself.'
-  const custom = 'Summarize as a librarian.\n\n' + stockSystem
+  const custom = 'Summarize as a librarian.\n<mcp_servers>Keep my instructions.</mcp_servers>\n\n' + stockSystem
   const existing = stockSystem + '\n\n<identity>Custom</identity>'
   const startTransport = capturePrompts(f, requests, input => {
     if (input.includes('overflow')) throw Object.assign(new Error('AGY_PREFIX_TRIM'), { code: 'AGY_PREFIX_TRIM' })

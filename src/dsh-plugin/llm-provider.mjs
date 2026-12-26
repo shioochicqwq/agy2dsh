@@ -787,7 +787,7 @@ export function createAgyLlmAdapter(
       return undefined
     },
     imageRequestPricing(provider, model) {
-      if (provider !== AGY_PROVIDER_ID) return undefined
+      if (provider !== AGY_PROVIDER_ID || typeof model !== 'string' || !model.trim()) return undefined
       const textOnly = catalog.textOnly(model)
       return { priceImages: images => images.map(block => imagePrice(model, block, { textOnly })) }
     },

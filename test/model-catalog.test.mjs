@@ -67,6 +67,27 @@ function transport(newSession, { image = true, close } = {}) {
   })
 }
 
+test('image pricing needs an AGY model and stays synchronous before and after multimodal discovery', async t => {
+  let probes = 0
+  const adapter = createAgyLlmAdapter(isolated(t), {
+    enableLiveProbe: true,
+    connect: transport(() => { probes++; return catalog([neon]) }),
+  })
+  t.after(() => adapter.disposeAll())
+  for (const model of [undefined, '', '   ', 123]) assert.equal(adapter.imageRequestPricing(provider, model), undefined)
+  assert.equal(adapter.imageRequestPricing(undefined, neon), undefined)
+  const image = { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64),
+    width: 800, height: 600, bytes: 2048, mediaType: 'image/png' } }
+  const price = () => adapter.imageRequestPricing(provider, neon).priceImages([image])
+  const before = price()
+  assert.deepEqual(before, [{ visualTokens: 1120, text: '' }])
+  assert.equal(probes, 0)
+  const discovered = await adapter.discoverModels(route)
+  assert.deepEqual(discovered.map(m => m.id), [neon])
+  assert.deepEqual(price(), before)
+  assert.equal(probes, 1)
+})
+
 test('catalog probes retire only their own stores after close or confirmed worker exit', async t => {
   const config = isolated(t)
   const { geminiDir, appDataDir } = config.acp
