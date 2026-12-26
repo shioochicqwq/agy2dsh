@@ -448,3 +448,76 @@ test('imageRequestPricing prices retained images, offloaded placeholders, and te
   ])
   await textOnlyAdapter.disposeAll()
 })
+
+test('compaction summaryOnly requests do not append deferred MCP tool catalog to system prompt', async () => {
+  const seenSystemPrompts = []
+  const makeHost = () => new AgyBridgeHost({
+    progressiveDisclosure: 'native',
+    startTransport: async (opts) => {
+      let exit
+      return {
+        pid: 9999,
+        exited: new Promise((resolve) => { exit = resolve }),
+        close: async () => { exit?.(0) },
+        sessionMcpServers: [],
+        hasEagerBridge: true,
+        hasLazyBridge: true,
+        lazyServerName: 'dsh-deferred',
+        connection: {
+          initialize: async () => ({
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+            agentCapabilities: { loadSession: true },
+          }),
+          newSession: async (params) => {
+            seenSystemPrompts.push(params?._meta?.antigravity?.systemPrompt?.append ?? '')
+            return { sessionId: `conv-${seenSystemPrompts.length}`, configOptions: [] }
+          },
+          loadSession: async () => ({ configOptions: [] }),
+          closeSession: async () => ({}),
+          setSessionConfigOption: async () => ({ configOptions: [] }),
+          cancel: async () => {},
+          prompt: async ({ sessionId }) => {
+            opts.onUpdate({
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Summary OK' } },
+            })
+            return { stopReason: 'end_turn' }
+          },
+        },
+      }
+    },
+  })
+
+  const tools = [
+    { name: 'read', description: 'Read file', inputSchema: { type: 'object' } },
+    { name: 'web_search', description: 'Search web', inputSchema: { type: 'object' }, deferLoading: true },
+  ]
+
+  const compactHost = makeHost()
+  for await (const _chunk of compactHost.stream({
+    provider: 'antigravity-acp',
+    model: 'gemini-4-neon',
+    purpose: 'compaction',
+    system: 'Condense conversation.',
+    tools,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  })) {}
+  await compactHost.dispose()
+
+  const normalHost = makeHost()
+  for await (const _chunk of normalHost.stream({
+    provider: 'antigravity-acp',
+    model: 'gemini-4-neon',
+    system: 'Normal conversation.',
+    tools,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  })) {}
+  await normalHost.dispose()
+
+  assert.equal(seenSystemPrompts.length, 2)
+  assert.equal(seenSystemPrompts[0], 'Condense conversation.')
+  assert.doesNotMatch(seenSystemPrompts[0], /dsh-deferred|web_search/)
+  assert.match(seenSystemPrompts[1], /dsh-deferred/)
+  assert.match(seenSystemPrompts[1], /web_search/)
+})

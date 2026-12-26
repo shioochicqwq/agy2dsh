@@ -1510,7 +1510,7 @@ export class AgyBridgeHost {
       const lazyKey = stableStringify(lazyTools)
       const toolsKey = stableStringify({ eagerTools, lazyTools })
       const buildEffectiveSystem = (lazyServerName) => {
-        const deferredPrompt = progressiveMode === 'native'
+        const deferredPrompt = !step.summaryOnly && progressiveMode === 'native'
           ? formatDeferredMcpPromptSection(lazyTools, lazyServerName)
           : ''
         return deferredPrompt
