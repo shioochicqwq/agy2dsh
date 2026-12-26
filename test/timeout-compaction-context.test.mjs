@@ -371,3 +371,80 @@ test('AGY compaction that overflows the replay budget is summarized by the fallb
     await disabled.disposeAll()
   }
 })
+
+test('imageRequestPricing prices retained images, offloaded placeholders, and text-only models synchronously', async () => {
+  const retained = {
+    type: 'image',
+    attachment: { attachmentId: 'sha256:abcdef0123456789', mediaType: 'image/png', bytes: 2048, width: 800, height: 600 },
+  }
+  const offloaded = {
+    type: 'image',
+    offloaded: true,
+    attachment: { attachmentId: 'sha256:9876543210fedcba', mediaType: 'image/jpeg', bytes: 1024, width: 400, height: 300 },
+  }
+
+  const makeProbeAdapter = ({ imageSupported, modelId }) =>
+    createAgyLlmAdapter(
+      { acp: { executable: '/fake/agy' } },
+      {
+        enableLiveProbe: true,
+        connect: () => ({
+          request: async (method) => {
+            if (method === 'initialize') {
+              return {
+                protocolVersion: 1,
+                agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+                agentCapabilities: { promptCapabilities: { image: imageSupported }, sessionCapabilities: {} },
+              }
+            }
+            if (method === 'session/new') {
+              return {
+                sessionId: 'probe-1',
+                configOptions: [
+                  {
+                    id: 'model',
+                    type: 'select',
+                    category: 'model',
+                    currentValue: modelId,
+                    options: [{ value: modelId, name: modelId }],
+                  },
+                ],
+              }
+            }
+            return {}
+          },
+          shutdown: async () => {},
+          close: () => {},
+        }),
+      },
+    )
+
+  const adapter = makeProbeAdapter({ imageSupported: true, modelId: 'gemini-4-neon' })
+  assert.equal(adapter.imageRequestPricing('other-provider', 'gemini-4-neon'), undefined)
+  assert.equal(adapter.imageRequestPricing('antigravity-acp', ''), undefined)
+
+  // Before live probe completes, AGY routes default to multimodal pricing.
+  const beforeProbe = adapter.imageRequestPricing('antigravity-acp', 'gemini-4-neon')
+  assert.ok(beforeProbe)
+  assert.deepEqual(beforeProbe.priceImages([retained, offloaded]), [
+    { visualTokens: Math.ceil(4800 / 3.5), text: '' },
+    { visualTokens: 0, text: '[Omitted image attachment sha256:9876543210fedcba]' },
+  ])
+
+  await adapter.listModels()
+  const multimodal = adapter.imageRequestPricing('antigravity-acp', 'gemini-4-neon')
+  assert.deepEqual(multimodal.priceImages([retained]), [
+    { visualTokens: Math.ceil(4800 / 3.5), text: '' },
+  ])
+  await adapter.disposeAll()
+
+  // After live probe reports image: false, models switch to deterministic text-only placeholders.
+  const textOnlyAdapter = makeProbeAdapter({ imageSupported: false, modelId: 'text-only-agy' })
+  await textOnlyAdapter.listModels()
+  const textOnly = textOnlyAdapter.imageRequestPricing('antigravity-acp', 'text-only-agy')
+  assert.ok(textOnly)
+  assert.deepEqual(textOnly.priceImages([retained]), [
+    { visualTokens: 0, text: '[image omitted because this model accepts text only; attachment sha256:abcdef01]' },
+  ])
+  await textOnlyAdapter.disposeAll()
+})
