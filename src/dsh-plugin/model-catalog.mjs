@@ -226,6 +226,12 @@ export function createModelCatalog({ enabled, fallback, readConfig, load, shared
     invalidate,
     status,
     windowFor,
+    // Meter reads are synchronous. Never start a probe, touch credentials
+    // or infer another model's modalities from the active session.
+    textOnly(id) {
+      const modalities = (current?.models ?? fallback).find(m => m.id === id)?.inputModalities
+      return modalities !== undefined && !modalities.includes('image')
+    },
     observedLocalMaxFor,
     localMaxFor,
     effectiveLocalMaxFor,

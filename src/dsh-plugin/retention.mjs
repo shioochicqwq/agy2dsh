@@ -1,20 +1,14 @@
 import { readNativeBoundary } from '../acp/native-sources.mjs'
+import { priceMessage } from '../acp/request-pricing.mjs'
 import { transcriptDigest } from '../acp/reconcile.mjs'
 import { AGY_PROVIDER_ID } from '../config.mjs'
 import { applyOriginalHeadroom, defaultLocalMaxContextTokens } from './model-catalog.mjs'
 
-// Estimates are only used for admission. Never publish them as observed usage or
-// replace a provider's catalogue window with a local serializer limit.
-export function estimateContent(messages) {
-  let bytes = 0
-  for (const message of messages) {
-    for (const part of Array.isArray(message.content) ? message.content : [message]) {
-      if (part.type === 'reasoning') continue
-      if (part.type === 'image') bytes += part.attachment?.bytes ?? Buffer.byteLength(part.data ?? '')
-      else bytes += Buffer.byteLength(part.text ?? JSON.stringify(part))
-    }
-  }
-  return Math.ceil(bytes / 4)
+// Legacy planner only. Prefer the DSH route measurement and price just
+// unmeasured messages or pending blocks through the same projection.
+export function estimateContent(messages, model) {
+  return messages.reduce((sum, item) =>
+    sum + priceMessage(item.role ? item : { content: [item] }, model).tokens, 0)
 }
 
 export function planRetention({
@@ -106,11 +100,11 @@ export async function retentionPlan(agent, ts, signal, { input = [], results = [
   )
   const output = Math.max((same && header.config.maxTokens) || info?.defaultMaxTokens || 0,
     (sameBinding && boundary?.maxOutputTokens) || 0)
-  const history = estimateContent(messages)
+  const history = measurement?.surfaceTokens ?? estimateContent(messages, selected.model)
   const plan = planRetention({ boundary, policy, contextWindow, localMax, output, history, measured: measurement?.totalTokens,
-    pending: estimateContent(input), delta: estimateContent(results), acceptedCheckpoint })
+    pending: estimateContent(input, selected.model), delta: estimateContent(results, selected.model), acceptedCheckpoint })
   const retain = policy.retainTokens ?? Math.floor(((contextWindow ?? output) - output) * (policy.retainRatio ?? 0))
-  return { ...plan, retain, measurement, boundary, history }
+  return { ...plan, retain, measurement, boundary, history, model: selected.model }
 }
 
 // rc.2 compactRegion accepts an inclusive span of surface seqs. Preserve the
@@ -142,7 +136,7 @@ export function compactableSpan(session, plan, userId, batchIds = []) {
   let cutoff = nodes.length, tokens = 0
   while (cutoff > start && tokens < plan.retain) {
     cutoff--
-    tokens += measured?.[cutoff]?.tokens ?? estimateContent([messages[cutoff]])
+    tokens += measured?.[cutoff]?.tokens ?? estimateContent([messages[cutoff]], plan.model)
   }
   if (!open.size) cuts.add(messages.length)
   for (const id of batchIds) {

@@ -21,7 +21,11 @@ test('prices pending content, cached usage, local overhead, provider output and 
   assert.equal(price({ boundary: { classification: 'unexpected' } }).unsafe, true)
   assert.equal(price({ boundary: { classification: 'checkpoint' } }).unsafe, false)
   assert.equal(price({ policy: { thresholdRatio: .5, headroomTokens: 60000 } }).threshold, 35904)
-  assert.equal(estimateContent([{ type: 'text', text: 'a'.repeat(400) }, { type: 'reasoning', text: 'private' }]), 100)
+  const text = { type: 'text', text: 'a'.repeat(400) }
+  const framing = estimateContent([{ type: 'text', text: '' }])
+  assert.equal(estimateContent([text, { type: 'reasoning', text: 'private' }]), 100 + framing)
+  const image = { type: 'image', attachment: { width: 512, height: 384, bytes: 8_000_000 } }
+  assert.equal(estimateContent([image], 'gemini-4-hydrogen'), 1120 + framing)
   assert.equal(usage.total, 20100)
 })
 

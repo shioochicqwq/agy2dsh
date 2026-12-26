@@ -20,6 +20,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { acpImage, omittedImageText } from './request-pricing.mjs'
 import { AGY_PROVIDER_ID } from '../config.mjs'
 
 /** agy 1.5.25 truncates replay around 152,227 chars; guard under that bound. */
@@ -215,7 +216,7 @@ function canonicalBlock(block) {
       return { type: 'reasoning', text: String(block.text ?? '') }
     case 'image':
       if (block.offloaded === true) {
-        return { type: 'image-offloaded', id: block.attachment?.attachmentId ?? 'unknown' }
+        return { type: 'image-offloaded', text: omittedImageText(block.attachment) }
       }
       if (block.attachment?.attachmentId && typeof block.data !== 'string') {
         return {
@@ -409,9 +410,6 @@ function checkSummaryMedia(messages) {
     if (head && message.content.some(block => block.type !== 'text')) {
       throw new Error('AGY summary requires a text-only system prompt. The input was retained.')
     }
-    if (message.content.some(block => block.type === 'image' && block.offloaded === true)) {
-      throw new Error('AGY cannot summarize offloaded media as a text placeholder. Restore the attachment before retrying.')
-    }
   }
 }
 
@@ -516,7 +514,7 @@ export function planCompactionHandoff(options, session, nativeState, current = (
 // rc.2 projects files into handles and strips developer updates before it
 // dispatches AGY. Restore only those updates which were explicitly selected,
 // retaining the order and validating each remaining projected message.
-export function reconcileCompactionMessages(selection, options) {
+export function reconcileCompactionMessages(selection, options, { textOnly = false } = {}) {
   if (selection.sessionId !== options.sessionId || selection.provider !== options.provider ||
       selection.model !== options.model || selection.system !== options.system) selectionChanged()
   const projected = summaryMessages(options.messages)
@@ -528,10 +526,15 @@ export function reconcileCompactionMessages(selection, options) {
     if (!actual || selected.role !== actual.role || selected.id !== actual.id ||
         selected.toolCallId !== actual.toolCallId || selected.isError !== actual.isError) selectionChanged()
     if (!isDeepStrictEqual(selected.content, actual.content)) {
-      // File handles are the public rc.2 representation on every adapter.
+      // LlmRuntime projects file handles on every route and image omissions
+      // only on a resolved text-only route. Verify the exact DSH placeholder.
       if (!Array.isArray(selected.content) || actual.content?.length !== selected.content.length ||
-          selected.content.some((part, i) => part.type === 'file' ? actual.content[i]?.type !== 'text' :
-            !isDeepStrictEqual(part, actual.content[i]))) selectionChanged()
+          selected.content.some((part, i) => {
+            if (part.type === 'file') return actual.content[i]?.type !== 'text'
+            const expected = textOnly && part.type === 'image'
+              ? { type: 'text', text: omittedImageText(part.attachment, true) } : part
+            return !isDeepStrictEqual(expected, actual.content[i])
+          })) selectionChanged()
     }
     return actual
   })
@@ -567,15 +570,15 @@ export async function toAcpContentBlocks(content, resolveImage) {
       out.push({ type: 'text', text: block.text })
     } else if (block.type === 'image') {
       if (block.offloaded === true) {
-        out.push({ type: 'text', text: `[Omitted image attachment ${block.attachment?.attachmentId ?? ''}]` })
+        out.push({ type: 'text', text: omittedImageText(block.attachment) })
         continue
       }
       if (typeof block.data === 'string') {
-        out.push({ type: 'image', data: block.data, mimeType: block.mimeType || block.mediaType || 'image/png' })
+        out.push(acpImage(block))
       } else if (block.attachment && typeof resolveImage === 'function') {
         const resolved = await resolveImage(block.attachment)
         if (resolved?.data) {
-          out.push({ type: 'image', data: resolved.data, mimeType: resolved.mimeType || 'image/png' })
+          out.push(acpImage(block, resolved))
         } else {
           throw new Error('Cannot resolve retained image attachment ' + (block.attachment.attachmentId ?? '') + '; please retry.')
         }

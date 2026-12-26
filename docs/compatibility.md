@@ -29,6 +29,14 @@ Android/Termux 上的宿主运行时还需要 DSH 侧保留 Termux 补丁（文�
 - **自动压缩**在下一步开始前检查压力。界面的输入占用和压缩器的请求估价可以不同。使用实测用量时，后者包含未缓存输入、缓存读写和输出，推理已计入输出。缺少分步记录时，插件不会把多步工具调用的累计用量填入最后一步。
 - 达到阈值后，工具结果裁剪可能已经释放了足够空间，保留近期历史后也可能没有安全选区。同模型自动压缩失败时，当前轮仍可能完成。排查时请对照 `compaction/start`、`compaction/summary` 和 `compaction/end` 的错误信息。
 
+### 图文会话的估算
+
+DSH 根据路由给每个历史节点定价，用于选择压缩范围、保留近期消息和检查摘要收益。即使整轮用量可用，也需要单独估算每个节点。压缩记录中的 `shadowedTokenCount` 是 DSH 的固定启发值，可能与比较摘要大小时使用的路由估价不同。
+
+- 用户图、工具返回图和重复出现的同一张图逐次计价。已卸载的图片或纯文本模型收到 DSH 的文字占位，视觉成本为零。应保留的图片若读取失败，请求会报错。图片文件大小和 Base64 长度不用于计算视觉 token。
+- 对未显式指定媒体分辨率的 Gemini 3/4，参考 [Google 的媒体分辨率说明](https://aistudio.google.com/docs/media-resolution)和原版 AGY 1.6.1 在 Hydrogen、Neon 上的本地历史估计，取每张约 1,120 token 与像素数除以 750 向上取整的较大值。DSH 历史按可重建的尺寸估算。该版 AGY 的实时用户输入会将长边限制到 2,000 像素，桥接层对实时请求单独计价，SQLite 重建和工具图片使用实际保留的尺寸。
+- 旧版 Gemini 参考 [Google 的图像分块规则](https://aistudio.google.com/docs/tokens)，Claude 参考 [Anthropic 的视觉估算规则](https://platform.claude.com/docs/en/build-with-claude/vision#resolution-and-token-cost)。没有已知规则的图像路由暂用 Gemini 3/4 的估计，缺少有效尺寸时按每次 1,120 token 估算。模型、CLI 版本或媒体配置变化都可能影响精度。估算只用于上下文管理，不写入实际用量。
+
 ## DSH 插件生态兼容性
 
 | 生态组件 | 兼容性说明 |

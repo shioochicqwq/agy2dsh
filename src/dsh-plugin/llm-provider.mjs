@@ -14,12 +14,15 @@ import { defaultGeminiDir, resolveAgyBinary } from '../acp/agy-binary.mjs'
 import { beforeSessionCreation } from '../acp/conversation-store.mjs'
 import { collectConversations } from '../acp/conversation-lifetime.mjs'
 import { AgyBridgeHost } from '../acp/agy-bridge-host.mjs'
+import { bindHostPricing, imagePrice, priceMessage, pricePrefix } from '../acp/request-pricing.mjs'
+import { stripHarnessDevContext } from '../dsh-native/prompt-compat.mjs'
 import {
   REPLAY_TEXT_LIMIT,
   countTextLines,
   findToolName,
   planCompactionHandoff,
   reconcileCompactionMessages,
+  splitSystemAndConversation,
   utf8HeadSlice,
 } from '../acp/reconcile.mjs'
 import {
@@ -42,26 +45,19 @@ const COMPACTION_SAFE_REPLAY_RATIO = 0.85
 const MIN_SHRINKABLE_TOOL_BYTES = 512
 const TOOL_OMISSION_HEAD_BYTES = 180
 
-function estimateMessageBytes(msg) {
-  let bytes = 32
-  if (typeof msg?.content === 'string') {
-    bytes += Buffer.byteLength(msg.content, 'utf8')
-  } else if (Array.isArray(msg?.content)) {
-    for (const part of msg.content) {
-      if (part?.type === 'text' && typeof part.text === 'string') bytes += Buffer.byteLength(part.text, 'utf8')
-      else if (part?.type === 'tool-call') bytes += Buffer.byteLength(String(part.arguments ?? ''), 'utf8') + 64
-      else if (part?.type === 'image') bytes += Number(part.attachment?.bytes) || Buffer.byteLength(String(part.data ?? ''), 'utf8')
-    }
+// Price exactly the selected, projected input. DSH's last full-session
+// measurement can include a retained tail, a different route or a usage anchor.
+function estimateCompactionInput(options) {
+  const { system, messages } = splitSystemAndConversation(options)
+  const prompt = stripHarnessDevContext(system)
+  let estimatedTokens = pricePrefix(prompt, options.tools)
+  let totalBytes = Buffer.byteLength(prompt)
+  for (const message of messages) {
+    const { tokens, textBytes } = priceMessage(message, options.model)
+    estimatedTokens += tokens
+    totalBytes += textBytes
   }
-  return bytes
-}
-
-function estimateCompactionTokens(options) {
-  const systemBytes = typeof options?.system === 'string' ? Buffer.byteLength(options.system, 'utf8') : 0
-  const messages = Array.isArray(options?.messages) ? options.messages : []
-  let totalBytes = systemBytes
-  for (const msg of messages) totalBytes += estimateMessageBytes(msg)
-  return { totalBytes, estimatedTokens: Math.ceil(totalBytes / 4) }
+  return { estimatedTokens, totalBytes }
 }
 
 function extractToolText(msg) {
@@ -90,73 +86,50 @@ function buildOmittedToolPlaceholder({ toolName, isError, totalBytes, totalLines
 }
 
 /**
- * Codex-style compaction budget trimming: replace the largest plain-text `tool`
- * outputs (from largest to smallest) with compact metadata + short head excerpt
- * placeholders while preserving every legal tool-call / tool-result pair, until
- * the estimated request fits within `targetTokens` / `targetBytes`.
+ * Keep the token budget separate from a legacy worker's measured replay
+ * byte overflow. Only text can be replaced. Never charge attachment bytes.
  */
-export function shrinkCompactionToolOutputs(options, { targetTokens = Infinity, targetBytes = Infinity, shrinkAll = false } = {}) {
-  const messages = Array.isArray(options?.messages) ? options.messages : []
-  const initial = estimateCompactionTokens(options)
-  const overBudget = initial.estimatedTokens > targetTokens || initial.totalBytes > targetBytes
-  if (!shrinkAll && !overBudget) {
-    return {
-      messages,
-      shrunkCount: 0,
-      remainingShrinkable: 0,
-      bytesSaved: 0,
-      estimatedTokens: initial.estimatedTokens,
-      totalBytes: initial.totalBytes,
+export function shrinkCompactionToolOutputs(options, {
+  targetTokens = Infinity, targetBytes = Infinity, replayBytes, shrinkAll = false,
+} = {}) {
+  const messages = options.messages ?? []
+  let { estimatedTokens, totalBytes } = estimateCompactionInput(options)
+  const replayExcess = Math.max(0, (replayBytes ?? totalBytes) - targetBytes)
+  const candidates = []
+  if (shrinkAll || estimatedTokens > targetTokens || replayExcess > 0) {
+    for (const [index, msg] of messages.entries()) {
+      if (msg.role !== 'tool') continue
+      const extracted = extractToolText(msg)
+      if (!extracted || extracted.bytes < MIN_SHRINKABLE_TOOL_BYTES) continue
+      const placeholder = buildOmittedToolPlaceholder({
+        toolName: msg.toolName || findToolName(messages, msg.toolCallId ?? msg.source?.callId),
+        isError: Boolean(msg.isError),
+        totalBytes: extracted.bytes,
+        totalLines: countTextLines(extracted.text),
+        text: extracted.text,
+      })
+      const content = extracted.kind === 'string'
+        ? placeholder : [{ type: 'text', text: placeholder }, ...extracted.nonTextBlocks]
+      const replacement = { ...msg, content }
+      const before = priceMessage(msg, options.model)
+      const after = priceMessage(replacement, options.model)
+      const bytes = before.textBytes - after.textBytes
+      const tokens = before.tokens - after.tokens
+      if (bytes > 0 && tokens > 0) candidates.push({ index, replacement, bytes, tokens })
     }
   }
-
-  const candidates = []
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]
-    if (msg?.role !== 'tool') continue
-    const extracted = extractToolText(msg)
-    if (!extracted || extracted.bytes < MIN_SHRINKABLE_TOOL_BYTES) continue
-    const callId = msg.toolCallId ?? msg.source?.callId
-    const toolName = msg.toolName || findToolName(messages, callId)
-    const placeholder = buildOmittedToolPlaceholder({
-      toolName,
-      isError: Boolean(msg.isError),
-      totalBytes: extracted.bytes,
-      totalLines: countTextLines(extracted.text),
-      text: extracted.text,
-    })
-    const placeholderBytes = Buffer.byteLength(placeholder, 'utf8')
-    const saved = extracted.bytes - placeholderBytes
-    if (saved <= 0) continue
-    candidates.push({ index: i, msg, extracted, placeholder, saved })
-  }
-
-  candidates.sort((a, b) => b.saved - a.saved)
-
-  let currentBytes = initial.totalBytes
-  let shrunkCount = 0
-  let bytesSaved = 0
-  const nextMessages = messages.slice()
-
+  candidates.sort((a, b) => replayExcess > 0 ? b.bytes - a.bytes : b.tokens - a.tokens)
+  const result = candidates.length ? messages.slice() : messages
+  let shrunkCount = 0, bytesSaved = 0
   for (const item of candidates) {
-    if (!shrinkAll && Math.ceil(currentBytes / 4) <= targetTokens && currentBytes <= targetBytes) break
-    const replacementContent = item.extracted.kind === 'string'
-      ? item.placeholder
-      : [{ type: 'text', text: item.placeholder }, ...item.extracted.nonTextBlocks]
-    nextMessages[item.index] = { ...item.msg, content: replacementContent }
-    currentBytes -= item.saved
-    bytesSaved += item.saved
+    if (!shrinkAll && estimatedTokens <= targetTokens && bytesSaved >= replayExcess) break
+    result[item.index] = item.replacement
+    estimatedTokens -= item.tokens
+    bytesSaved += item.bytes
     shrunkCount++
   }
-
-  return {
-    messages: shrunkCount > 0 ? nextMessages : messages,
-    shrunkCount,
-    remainingShrinkable: candidates.length - shrunkCount,
-    bytesSaved,
-    estimatedTokens: Math.ceil(currentBytes / 4),
-    totalBytes: currentBytes,
-  }
+  return { messages: result, shrunkCount, remainingShrinkable: candidates.length - shrunkCount,
+    bytesSaved, estimatedTokens, totalBytes: totalBytes - bytesSaved }
 }
 
 function normalizePrimaryChunk(chunk) {
@@ -387,6 +360,7 @@ export function createAgyLlmAdapter(
     hostOptions = {},
   } = {},
 ) {
+  bindHostPricing(getService('profileContext')?.installAnchor)
   const readConfig = () => resolveSharedConfig(ctx, rawConfig)
   const sessionHosts = new Map()
   const auxiliaryHosts = new Set()
@@ -539,7 +513,7 @@ export function createAgyLlmAdapter(
   // Two well-defined pre-output failures prove that the *whole* selection
   // cannot reach AGY. A single unsplittable argument or an arbitrary provider
   // error must never grant permission to forward history to another route.
-  const COMPACTION_REPLAY_OVERFLOW = /^Antigravity CLI conversation replay is \d+ bytes, above the \d+-byte limit\b/i
+  const COMPACTION_REPLAY_OVERFLOW = /^Antigravity CLI conversation replay is (\d+) bytes, above the \d+-byte limit\b/i
 
   function resolveCompactionFallback(config) {
     const provider = config.compactor.fallbackProvider
@@ -753,7 +727,8 @@ export function createAgyLlmAdapter(
               ? bytes
               : undefined
         if (!data) return undefined
-        return { data, mimeType: version.mediaType || ref.mediaType || 'image/png' }
+        return { data, mimeType: version.mediaType || ref.mediaType || 'image/png',
+          ...(version.width && version.height && { width: version.width, height: version.height }) }
       } catch {
         return undefined
       }
@@ -811,8 +786,10 @@ export function createAgyLlmAdapter(
     providerRetryPolicy() {
       return undefined
     },
-    imageRequestPricing() {
-      return undefined
+    imageRequestPricing(provider, model) {
+      if (provider !== AGY_PROVIDER_ID) return undefined
+      const textOnly = catalog.textOnly(model)
+      return { priceImages: images => images.map(block => imagePrice(model, block, { textOnly })) }
     },
     imageRequestTarget(_provider, _model, image) {
       return {
@@ -845,10 +822,10 @@ export function createAgyLlmAdapter(
       const resolved = await this.resolveModel(provider, model, signal)
       return {
         model: resolved,
-        stream: (options) => this.stream(options),
+        stream: (options) => this.stream(options, resolved.inputModalities?.includes('image') === false),
       }
     },
-    async *stream(options) {
+    async *stream(options, textOnly = catalog.textOnly(options.model)) {
       if (stopped) throw new Error('agy2dsh: adapter disposed')
       const config = readConfig()
       const projected = projectToolsForSession(options)
@@ -856,7 +833,7 @@ export function createAgyLlmAdapter(
       handoff?.assertCurrent()
       const effectiveOptions = {
         ...projected,
-        ...(handoff && { messages: reconcileCompactionMessages(handoff, projected) }),
+        ...(handoff && { messages: reconcileCompactionMessages(handoff, projected, { textOnly }) }),
         agyIdentity: config.prompt.identity.enabled,
       }
       const cwd = resolveSessionCwd(effectiveOptions.sessionId)
@@ -924,22 +901,16 @@ export function createAgyLlmAdapter(
             // explicitly without falling back to K+1 chunked summarization.
             if (!started && pureAgyCompaction && !shrunkAllToolOutputs && isCompactionBudgetOverflow(chunk, dispatchOptions)) {
               const latestLocalMax = ephemeral.localMaxContextTokens ?? catalog.localMaxFor(effectiveOptions.model) ?? localMaxTokens
-              const isReplayByteOverflow = chunk.reason?.failure?.code === 'CONTEXT_WINDOW_EXCEEDED' &&
-                COMPACTION_REPLAY_OVERFLOW.test(chunk.reason?.failure?.message ?? '')
-              const currentEst = estimateCompactionTokens(dispatchOptions)
-              const hasTargetTokens = Number.isSafeInteger(latestLocalMax) && latestLocalMax > 0
-              const targetTokens = hasTargetTokens
+              const replayBytes = Number(COMPACTION_REPLAY_OVERFLOW.exec(chunk.reason?.failure?.message ?? '')?.[1] ?? 0)
+              const targetBytes = replayBytes ? Math.floor(REPLAY_TEXT_LIMIT * COMPACTION_SAFE_REPLAY_RATIO) : Infinity
+              const targetTokens = Number.isSafeInteger(latestLocalMax) && latestLocalMax > 0
                 ? Math.max(1024, Math.floor(latestLocalMax * COMPACTION_SAFE_TOKENS_RATIO))
                 : Infinity
-              const targetBytes = isReplayByteOverflow
-                ? Math.max(16_000, Math.floor(REPLAY_TEXT_LIMIT * COMPACTION_SAFE_REPLAY_RATIO))
-                : Infinity
-              const needShrinkAll = (!hasTargetTokens && !isReplayByteOverflow) ||
-                (currentEst.estimatedTokens <= targetTokens && currentEst.totalBytes <= targetBytes)
               const shrunk = shrinkCompactionToolOutputs(dispatchOptions, {
                 targetTokens,
                 targetBytes,
-                shrinkAll: needShrinkAll,
+                replayBytes,
+                shrinkAll: !replayBytes && estimateCompactionInput(dispatchOptions).estimatedTokens <= targetTokens,
               })
               if (shrunk.shrunkCount > 0) {
                 if (auxiliaryHosts.delete(ephemeral)) await disposeHost(ephemeral, true)

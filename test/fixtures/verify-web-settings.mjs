@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 // Only against the suite's throwaway DSH_HOME, after real install and authentication.
 export async function verifyWebSettings({rpc,httpRequest,base,authCookie}) {
   const index=await httpRequest(base+'/',{headers:{cookie:authCookie}})
-  const rev=index.body.match(/agy2dsh\/client\.js(?:&(?:amp;)?|\\u0026)rev=([a-zA-Z0-9_-]+)/)?.[1]
+  // A startup batch ending in agy2dsh has its own revision. Use the single-module entry.
+  const rev=index.body.match(/plugins\/\?\?agy2dsh\/client\.js(?:&(?:amp;)?|\\u0026)rev=([a-zA-Z0-9_-]+)/)?.[1]
   assert.ok(rev,'official __DSH_BOOT__ advertises the revisioned package module')
   const source=await httpRequest(base+'/plugins/??agy2dsh/client.js&rev='+rev,{headers:{cookie:authCookie}})
   assert.equal(source.status,200,'private package browser module is served by official web plugin roster')

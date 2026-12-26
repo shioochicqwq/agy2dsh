@@ -33,6 +33,7 @@ import { fileURLToPath } from 'node:url'
 import { openAgyAcp } from './agy-acp.mjs'
 import { openInvocationHooks } from './invocation-hooks.mjs'
 import { admissionTokens } from './context-admission.mjs'
+import { pricePrefix } from './request-pricing.mjs'
 import { AgyApiError, currentAgyModel, finalApiError, normalizeAcpUsage, trailingWarningIndex } from './agy-protocol-adapter.mjs'
 import { DEFAULT_APP_DATA_DIR, formatLoginGuidance } from './agy-auth.mjs'
 import {
@@ -1633,7 +1634,7 @@ export class AgyBridgeHost {
         ...prompts.flat(),
         ...deliveries.flatMap(({ payload }) => Array.isArray(payload)
           ? payload : [...(payload.mcp?.content ?? []), ...(payload.prompt ?? [])]),
-      ])
+      ], undefined, options.model)
       const resumeOverflow = (deliveries, prompts) => checkBudget && liveBoundary &&
         (liveBoundary.classification === 'unexpected' || liveUsed + projectedResumeTokens(deliveries, prompts) >= localBudget)
       const rejectBudget = estimate => {
@@ -1644,15 +1645,14 @@ export class AgyBridgeHost {
       }
       const admitFreshReplay = () => {
         if (!checkBudget || plan.kind !== 'fresh') return
-        const projectedOverhead = Math.ceil((Buffer.byteLength(effectiveSystem, 'utf8') +
-          (eagerTools.length || lazyTools.length ? Buffer.byteLength(toolsKey, 'utf8') : 0)) / 4)
+        const projectedOverhead = pricePrefix(effectiveSystem, allTools, allTools.length ? toolsKey : '')
         // A previous request's native overhead is only relevant with the
         // same prompt and tool schema, including after in-place MCP refresh.
         const nativeOverhead = oldSystemKey === systemKey && oldToolsKey === toolsKey
           ? liveBoundary?.overheadTokens ??
             Math.ceil(((liveBoundary?.systemBytes ?? 0) + (liveBoundary?.toolBytes ?? 0)) / 4)
           : 0
-        const freshEstimate = admissionTokens(replay, history) + Math.max(projectedOverhead, nativeOverhead)
+        const freshEstimate = admissionTokens(replay, history, options.model) + Math.max(projectedOverhead, nativeOverhead)
         if (freshEstimate >= localBudget) rejectBudget(freshEstimate)
       }
       const prepare = async () => {

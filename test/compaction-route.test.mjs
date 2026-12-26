@@ -7,9 +7,10 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { AgyBridgeHost, BRIDGE_AGENT_NAME, classifyDshFailure } from '../src/acp/agy-bridge-host.mjs'
-import { planCompactionHandoff, reconcileCompactionMessages, replayPrompt } from '../src/acp/reconcile.mjs'
+import { admissionTokens } from '../src/acp/context-admission.mjs'
+import { planCompactionHandoff, reconcileCompactionMessages, replayPrompt, toAcpContentBlocks, transcriptDigest } from '../src/acp/reconcile.mjs'
 import { AGY_PROVIDER_ID, DSH_PINNED_VERSION, isSupportedDshVersion, normalizeConfig } from '../src/config.mjs'
-import { createAgyLlmAdapter, getCompactionFallbackRoute } from '../src/dsh-plugin/llm-provider.mjs'
+import { createAgyLlmAdapter, getCompactionFallbackRoute, shrinkCompactionToolOutputs } from '../src/dsh-plugin/llm-provider.mjs'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
 
 const cli = process.env.AGY2DSH_DSH_DIR
@@ -55,7 +56,8 @@ test('a partial tool selection never borrows omitted arguments or results and mu
   const media = { ...result, content: [{ type: 'image', attachment: { attachmentId: 'image' } }] }
   assert.throws(() => project([media], [call, media]), /attachments/)
   const offload = { ...media, content: [{ ...media.content[0], offloaded: true }] }
-  assert.throws(() => project([call, offload]), /offloaded media/)
+  assert.deepEqual(project([call, offload]).slice(0, 2), [call, offload])
+  assert.throws(() => project([offload], [call, offload]), /attachments/)
 })
 
 test('a selected range stays pinned across item edits, same-ID replacements and native CAS writes', () => {
@@ -214,6 +216,7 @@ async function compactionRuntime(root, cleanup) {
   const llm = await load('dsh-llm')
   const { BasicCompactionEngine } = await load('dsh-compaction-basic')
   const ctx = new Context()
+  ctx.provide('profileContext', { installAnchor: join(cli, 'package.json') })
   cleanup.defer(() => ctx.fiber.dispose())
   await ctx.plugin((await load('dsh-session-store')).SessionStore)
   await ctx.plugin(await load('dsh-session-persistence-jsonl'), { root: root.path })
@@ -293,6 +296,150 @@ test('RC Basic keeps the manual no-savings guard and sees cached ACP pressure on
   assert.deepEqual(rows[0].summary, [{ type: 'text', text: 'OK' }])
   assert.deepEqual({ provider: rows[0].provider, model: rows[0].model }, primary)
   assert.equal(replies.length, 0)
+})
+
+test('RC Basic prices the selected images under a usage anchor, then retains a complete tail at default pressure', async t => {
+  if (!cli) return t.skip('Pinned DSH runtime unavailable')
+  using root = mkdtempDisposableSync(join(tmpdir(), 'agy-image-pressure-'))
+  await using cleanup = new AsyncDisposableStack()
+  const { ctx, llm, load, BasicCompactionEngine } = await compactionRuntime(root, cleanup)
+  await ctx.plugin((await load('dsh-attachment-local')).LocalAttachmentStore, { dshHome: root.path })
+  await ctx.plugin((await load('dsh-system-prompt')).SystemPrompt, { includeHarnessIdentity: false })
+  await ctx.plugin((await load('dsh-tools')).default)
+  await ctx.plugin(await load('dsh-tool-registry-native'))
+  await ctx.plugin((await load('dsh-agent')).AgentRegistry)
+  await ctx.plugin((await load('dsh-agent-loop')).AgentLoop)
+  await ctx.plugin(BasicCompactionEngine)
+  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const attachment = await ctx.attachments.saveImage({ data, name: 'chart.png', mediaType: 'image/png' })
+  const image = { type: 'image', attachment }
+  const selected = []
+  let withUsage = true
+  const adapter = createAgyLlmAdapter({ compactor: { fallbackEnabled: false } }, {
+    ctx, enableLiveProbe: false, createHost: () => ({
+      async *stream(options) {
+        if (options.purpose === 'compaction') selected.push(options.messages)
+        for (const chunk of summary('OK')) if (withUsage || chunk.type !== 'usage') yield chunk
+        yield stop
+      },
+      async dispose() {},
+    }),
+  })
+  cleanup.defer(() => adapter.disposeAll())
+  adapter.observeLocalMax(primary.model, 256_000)
+  ctx.llm.registerAdapter([primary.provider], adapter)
+  const { agent, dispose } = await ctx.agents.create({ sessionId: randomUUID(), meta: { cwd: root.path }, agentOptions: primary })
+  cleanup.defer(() => dispose())
+  const { session } = agent
+  const images = list => list.flatMap(m => m.content).filter(b => b.type === 'image').length
+  const send = async count => {
+    agent.send(llm.createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: 'frame' }, ...Array(count).fill(image)] }), 'next-turn', true)
+    await agent.whenIdle()
+    const end = session.snapshotEvents().findLast(e => e.type === 'turn/end')
+    assert.equal(end.data.reason.kind, 'completed', JSON.stringify(end.data.reason))
+  }
+  await send(1)
+  const first = ctx.tokenMeter.measure(session)
+  assert.equal(first.baseline.kind, 'usage')
+  assert.equal(first.totalTokens, 2002)
+  assert.equal(first.nodes.at(-2).tokens, 10 + 1120 + 4)
+  assert.ok(first.nodes.at(-2).heuristicTokens < 103)
+  await ctx.compaction.compactNow(agent, new AbortController().signal)
+  assert.equal(images(selected[0]), 1)
+  assert.equal(ctx.tokenMeter.measure(session).nodes.at(-2).tokens, 103)
+  const events = () => session.snapshotEvents().filter(e => e.type === 'compaction/summary').map(e => e.data)
+  assert.equal(events()[0].shadowedTokenCount, first.nodes.at(-2).heuristicTokens)
+
+  withUsage = false
+  for (let i = 0; i < 19; i++) await send(8)
+  const full = ctx.tokenMeter.measure(session)
+  assert.equal(full.baseline.kind, 'estimated')
+  assert.ok(full.totalTokens > 164864)
+  assert.equal(events().length, 1, 'pressure runs on the next step')
+  await send(0)
+  assert.equal(events().length, 2)
+  const removed = new Set(events()[1].shadowedSeqs)
+  const tail = full.nodes.filter(n => n.seq > events()[1].shadowedRange.end)
+  const retained = tail.reduce((n, item) => n + item.tokens, 0)
+  assert.ok(retained >= 36864 && retained - tail[0].tokens < 36864)
+  assert.equal(full.nodes.filter(n => removed.has(n.seq)).reduce((n, item) => n + item.heuristicTokens, 0),
+    events()[1].shadowedTokenCount)
+  assert.ok(images(selected[1]) > 0 && images(session.deriveMessages()) > 0)
+  assert.equal(images(selected[1]) + images(session.deriveMessages()), 19 * 8)
+  assert.ok(ctx.tokenMeter.measure(session).totalTokens < 164864)
+})
+
+test('RC image projections and compaction agree on text-only and explicitly offloaded images', async t => {
+  if (!cli) return t.skip('Pinned DSH runtime unavailable')
+  using root = mkdtempDisposableSync(join(tmpdir(), 'agy-image-projection-'))
+  await using cleanup = new AsyncDisposableStack()
+  const { ctx, llm, load } = await compactionRuntime(root, cleanup)
+  const seen = []
+  let probes = 0
+  const adapter = createAgyLlmAdapter({ acp: { geminiDir: root.path, executable: '/fixture/agy' } }, {
+    ctx, enableLiveProbe: true,
+    connect: () => ({
+      request: async method => {
+        if (method === 'initialize') {
+          probes++
+          return { ...hello, agentCapabilities: { promptCapabilities: { image: false } } }
+        }
+        if (method === 'session/new') return { sessionId: 'probe', configOptions: [
+          { id: 'model', category: 'model', type: 'select', currentValue: primary.model, options: [{ value: primary.model }] },
+        ] }
+        return {}
+      },
+      shutdown: async () => {},
+    }),
+    createHost: () => ({
+      async *stream(options) { seen.push(options); yield* summary('OK'); yield stop },
+      async dispose() {},
+    }),
+  })
+  cleanup.defer(() => adapter.disposeAll())
+  ctx.llm.registerAdapter([primary.provider], adapter)
+  const image = { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), name: 'chart.png',
+    width: 1920, height: 1080, bytes: 400, mediaType: 'image/png' } }
+  const offloaded = { ...image, offloaded: true }
+  const live = adapter.imageRequestPricing(primary.provider, 'gemini-4-hydrogen')
+  const [retained, omitted] = live.priceImages([image, offloaded])
+  assert.equal(retained.visualTokens, 2765)
+  assert.deepEqual(omitted, { visualTokens: 0, text: llm.offloadedImageText(image.attachment) })
+  const digest = name => transcriptDigest([{ role: 'user', content: [
+    { ...offloaded, attachment: { ...image.attachment, name } },
+  ] }])
+  assert.notEqual(digest('one.png'), digest('two.png'), 'the name is part of the model-visible placeholder')
+  assert.equal(probes, 0, 'pricing is synchronous and does not trigger discovery')
+  assert.deepEqual((await adapter.resolveModel(primary.provider, primary.model)).inputModalities, ['text'])
+  const prices = adapter.imageRequestPricing(primary.provider, primary.model).priceImages([image, offloaded])
+  const placeholder = llm.textOnlyImageText(image.attachment)
+  assert.deepEqual(prices, Array(2).fill({ visualTokens: 0, text: placeholder }))
+  assert.deepEqual(adapter.imageRequestPricing(primary.provider, 'gemini-4-hydrogen').priceImages([image]), [retained])
+  assert.equal(probes, 1)
+  const options = { ...primary, sessionId: randomUUID(), purpose: 'compaction',
+    messages: [{ role: 'user', content: [image, offloaded] }, prompt('summarize')] }
+  const response = await Array.fromAsync(ctx.llm.stream(options))
+  assert.equal(response.at(-1).reason.kind, 'stop', JSON.stringify(response.at(-1)))
+  assert.deepEqual(seen[0].messages[0].content, Array(2).fill({ type: 'text', text: placeholder }))
+  const tampered = structuredClone(seen[0])
+  tampered.messages[0].content[1].text += 'unexpected'
+  assert.throws(() => reconcileCompactionMessages(planCompactionHandoff(options), tampered, { textOnly: true }),
+    { code: 'AGY_STATE_CONFLICT' })
+  const estimate = await load('dsh-token-meter/estimate')
+  assert.ok(estimate.estimateMessage(seen[0].messages[0]) < 100)
+  const model = 'gemini-4-hydrogen'
+  const blocks = await toAcpContentBlocks([image], async () => ({ data: 'AQID', width: 2048, height: 1536 }))
+  assert.equal(admissionTokens(blocks, undefined, model), 4008)
+  assert.equal(admissionTokens([], { steps: [{ role: 'tool', images: blocks }] }, model), 4203)
+  const system = 'System text'
+  const tools = [{ name: 'read', description: 'Read a file', parameters: { type: 'object', properties: {} } }]
+  const plan = shrinkCompactionToolOutputs({ model, system, tools, messages: [
+    { role: 'user', content: [image, image, offloaded] }, prompt('summarize'),
+  ] })
+  assert.equal(plan.estimatedTokens, estimate.estimateSystemMessage(prompt(system)) + estimate.estimateToolsTokens({ tools })
+    + estimate.estimateMessage(prompt('summarize')) + estimate.ROLE_OVERHEAD
+    + 2 * retained.visualTokens + estimate.estimateContent([retained, retained, omitted].map(p => ({ type: 'text', text: p.text }))))
 })
 
 // Exercise the installed rc.2 waterfall, summarizer, region commit, and JSONL

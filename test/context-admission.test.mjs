@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readdir } from 'node:fs/promises'
-import { createAgyLlmAdapter } from '../src/dsh-plugin/llm-provider.mjs'
+import { createAgyLlmAdapter, shrinkCompactionToolOutputs } from '../src/dsh-plugin/llm-provider.mjs'
+import { admissionTokens } from '../src/acp/context-admission.mjs'
+import { toAcpContentBlocks } from '../src/acp/reconcile.mjs'
 import { BRIDGE_AGENT_NAME } from '../src/acp/agy-bridge-host.mjs'
 import { fixture, hello } from './fixtures/sqlite-seed.mjs'
 
@@ -84,16 +86,74 @@ test('hot continuation charges spilled tool preview, while fresh replay charges 
   assert.equal(obs.creates, 1, 'rejected fresh projection must not create an import')
 })
 
-test('offloaded historical image is priced as placeholder but a real inline image keeps its byte cost', async t => {
-  const { obs, request } = mock(t, { rawBudget: 15_000 })
-  const attachment = { attachmentId: 'synthetic', bytes: 8_620_296 }
-  const omitted = { role: 'user', content: [{ type: 'image', offloaded: true, attachment }] }
-  const actual = { role: 'user', content: [{ type: 'image', data: Buffer.alloc(60_000).toString('base64'), mimeType: 'image/png' }] }
-  const result = (await request([omitted, user('next')])).at(-1).reason
-  assert.equal(result.kind, 'stop', JSON.stringify(result))
-  assert.equal(obs.loaded, 1)
-  assert.match(overflow(await request([actual, user('next')], { sessionId: 'image' })), /~2000[0-9] tokens/)
-  assert.equal(obs.prompts.length, 1)
+test('image admission follows the projected pixels and occurrences, independently of encoded bytes', async t => {
+  const { obs, request, adapter } = mock(t, { rawBudget: 15_000 })
+  const attachment = { attachmentId: 'synthetic', width: 1024, height: 768, bytes: 8_620_296 }
+  const omitted = { type: 'image', offloaded: true, attachment }
+  const actual = { type: 'image', attachment, data: Buffer.alloc(60_000).toString('base64'), mimeType: 'image/png' }
+  const small = { type: 'image', attachment: { ...attachment, bytes: 200 } }
+  const pricing = adapter.imageRequestPricing(provider, neon)
+  assert.equal(adapter.imageRequestPricing('unrelated', neon), undefined)
+  const prices = pricing.priceImages([omitted, small, actual, small])
+  assert.equal(prices[0].visualTokens, 0)
+  const blocks = await toAcpContentBlocks([omitted], () => assert.fail('offloaded images are not read'))
+  assert.deepEqual(blocks, text(prices[0].text))
+  assert.deepEqual(prices.slice(1), Array(3).fill({ visualTokens: 1120, text: '' }))
+  await assert.rejects(toAcpContentBlocks([small], () => undefined), /Cannot resolve retained image/)
+  for (const [sessionId, image] of [['offloaded', omitted], ['retained', actual]]) {
+    const result = await request([{ role: 'user', content: [image] }, user('next')], { sessionId })
+    assert.equal(result.at(-1).reason.kind, 'stop')
+  }
+  assert.equal(obs.loaded, 2)
+  const repeated = { role: 'user', content: Array(13).fill({ ...actual, data: 'AQID' }) }
+  assert.match(overflow(await request([repeated, user('next')], { sessionId: 'over' })), /13500 tokens/)
+  assert.equal(obs.prompts.length, 2, 'the oversized visual history never reached prompt')
+})
+
+test('resolved request dimensions stay off the ACP wire and reach live and SQLite admission', async t => {
+  const { adapter } = mock(t)
+  const ref = { attachmentId: 'fixture', width: 2048, height: 1536, bytes: 123 }
+  const input = { type: 'image', attachment: ref }
+  const block = (await toAcpContentBlocks([input], async () => ({ data: 'AQID', mimeType: 'image/png' })))[0]
+  assert.deepEqual(Reflect.ownKeys(block), ['type', 'data', 'mimeType'])
+  const history = { steps: [{ role: 'tool', text: '', images: [block] }] }
+  const large = adapter.imageRequestPricing(provider, neon).priceImages([input])[0]
+  assert.equal(large.visualTokens, 4195)
+  const loaded = admissionTokens([], history, neon)
+  assert.ok(loaded >= large.visualTokens && loaded < large.visualTokens + 16)
+  const hot = admissionTokens([block], undefined, neon)
+  // The standalone bridge has no DSH projection helpers and conservatively
+  // prices the entire source. The RC integration test checks exact resizing.
+  assert.ok(hot >= 4000 && hot <= loaded)
+  const smaller = await toAcpContentBlocks([input], async () => ({ data: 'AQID', width: 640, height: 480 }))
+  assert.ok(admissionTokens(smaller, undefined, neon) < 1140)
+  assert.equal(adapter.imageRequestPricing(provider, 'claude-sonnet-5-5')
+    .priceImages([{ type: 'image', attachment: { ...ref, width: 280, height: 280 } }])[0].visualTokens, 100)
+})
+
+test('image bytes never cut a useful tool result; real visual pressure can still require text savings', () => {
+  const picture = { type: 'image', attachment: { width: 640, height: 480, bytes: 822_402, attachmentId: 'chart' } }
+  const call = { type: 'tool-call', name: 'read', id: 'a', arguments: '{}' }
+  const result = { role: 'tool', toolName: 'read', toolCallId: 'a', content: [...text('a'.repeat(28_000)), picture] }
+  const options = { provider, model: neon, tools: [read], messages: [
+    { role: 'user', content: [picture] }, { role: 'assistant', content: [call] }, result, user('summarize'),
+  ] }
+  const full = shrinkCompactionToolOutputs(options, { targetTokens: 217_600 })
+  assert.equal(full.shrunkCount, 0)
+  assert.equal(full.messages, options.messages)
+  assert.ok(full.estimatedTokens >= 9240 && full.estimatedTokens < 9500)
+  assert.ok(full.totalBytes >= 28000 && full.totalBytes < 28100)
+  assert.equal(shrinkCompactionToolOutputs(options, { targetBytes: 30_000 }).shrunkCount, 0)
+  const legacy = shrinkCompactionToolOutputs(options, { targetBytes: 30_000, replayBytes: 45_000 })
+  assert.equal(legacy.shrunkCount, 1)
+  assert.equal(legacy.totalBytes + legacy.bytesSaved, full.totalBytes)
+  const cut = shrinkCompactionToolOutputs(options, { targetTokens: 9000 })
+  assert.equal(cut.shrunkCount, 1)
+  assert.equal(cut.messages[2].toolCallId, call.id)
+  assert.equal(cut.messages[2].content[1], picture)
+  assert.match(cut.messages[2].content[0].text, /Tool output omitted/)
+  assert.equal(cut.estimatedTokens, shrinkCompactionToolOutputs({ ...options, messages: cut.messages }).estimatedTokens)
+  assert.equal(result.content[0].text.length, 28_000)
 })
 
 for (const [earlierBytes, reject] of [[1_200, false], [30_000, true]]) {
