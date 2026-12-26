@@ -521,3 +521,81 @@ test('compaction summaryOnly requests do not append deferred MCP tool catalog to
   assert.match(seenSystemPrompts[1], /dsh-deferred/)
   assert.match(seenSystemPrompts[1], /web_search/)
 })
+
+test('compaction handoff applies AGY identity rewrite to stock DSH system prompts while preserving custom prompts', async () => {
+  const seenSystemPrompts = []
+  const makeHost = () => new AgyBridgeHost({
+    progressiveDisclosure: 'native',
+    startTransport: async (opts) => {
+      let exit
+      return {
+        pid: 9999,
+        exited: new Promise((resolve) => { exit = resolve }),
+        close: async () => { exit?.(0) },
+        sessionMcpServers: [],
+        hasEagerBridge: true,
+        hasLazyBridge: true,
+        lazyServerName: 'dsh-deferred',
+        connection: {
+          initialize: async () => ({
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+            agentCapabilities: { loadSession: true },
+          }),
+          newSession: async (params) => {
+            seenSystemPrompts.push(params?._meta?.antigravity?.systemPrompt?.append ?? '')
+            return { sessionId: `conv-${seenSystemPrompts.length}`, configOptions: [] }
+          },
+          loadSession: async () => ({ configOptions: [] }),
+          closeSession: async () => ({}),
+          setSessionConfigOption: async () => ({ configOptions: [] }),
+          cancel: async () => {},
+          prompt: async ({ sessionId }) => {
+            opts.onUpdate({
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Summary OK' } },
+            })
+            return { stopReason: 'end_turn' }
+          },
+        },
+      }
+    },
+  })
+
+  const stockCompactHost = makeHost()
+  for await (const _chunk of stockCompactHost.stream({
+    provider: 'antigravity-acp',
+    model: 'gemini-4-neon',
+    purpose: 'compaction',
+    agyIdentity: true,
+    messages: [
+      {
+        role: 'system',
+        content: [
+          { type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' },
+          { type: 'text', text: 'You are a coding agent powered by the gemini-4-neon model.' },
+          { type: 'text', text: 'Keep project instructions.' },
+        ],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    ],
+  })) {}
+  await stockCompactHost.dispose()
+
+  const customCompactHost = makeHost()
+  for await (const _chunk of customCompactHost.stream({
+    provider: 'antigravity-acp',
+    model: 'gemini-4-neon',
+    purpose: 'compaction',
+    agyIdentity: true,
+    system: 'Condense conversation.',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  })) {}
+  await customCompactHost.dispose()
+
+  assert.equal(seenSystemPrompts.length, 2)
+  assert.match(seenSystemPrompts[0], /<identity>[\s\S]*You are Antigravity/)
+  assert.match(seenSystemPrompts[0], /Keep project instructions\./)
+  assert.doesNotMatch(seenSystemPrompts[0], /DeepSeek Harness/)
+  assert.equal(seenSystemPrompts[1], 'Condense conversation.')
+})

@@ -1463,7 +1463,7 @@ export class AgyBridgeHost {
     const system = withAgyIdentity(sanitizedSystem, {
       provider: options.provider,
       model: options.model,
-      enabled: !selection && options.agyIdentity === true,
+      enabled: options.agyIdentity === true,
     })
     const step = {
       emitter,
