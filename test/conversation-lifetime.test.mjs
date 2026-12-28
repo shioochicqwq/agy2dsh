@@ -36,7 +36,7 @@ function runtime(t) {
 }
 
 // These worker fixtures have no physical DSH log. Test reference accounting
-// directly here. The real deletion trigger is covered with rc.2 JSONL.
+// directly here. The real deletion trigger is covered with 0.4 RC1 JSONL.
 async function retireBindings(f, id) {
   assert.equal(f.store.delete(id), true)
   await collectConversations(f.store)
@@ -95,7 +95,7 @@ test('seeded tool material survives parent deletion without adopting other sourc
   assert.equal(existsSync(f.file(nativeId)), false)
 })
 
-test('Bridge keeps replay points after disposal and through a regular rc.2 fork without a parent ID', async t => {
+test('Bridge keeps replay points after disposal and through a regular 0.4 RC1 fork without a parent ID', async t => {
   const f = runtime(t)
   const host = bridge(f)
   const turn = await Array.fromAsync(host.stream({ ...request, messages: [...history, ...request.messages] }, { cwd: f.cwd }))

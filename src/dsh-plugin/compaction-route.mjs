@@ -56,7 +56,7 @@ export async function collectFallbackSummary(stream, request) {
   return chunks
 }
 
-// rc.2 projects/clones options before dispatch, then summarizeWithLlm reads
+// 0.4 RC1 projects/clones options before dispatch, then summarizeWithLlm reads
 // provider/model from the ORIGINAL auxiliary call after exhausting its stream.
 // Observe that call at the public waterfall. Never edit an in-flight request,
 // the agent's model, or a session event. All Basic engines use this same seam.

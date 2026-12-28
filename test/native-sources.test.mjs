@@ -320,7 +320,7 @@ test('a native task retains public state and return data without following or in
   assert.equal(recovered.references.length, 1)
 })
 
-test('rc.2 attachment admission can reopen a native-only image and rejects corrupt bytes without a partial repair', {
+test('0.4 RC1 attachment admission can reopen a native-only image and rejects corrupt bytes without a partial repair', {
   skip: !process.env.AGY2DSH_DSH_DIR,
 }, async t => {
   const entry = join(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh/package.json')

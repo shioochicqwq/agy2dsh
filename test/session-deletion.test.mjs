@@ -16,9 +16,8 @@ const cli = process.env.AGY2DSH_DSH_DIR
   : [process.env.DSH_INSTALL_DIR, join(homedir(), `.local/lib/dsh-runtimes/${DSH_PINNED_VERSION}/app/node_modules/@deepseek-ai/dsh`)]
       .find(dir => dir && existsSync(join(dir, 'package.json')))
 
-// No sessionPersistence.delete exists in rc.2. Only unlink verified artifacts
-// created by the real backend inside this test's private directory. Advance
-// the host timer, never call a manual release or a store deletion API.
+// Exercise both reserved deletion and external removal of verified artifacts
+// under the private fixture root. No direct calls to retire a binding.
 function integration(title, verify) {
   test(title, { timeout: 15_000 }, async t => {
     if (!cli) return t.skip('Pinned DSH runtime unavailable')
@@ -63,7 +62,7 @@ function integration(title, verify) {
         }
         cleanup.defer(dispose)
         ctx.sessions.announce(session)
-        // rc.2 sessionData.flush() can leave a blank session unpublished.
+        // 0.4 RC1 sessionData.flush() can leave a blank session unpublished.
         const flush = async () => {
           session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'fixture' }] }),
             { surfaceOp: 'append' })
@@ -115,7 +114,25 @@ function integration(title, verify) {
   })
 }
 
-integration('rc.2 detach preserves history, idle JSONL deletion releases a branch with no state row last', async ({ open, sweep }) => {
+integration('workspace deletion checks physical evidence before releasing a detached binding', async ({ open, t }) => {
+  const f = await open()
+  const id = 'reserved'
+  await f.create(id)
+  const { file } = f.own(id)
+  await f.published(id)
+  const notify = () => f.ctx.parallel('workspace/session-deleted', { sessionIds: [id] })
+  await notify()
+  await immediate()
+  assert.ok(f.store.get(id))
+  assert.ok(existsSync(file))
+  const reservation = await f.persistence.reserveDeletion(id)
+  try { await reservation.delete() } finally { await reservation.release() }
+  await notify()
+  await t.waitFor(() => assert.equal(existsSync(file), false))
+  assert.equal(f.store.get(id), undefined)
+})
+
+integration('0.4 RC1 detach preserves history, idle JSONL deletion releases a branch with no state row last', async ({ open, sweep }) => {
   const f = await open()
   const session = await f.create('parent', { detach: false })
   const { ref, file } = f.own('parent')

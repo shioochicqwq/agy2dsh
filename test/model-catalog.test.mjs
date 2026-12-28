@@ -352,7 +352,7 @@ test('Host login, config changes and AGY call diagnostics are independent of cac
   await adapter.disposeAll()
 })
 
-const manifest = [process.env.AGY2DSH_DSH_DIR, join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app')]
+const manifest = [process.env.AGY2DSH_DSH_DIR, join(homedir(), '.local/lib/dsh-runtimes/0.4.0-rc.1/app')]
   .filter(Boolean).map(root => join(root, 'node_modules/@deepseek-ai/dsh/package.json')).find(existsSync)
 
 async function createRuntime(t) {
@@ -368,7 +368,7 @@ async function createRuntime(t) {
   return ctx
 }
 
-test('pinned rc.2 LlmRuntime keeps offline catalog membership and rejects unverified explicit discovery', { skip: !manifest }, async t => {
+test('pinned 0.4 RC1 LlmRuntime keeps offline catalog membership and rejects unverified explicit discovery', { skip: !manifest }, async t => {
   const ctx = await createRuntime(t)
   let bound
   ctx.provide('agy2dsh', { bindModelCatalog(adapter) { bound = adapter; return () => { bound = undefined } } })
@@ -388,7 +388,7 @@ test('pinned rc.2 LlmRuntime keeps offline catalog membership and rejects unveri
   assert.equal((await ctx.llm.listModels(provider)).length, 3)
 })
 
-test('pinned rc.2 remote discovery and resolution both return the ACP-observed window', { skip: !manifest }, async t => {
+test('pinned 0.4 RC1 remote discovery and resolution both return the ACP-observed window', { skip: !manifest }, async t => {
   const ctx = await createRuntime(t)
   const adapter = createAgyLlmAdapter(isolated(t), { ctx, connect: transport(({ onUpdate }) => {
     onUpdate({ sessionId: 'probe', update: { sessionUpdate: 'usage_update', size: 128_000 } })

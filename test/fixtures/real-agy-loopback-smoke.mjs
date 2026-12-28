@@ -41,9 +41,9 @@ const toolCancel = process.argv.includes('--tool-cancel')
 const toolGate = handoff || toolCancel || overlap || process.argv.includes('--tool-gate')
 assert.ok(scenario === undefined || (!toolGate && /^(markers|agy|incoming|blocked|tools|tool-summary|guard|retry|branch|fallback|no-fallback)$/.test(scenario)))
 if (!bin || !serverScript || !existsSync(bin) || !existsSync(serverScript) || process.platform !== 'linux') process.exit(2)
-const anchor = resolve(process.env.AGY2DSH_DSH_DIR ?? join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'),
+const anchor = resolve(process.env.AGY2DSH_DSH_DIR ?? join(homedir(), '.local/lib/dsh-runtimes/0.4.0-rc.1/app'),
   'node_modules/@deepseek-ai/dsh/package.json')
-assert.equal(JSON.parse(readFileSync(anchor, 'utf8')).version, '0.3.0-rc.2')
+assert.equal(JSON.parse(readFileSync(anchor, 'utf8')).version, '0.4.0-rc.1')
 const req = createRequire(anchor)
 const load = name => import(req.resolve('@deepseek-ai/' + name))
 const [{ Context }, { SessionStore }, { PersistedSessionDataService }, { SessionProjectionRegistry },

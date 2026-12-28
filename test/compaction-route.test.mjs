@@ -121,7 +121,7 @@ for (const [scenario, code] of [['guard', 'AGY_PREFIX_TRIM'], ['checkpoint', 'AG
   })
 }
 
-test('rc.2 keeps concurrent custom ranges isolated through developer filtering, trim rejection and fallback', async t => {
+test('0.4 RC1 keeps concurrent custom ranges isolated through developer filtering, trim rejection and fallback', async t => {
   if (!cli) return t.skip('Pinned DSH runtime unavailable')
   const host = createRequire(join(cli, 'package.json'))
   const load = name => import(pathToFileURL(host.resolve(`@deepseek-ai/${name}`)).href)
@@ -179,7 +179,7 @@ test('rc.2 keeps concurrent custom ranges isolated through developer filtering, 
     assert.equal(getCompactionFallbackRoute((await run('two')).at(-1)).model, 'backup')
   } finally { proceed.resolve() }
   assert.equal(getCompactionFallbackRoute((await first).at(-1)).model, 'backup')
-  assert.deepEqual(seen.map(list => list.length), [3, 3], 'rc.2 filters the selected developer update')
+  assert.deepEqual(seen.map(list => list.length), [3, 3], '0.4 RC1 filters the selected developer update')
   assert.equal(requests.length, 2)
   assert.equal(retries.length, 2)
   for (const messages of [...requests, ...retries]) {
@@ -286,7 +286,7 @@ test('RC Standard keeps one ACP identity across /compact, automatic re-compactio
   await ctx.plugin(await load('dsh-tool-registry-native'))
   await ctx.plugin((await load('dsh-agent')).AgentRegistry)
   await ctx.plugin((await load('dsh-agent-loop')).AgentLoop)
-  await ctx.plugin(BasicCompactionEngine)
+  await ctx.plugin(BasicCompactionEngine, { thresholdRatio: 0.27 })
   await ctx.plugin((await load('dsh-commands')).CommandRuntime)
   await ctx.plugin(await load('dsh-command-compact'))
   const requests = []
@@ -297,8 +297,8 @@ test('RC Standard keeps one ACP identity across /compact, automatic re-compactio
       input.includes('CONTEXT CHECKPOINT COMPACTION') ? `SUMMARY_${++summaries}` : 'OK'),
   })
   cleanup.defer(() => adapter.disposeAll())
-  // Keep Basic's defaults. A 90k effective window triggers at 24,464
-  // estimated tokens and retains the last 14,400 tokens verbatim.
+  // Trigger at 24,300 tokens. The new default quotes recent messages
+  // inside the checkpoint instead of leaving the tail on the surface.
   adapter.observeLocalMax(primary.model, 100_000)
   ctx.llm.registerAdapter([primary.provider], adapter)
   const sessionId = randomUUID()
@@ -325,21 +325,24 @@ test('RC Standard keeps one ACP identity across /compact, automatic re-compactio
   assert.match(manual.input, /CONTEXT CHECKPOINT COMPACTION/)
   assert.ok(manual.rows.includes(quoted), 'quoted user text survives the projection')
   assert.ok(!manual.rows.includes('Current DeepSeek Harness Web GUI URL'))
-  await send('MIDDLE ' + 'abcd'.repeat(12_000))
-  await send('RETAINED ' + 'abcd'.repeat(15_000))
+  await send('MIDDLE ' + 'abcd'.repeat(19_000))
+  await send('RETAINED ' + 'abcd'.repeat(8_000))
   await send('continue')
   assert.equal(checkpoints().length, 2)
   const automatic = requests.find(r => r !== manual && r.input.includes('CONTEXT CHECKPOINT COMPACTION'))
   assert.equal(automatic.input, manual.input)
   assert.ok(automatic.rows.includes('SUMMARY_1') && automatic.rows.includes('MIDDLE'))
-  assert.ok(!automatic.rows.includes('ORIGINAL') && !automatic.rows.includes('RETAINED'))
+  assert.ok(automatic.rows.includes('RETAINED'))
+  assert.match(JSON.stringify(session.deriveMessages()), /<recent-messages>/)
   await ctx.sessions.flush(session)
   await handle.dispose()
   handle = await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions: primary })
   await send('after resume')
   // On resume DSH may reseed the head with a new message ID.
   assert.deepEqual(handle.agent.session.deriveMessages()[0].content, head.content)
-  assert.ok(requests.at(-1).rows.includes('SUMMARY_2') && requests.at(-1).rows.includes('RETAINED'))
+  assert.ok(requests.at(-1).rows.includes('SUMMARY_2'))
+  assert.ok(requests.at(-1).rows.includes('<recent-messages>'))
+  assert.ok(requests.at(-1).rows.includes('RETAINED'))
   for (const { created, loaded, input } of requests) {
     assert.equal(created, ANTIGRAVITY_IDENTITY, `session/new: ${input.slice(0, 55)}`)
     assert.equal(loaded, ANTIGRAVITY_IDENTITY, `session/load: ${input.slice(0, 55)}`)
@@ -366,7 +369,7 @@ test('summary preserves the normal MCP prefix and paired history without executi
   const blocked = []
   const adapter = createAgyLlmAdapter({ acp: { geminiDir: f.cwd } }, {
     enableLiveProbe: false,
-    ctx: { workingDirectory: { current: () => f.cwd } },
+    ctx: { workingDirectory: { defaultDirectory: f.cwd } },
     startTransport: capturePrompts(f, requests, async (input, onCall) => {
       if (input.includes('probe rejection')) blocked.push(await onCall('web_search', { query: 'forbidden' }))
       return 'OK'
@@ -412,7 +415,7 @@ test('third-party summaries respect the prompt toggle, persona, final instructio
   const f = fixture(t)
   const requests = [], delegated = []
   const ctx = {
-    workingDirectory: { current: () => f.cwd },
+    workingDirectory: { defaultDirectory: f.cwd },
     llm: { async *stream(o) { delegated.push(o); yield* summary('fallback'); yield stop } },
   }
   const creator = 'You help the user customize DeepSeek Harness itself.'
@@ -486,6 +489,7 @@ test('RC Basic keeps the manual no-savings guard and sees cached ACP pressure on
   await ctx.plugin(BasicCompactionEngine, { thresholdRatio: 0.01, retainTokens: 1 })
 
   const configOptions = [{ id: 'model', currentValue: primary.model, options: [{ value: primary.model }] }]
+  const summaries = ['oversized '.repeat(300), 'OK']
   const replies = ['REPLY_0 ' + 'abcd'.repeat(126), 'YES', 'done']
   const adapter = createAgyLlmAdapter({ acp: { geminiDir: f.cwd }, compactor: { fallbackEnabled: false } }, {
     ctx, enableLiveProbe: false,
@@ -499,7 +503,7 @@ test('RC Basic keeps the manual no-savings guard and sees cached ACP pressure on
         loadSession: async ({ sessionId }) => ({ sessionId, configOptions }),
         setSessionConfigOption: async ({ configId, value }) => ({ configOptions: [{ id: configId, currentValue: value }] }),
         async prompt({ sessionId, prompt }) {
-          const text = prompt.some(p => p.text?.includes('CONTEXT CHECKPOINT COMPACTION')) ? 'OK' : replies.shift()
+          const text = prompt.some(p => p.text?.includes('CONTEXT CHECKPOINT COMPACTION')) ? summaries.shift() : replies.shift()
           onUpdate({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } })
           const usage = text === 'YES'
             ? { inputTokens: 1902, cachedReadTokens: 200, outputTokens: 202, thoughtTokens: 200, totalTokens: 2304 }
@@ -527,23 +531,26 @@ test('RC Basic keeps the manual no-savings guard and sees cached ACP pressure on
   await send('ALPHA')
   const previous = session.surface.nodes.slice()
   await assert.rejects(ctx.compaction.compactNow(agent, new AbortController().signal))
-  assert.match(events('compaction/end')[0].error, /103 estimated framed tokens >= 10\)/)
+  assert.match(events('compaction/end')[0].error, /summary is not smaller than the shadowed content/)
   assert.deepEqual(session.surface.nodes, previous)
   await send('next?')
   assert.equal(events('compaction/summary').length, 0)
   // 256000 × 90% local headroom × 1% pressure. The UI displays prompt tokens only.
-  assert.equal(ctx.tokenMeter.measure(session).totalTokens, 2304)
+  const pressure = ctx.tokenMeter.measure(session)
+  assert.equal(pressure.totalTokens, 2304)
   assert.equal(ctx.tokenMeter.contextPressure(session).pressureTokens, 2102)
   await send('continue')
   const rows = events('compaction/summary')
   assert.equal(rows.length, 1)
-  assert.equal(rows[0].shadowedTokenCount, 156)
+  const removed = new Set(rows[0].shadowedSeqs)
+  assert.equal(rows[0].shadowedTokenCount, pressure.nodes.filter(n => removed.has(n.seq))
+    .reduce((sum, n) => sum + n.heuristicTokens, 0))
   assert.deepEqual(rows[0].summary, [{ type: 'text', text: 'OK' }])
   assert.deepEqual({ provider: rows[0].provider, model: rows[0].model }, primary)
   assert.equal(replies.length, 0)
 })
 
-test('RC Basic prices the selected images under a usage anchor, then retains a complete tail at default pressure', async t => {
+test('RC Basic prices the selected images under a usage anchor, then quotes answered history at default pressure', async t => {
   if (!cli) return t.skip('Pinned DSH runtime unavailable')
   using root = mkdtempDisposableSync(join(tmpdir(), 'agy-image-pressure-'))
   await using cleanup = new AsyncDisposableStack()
@@ -592,27 +599,30 @@ test('RC Basic prices the selected images under a usage anchor, then retains a c
   assert.ok(first.nodes.at(-2).heuristicTokens < 103)
   await ctx.compaction.compactNow(agent, new AbortController().signal)
   assert.equal(images(selected[0]), 1)
-  assert.equal(ctx.tokenMeter.measure(session).nodes.at(-2).tokens, 103)
+  assert.ok(ctx.tokenMeter.measure(session).nodes.at(-1).tokens < first.nodes.at(-2).tokens)
+  assert.equal(images(session.deriveMessages()), 0)
   const events = () => session.snapshotEvents().filter(e => e.type === 'compaction/summary').map(e => e.data)
-  assert.equal(events()[0].shadowedTokenCount, first.nodes.at(-2).heuristicTokens)
+  assert.equal(events()[0].shadowedTokenCount, first.nodes.slice(-2).reduce((sum, n) => sum + n.heuristicTokens, 0))
 
   withUsage = false
-  for (let i = 0; i < 19; i++) await send(8)
+  // 256k × 90% minus 32,768 tokens of headroom.
+  const trigger = 197_632
+  for (let i = 0; i < 22; i++) await send(8)
   const full = ctx.tokenMeter.measure(session)
   assert.equal(full.baseline.kind, 'estimated')
-  assert.ok(full.totalTokens > 164864)
+  assert.ok(full.totalTokens > trigger)
   assert.equal(events().length, 1, 'pressure runs on the next step')
   await send(0)
   assert.equal(events().length, 2)
   const removed = new Set(events()[1].shadowedSeqs)
   const tail = full.nodes.filter(n => n.seq > events()[1].shadowedRange.end)
-  const retained = tail.reduce((n, item) => n + item.tokens, 0)
-  assert.ok(retained >= 36864 && retained - tail[0].tokens < 36864)
+  assert.equal(tail.length, 0)
   assert.equal(full.nodes.filter(n => removed.has(n.seq)).reduce((n, item) => n + item.heuristicTokens, 0),
     events()[1].shadowedTokenCount)
-  assert.ok(images(selected[1]) > 0 && images(session.deriveMessages()) > 0)
-  assert.equal(images(selected[1]) + images(session.deriveMessages()), 19 * 8)
-  assert.ok(ctx.tokenMeter.measure(session).totalTokens < 164864)
+  assert.equal(images(selected[1]), 22 * 8)
+  assert.equal(images(session.deriveMessages()), 0)
+  assert.match(JSON.stringify(session.deriveMessages()), /<recent-messages>/)
+  assert.ok(ctx.tokenMeter.measure(session).totalTokens < trigger)
 })
 
 test('RC image projections and compaction agree on text-only and explicitly offloaded images', async t => {
@@ -687,10 +697,10 @@ test('RC image projections and compaction agree on text-only and explicitly offl
     + 2 * retained.visualTokens + estimate.estimateContent([retained, retained, omitted].map(p => ({ type: 'text', text: p.text }))))
 })
 
-// Exercise the installed rc.2 waterfall, summarizer, region commit, and JSONL
+// Exercise the installed 0.4 RC1 waterfall, summarizer, region commit, and JSONL
 // replay. Only the two providers and the idle-agent reservation are scripted.
 for (const preset of ['standard', 'third-party']) {
-  test(`rc.2 persists each successful summary route independently (${preset})`, { timeout: 20_000 }, async t => {
+  test(`DSH 0.4 persists each successful summary route independently (${preset})`, { timeout: 20_000 }, async t => {
     if (!cli) return t.skip('Pinned DSH runtime unavailable')
     using root = mkdtempDisposableSync(join(tmpdir(), 'agy-summary-'))
     await using cleanup = new AsyncDisposableStack()
@@ -755,7 +765,9 @@ for (const preset of ['standard', 'third-party']) {
 
     const scope = ctx.isolate('compaction')
     if (preset === 'standard') {
-      await scope.plugin(BasicCompactionEngine)
+      // Exercise the strict failure path without Basic silently omitting
+      // older messages to fit the input after an AGY overflow.
+      await scope.plugin(BasicCompactionEngine, { maxSummaryOmissions: 0 })
     } else {
       // A third-party summarizer can keep a frozen call and use the receipt.
       await scope.plugin(class ExternalEngine extends BasicCompactionEngine {
@@ -783,12 +795,20 @@ for (const preset of ['standard', 'third-party']) {
         const detach = ctx.sessions.enter(session)
         try {
           ctx.sessions.announce(session)
-          if (inTurn) session.append('turn/start', { turn: 1 })
+          session.append('turn/start', { turn: 1 })
           // Every individual step fits. The combined history reaches 160 KB.
           const history = Array(expected === primary ? 1 : 4).fill('history '.repeat(5000))
-          for (const text of [...history, 'retained request']) {
+          for (const text of history) {
             session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }), { surfaceOp: 'append' })
           }
+          session.append('step/start', { turn: 1, step: 1 })
+          // Only answered history is eligible for manual compaction.
+          session.append('assistant/message', { turn: 1, step: 1, message: createAssistantMessage({
+            content: [{ type: 'text', text: 'answered' }], source: { ...primary },
+          }), stream: [] }, { surfaceOp: 'append' })
+          session.append('step/end', { turn: 1, step: 1 })
+          if (!inTurn) session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+          session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'retained request' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
           const agent = { session, options: primary, runMaintenance: fn => fn(new AbortController().signal) }
           const nodes = session.surface.nodes
           const request = inTurn
@@ -885,6 +905,11 @@ for (const preset of ['standard', 'third-party']) {
         })
         session.append('tool/result', { turn: 1, step: 1, message: toolMsg }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] })
         session.append('step/end', { turn: 1, step: 1 })
+        session.append('step/start', { turn: 1, step: 2 })
+        session.append('assistant/message', { turn: 1, step: 2, message: createAssistantMessage({
+          content: [{ type: 'text', text: 'read logs' }], source: { ...primary },
+        }), stream: [] }, { surfaceOp: 'append' })
+        session.append('step/end', { turn: 1, step: 2 })
         session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
         session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'retained request' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
         const agent = { session, options: primary, runMaintenance: fn => fn(new AbortController().signal) }

@@ -1,5 +1,5 @@
 /**
- * Maps DSH 0.3.0-rc.2/rc.3/rc.4 conversation messages onto a stateful AGY ACP session.
+ * Maps DSH 0.4.0-rc.1 conversation messages onto a stateful AGY ACP session.
  *
  * Adapted from Oh My Pi (`can1357/oh-my-pi` @ 0ccf0de6d7a5766a464e1987cb825b541eb26795,
  * `packages/ai/src/providers/antigravity-cli/reconcile.ts`, MIT) for DSH's canonical
@@ -511,7 +511,7 @@ export function planCompactionHandoff(options, session, nativeState, current = (
   }
 }
 
-// rc.2 projects files into handles and strips developer updates before it
+// 0.4 RC1 projects files into handles and strips developer updates before it
 // dispatches AGY. Restore only those updates which were explicitly selected,
 // retaining the order and validating each remaining projected message.
 export function reconcileCompactionMessages(selection, options, { textOnly = false } = {}) {

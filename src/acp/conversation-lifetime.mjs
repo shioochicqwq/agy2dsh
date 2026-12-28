@@ -47,8 +47,8 @@ export function retainNativeSources(store, sessionId, events, profile) {
   if (sources.size && !store.get(sessionId)) store.set(sessionId, { nativeReferences: [...sources.values()] }, { expectedRevision: 0 })
 }
 
-// rc.2 exposes no permanent deletion method or event. A detached session can
-// lose its artifact while the host is idle. Check only AGY-bound ids, without
+// A detached session can lose its artifact outside the workspace event path.
+// Keep a periodic check for those changes. Check only AGY-bound ids, without
 // loading logs, polling agents, or treating a partial list as authoritative.
 const CHECK_INTERVAL = 60_000
 
@@ -152,6 +152,11 @@ function observeJsonl(ctx, store) {
   }
   ctx.on('session/disposed', unmounted, { global: true })
   ctx.on('agent/disposed', ({ agent }) => unmounted(agent.session), { global: true })
+  // A workspace event triggers the same evidence checks as the sweep. A
+  // stale event alone cannot retire a republished session or a live binding.
+  ctx.on('workspace/session-deleted', ({ sessionIds }) => {
+    for (const id of sessionIds) schedule(id)
+  }, { global: true })
   for (const session of sessions.list?.() ?? []) mounted(session)
   schedule(null)
   const timer = setInterval(() => schedule(null), CHECK_INTERVAL)

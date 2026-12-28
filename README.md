@@ -12,19 +12,19 @@ agy2dsh 是 DeepSeek Harness（DSH）的 Antigravity ACP 适配插件，通过�
 
 支持：
 
-- DSH `0.3.0-rc.2`、`0.3.0-rc.3`、`0.3.0-rc.4` 与 `0.3.0-rc.5`（`engines.dsh: ^0.3.0-rc.2`）
+- DSH `0.4.0-rc.1`（`engines.dsh: 0.4.0-rc.1`）
 - Linux x64（glibc）
 - Windows x64
 - Android arm64 / Termux（使用 Google 官方 Android NDK arm64 构建）
 - Node ^24.22.3 或 >=26.13.1
 
-DSH 版本兼容性以对应 [Release](https://github.com/shioochicqwq/agy2dsh/releases) 的说明为准。
+本分支的 `0.5.0-rc.1` 仅支持上述宿主版本。使用其他发行版时请核对对应的 [Release](https://github.com/shioochicqwq/agy2dsh/releases)。
 
 插件会自动查找并匹配本地 AGY；若未安装 AGY CLI，则按官方来源下载并安装。
 
-### 从 GitHub Releases 安装（推荐）
+### 从当前分支的本地归档安装
 
-从 [GitHub Releases](https://github.com/shioochicqwq/agy2dsh/releases) 下载对应版本的安装产物 `agy2dsh-<version>.tgz`：
+在当前分支根目录运行 `npm pack`，生成 `agy2dsh-0.5.0-rc.1.tgz`。
 
 1. **登录 AGY**：
 
@@ -36,21 +36,17 @@ DSH 版本兼容性以对应 [Release](https://github.com/shioochicqwq/agy2dsh/r
    - **DSH Web / CLI**：
 
      ```sh
-     dsh plugin --profile web add "./agy2dsh-<version>.tgz"
+     dsh plugin --profile web add "./agy2dsh-0.5.0-rc.1.tgz"
      ```
 
-     将 `<version>` 替换为下载的插件版本号。
-
-   - **DSH Desktop**：将 `agy2dsh-<version>.tgz` 解压到固定目录，在 **插件 → 添加插件 → 安装第三方插件** 填入解压后 `package/` 目录的绝对路径并点击 **立即启用**。
+   - **DSH Desktop**：将 `agy2dsh-0.5.0-rc.1.tgz` 解压到固定目录，在 **插件 → 添加插件 → 安装第三方插件** 填入解压后 `package/` 目录的绝对路径并点击 **立即启用**。
 
 3. **开始使用**：在模型选择器中选择 **Antigravity (ACP)** 下的模型即可。
 
 ### 开发 / 调试时使用
 
 ```sh
-git clone https://github.com/shioochicqwq/agy2dsh.git
-cd agy2dsh
-npm install
+# 在本分支根目录执行
 dsh plugin --profile web add "$(pwd)"
 ```
 

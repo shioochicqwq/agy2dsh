@@ -33,10 +33,10 @@ async function loadDshModule(specifier) {
     const dshApp = [
       process.env.AGY2DSH_DSH_DIR,
       process.env.DSH_INSTALL_DIR,
-      join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'),
-      join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.2'),
+      join(homedir(), '.local/lib/dsh-runtimes/0.4.0-rc.1/app'),
+      join(homedir(), '.cache/agy2dsh-dsh-0.4.0-rc.1'),
     ].find((dir) => dir && existsSync(join(dir, 'package.json')))
-    if (!dshApp) throw new Error(`DSH 0.3.0-rc.2 runtime not found for ${specifier}`)
+    if (!dshApp) throw new Error(`DSH 0.4.0-rc.1 runtime not found for ${specifier}`)
     const req = createRequire(join(dshApp, 'package.json'))
     return await import(pathToFileURL(req.resolve(specifier)).href)
   }
@@ -732,4 +732,19 @@ test('AgyStateStore upgrades cleanly from v3 to v4 and interrupted tool-calls ar
   const summaryText = derived[1].content.map((b) => b.text).join('\n')
   assert.match(summaryText, /run_command/)
   assert.match(summaryText, /interrupted/)
+})
+
+test('native imports use a unique main environment or an unbound cwd', async () => {
+  const { resolveSessionCreateRequest } = await import('../src/acp/native-import.mjs')
+  const cwd = process.cwd()
+  const rows = [{ id: 'one', defaultEnvironmentId: 'main' }, { id: 'two', defaultEnvironmentId: 'other' }]
+  const ctx = { get: () => ({ list: () => rows, environments: {
+    mainDirectory: id => id === 'main' ? cwd : cwd + '/other',
+  } }) }
+  const request = () => resolveSessionCreateRequest(ctx, { cwd, presetId: 'standard' })
+  assert.deepEqual(request(), { workspaceId: 'one', agentPreset: 'standard' })
+  rows[1].defaultEnvironmentId = 'main'
+  assert.deepEqual(request(), { cwd, agentPreset: 'standard' })
+  rows.length = 0
+  assert.deepEqual(request(), { cwd, agentPreset: 'standard' })
 })

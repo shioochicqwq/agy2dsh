@@ -18,7 +18,7 @@ function mock(t, { rawBudget = 512_000, withTool = false } = {}) {
   const obs = { prompts: [], creates: 0, loaded: 0, replies: [], boundary: undefined }
   let activeModel = neon
   const config = () => [{ id: 'model', currentValue: activeModel, options: [neon, helium].map(value => ({ value })) }]
-  const adapter = createAgyLlmAdapter({}, { enableLiveProbe: false, ctx: { workingDirectory: { current: () => f.cwd } }, hostOptions: {
+  const adapter = createAgyLlmAdapter({}, { enableLiveProbe: false, ctx: { workingDirectory: { defaultDirectory: f.cwd } }, hostOptions: {
     geminiDir: f.cwd,
     resolveLocalMaxContextTokens: () => rawBudget,
     readBoundary: () => obs.boundary,

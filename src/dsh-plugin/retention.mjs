@@ -107,7 +107,7 @@ export async function retentionPlan(agent, ts, signal, { input = [], results = [
   return { ...plan, retain, measurement, boundary, history, model: selected.model }
 }
 
-// rc.2 compactRegion accepts an inclusive span of surface seqs. Preserve the
+// 0.4 RC1 compactRegion accepts an inclusive span of surface seqs. Preserve the
 // active user and the last whole tool batch. After the first span is exhausted,
 // earlier settled batches of a long task can be summarized independently.
 export function compactableSpan(session, plan, userId, batchIds = []) {

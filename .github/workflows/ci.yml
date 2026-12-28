@@ -19,10 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         dsh:
-          - '0.3.0-rc.2'
-          - '0.3.0-rc.3'
-          - '0.3.0-rc.4'
-          - '0.3.0-rc.5'
+          - '0.4.0-rc.1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -54,5 +51,5 @@ jobs:
           export AGY2DSH_DISABLE_LIVE_PROBE=1 DSH_TELEMETRY_DISABLED=1
           unset DSH_PROFILE_DIR
           node --test --test-concurrency=1 --test-reporter=spec \
-            --test-skip-pattern='real local AGY|real DSH 0.3.0-rc.2 install|real local agy ACP protocol probe' \
+            --test-skip-pattern='real local AGY|real DSH 0.4.0-rc.1 install|real local agy ACP protocol probe' \
             test/*.test.mjs

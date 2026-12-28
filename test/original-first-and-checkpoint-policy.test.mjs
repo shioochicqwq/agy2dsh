@@ -29,7 +29,7 @@ import { fixture } from './fixtures/sqlite-seed.mjs'
 
 const DSH_MANIFEST = [
   process.env.AGY2DSH_DSH_DIR,
-  join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'),
+  join(homedir(), '.local/lib/dsh-runtimes/0.4.0-rc.1/app'),
 ]
   .filter(Boolean)
   .map((root) => join(root, 'node_modules/@deepseek-ai/dsh/package.json'))
@@ -308,7 +308,7 @@ test('90% headroom applies to AgyBridgeHost pre-dispatch localBudget and AGY Nat
   assert.deepEqual(observedEvents, [['claude-sonnet-4-6', 20_000]])
 })
 
-test('real DSH 0.3.0-rc.2 native approval prompt (ask), dsh-recompact, keep-agy boundary alignment, and headless fallback on ReactLoopAgent + BasicCompactionEngine', { skip: !DSH_MANIFEST }, async (t) => {
+test('real DSH 0.4.0-rc.1 native approval prompt (ask), dsh-recompact, keep-agy boundary alignment, and headless fallback on ReactLoopAgent + BasicCompactionEngine', { skip: !DSH_MANIFEST }, async (t) => {
   const hostReq = createRequire(DSH_MANIFEST)
   const load = (mod) => import(pathToFileURL(hostReq.resolve(`@deepseek-ai/${mod}`)).href)
   const { Context } = await load('cordis')

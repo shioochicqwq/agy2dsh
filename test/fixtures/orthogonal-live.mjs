@@ -1,4 +1,4 @@
-// Opt-in only. Run with the rc.2 Web environment and DSH_NODE_EXECUTABLE.
+// Opt-in only. Run with the 0.4 RC1 Web environment and DSH_NODE_EXECUTABLE.
 // `providers` checks registration only. `smoke` makes one tiny request per external route.
 // `A`, `B`, `C`, `D` require an isolated AGY_TEST_GEMINI_DIR with a working login.
 // A Native, B Optimized Preview, C Standard, D Native starting on DeepSeek with compaction and cancellation.
@@ -42,7 +42,7 @@ async function registerProviders(ctx, load, anchor) {
     check(new URL(magpie.baseURL).origin === 'http://127.0.0.1:3425')
   }
   const { LocalCredentialProvider } = await load('dsh-credentials-local')
-  // rc.2 can otherwise rewrite legacy credential files on startup.
+  // 0.4 RC1 can otherwise rewrite legacy credential files on startup.
   class ReadOnlyCredentials extends LocalCredentialProvider {
     migrateFlatDocument() { throw new Error('legacy credentials') }
   }
@@ -422,7 +422,7 @@ async function main() {
   stage = 'runtime'
   const anchor = join(process.env.DSH_INSTALL_DIR, 'package.json')
   const req = createRequire(anchor)
-  check(req(anchor).version === '0.3.0-rc.2' && req(anchor).name === '@deepseek-ai/dsh')
+  check(req(anchor).version === '0.4.0-rc.1' && req(anchor).name === '@deepseek-ai/dsh')
   const load = id => import(pathToFileURL(req.resolve('@deepseek-ai/' + id)).href)
   const { Context } = await load('cordis')
   await using cleanup = new AsyncDisposableStack()

@@ -421,7 +421,7 @@ test('createAgyLlmAdapter reads optional Cordis services via ctx.get() without t
       get: (id) => (id === 's1' ? { scope: { key: 'scope-s1' } } : undefined),
     },
     tools: {
-      getSchemas: () => [
+      getAll: () => [
         { name: 'read', deferLoading: false },
         { name: 'plugin_deferred', deferLoading: true },
       ],
@@ -429,7 +429,10 @@ test('createAgyLlmAdapter reads optional Cordis services via ctx.get() without t
     agentPresets: {
       presetForSession: () => 'agy-dsh-standard',
     },
-    workingDirectory: { current: () => '/tmp/fallback' },
+    workingDirectory: {
+      defaultDirectory: '/tmp/fallback',
+      get: session => session.header.cwd + '/moved',
+    },
   }
   const strictCordisCtx = new Proxy({ get: (k) => services[k] }, {
     get(target, prop, receiver) {
@@ -443,7 +446,8 @@ test('createAgyLlmAdapter reads optional Cordis services via ctx.get() without t
     ctx: strictCordisCtx,
     enableLiveProbe: false,
     createHost: () => ({
-      async *stream(options) {
+      async *stream(options, { cwd }) {
+        assert.equal(cwd, '/tmp/strict-ctx/moved')
         capturedOptions = options
         yield { type: 'text-delta', text: 'strict-ok' }
         yield { type: 'finish', reason: { kind: 'stop' } }

@@ -468,7 +468,7 @@ async function attachMedia(content, row, ctx) {
   catch { requireSource(false, 'unavailable-media') }
   ctx.signal?.throwIfAborted()
   requireSource(Array.isArray(refs) && refs.length === row.media.length && refs.every(r => r?.attachmentId), 'unavailable-media')
-  // The rc.2 store normalizes PNG input to WebP. Preserve the native hash,
+  // The 0.4 RC1 store normalizes PNG input to WebP. Preserve the native hash,
   // size and MIME separately from the host's normalized attachment identity.
   return [...content, ...refs.map((attachment, i) => {
     row.media[i].source.attachmentId = attachment.attachmentId

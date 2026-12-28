@@ -1,6 +1,6 @@
 /**
  * Read-only discovery and pure history projection of pre-existing native
- * Antigravity CLI (`agy`) SQLite conversations into DSH 0.3.0-rc.2/rc.3/rc.4 sessions.
+ * Antigravity CLI (`agy`) SQLite conversations into DSH 0.4.0-rc.1 sessions.
  *
  * Hard safety invariants:
  *   1. Source `.db` files under `~/.gemini/<appDataDir>/conversations/` are
@@ -515,7 +515,7 @@ function summarizeToolArgs(argsJson) {
 }
 
 /**
- * Project decoded AGY native SQLite steps into DSH 0.3.0-rc.2/rc.3/rc.4 format v4 events.
+ * Project decoded AGY native SQLite steps into DSH 0.4.0-rc.1 format v4 events.
  *
  * Folds native AGY tool calls/results into readable
  *   text summaries within assistant messages so DSH presets (`standard`, `ptc`,
@@ -696,15 +696,20 @@ async function resolveDefaultAgyModel(ctx) {
   return { provider: AGY_PROVIDER_ID, model: 'gemini-4-neon' }
 }
 
-function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
+export function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
   const request = presetId ? { agentPreset: presetId } : {}
   if (typeof cwd === 'string' && cwd && existsSync(cwd)) {
     const resolvedCwd = path.resolve(cwd)
     try {
-      const workspaces = ctx?.get?.('workspaceRegistry')?.list?.() ?? []
-      const match = workspaces.find((ws) => typeof ws?.path === 'string' && path.resolve(ws.path) === resolvedCwd)
-      if (match?.id) {
-        request.workspaceId = match.id
+      // A directory no longer identifies a workspace. Never grant the
+      // resources of an arbitrary workspace when several share a root.
+      const registry = ctx?.get?.('workspaceRegistry')
+      const matches = (registry?.list() ?? []).filter(ws => {
+        const main = registry.environments.mainDirectory(ws.defaultEnvironmentId)
+        return typeof main === 'string' && main && path.resolve(main) === resolvedCwd
+      })
+      if (matches.length === 1 && matches[0].id) {
+        request.workspaceId = matches[0].id
         return request
       }
     } catch {
@@ -717,7 +722,7 @@ function resolveSessionCreateRequest(ctx, { cwd, presetId }) {
 
 /**
  * Full end-to-end orchestration for importing one native AGY conversation into
- * a fresh DSH 0.3.0-rc.2/rc.3/rc.4 session. The source store is read-only.
+ * a fresh DSH 0.4.0-rc.1 session. The source store is read-only.
  */
 export async function importNativeSession({
   ctx,

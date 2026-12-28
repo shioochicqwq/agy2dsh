@@ -1,7 +1,7 @@
 /**
- * REAL @deepseek-ai/dsh@0.3.0-rc.2 Ecosystem Compatibility Test Suite.
+ * REAL @deepseek-ai/dsh@0.4.0-rc.1 Ecosystem Compatibility Test Suite.
  *
- * Mounts REAL DSH 0.3.0-rc.2 Cordis services (`PersistedSessionDataService`, `SessionStore`, `LlmRuntime`,
+ * Mounts REAL DSH 0.4.0-rc.1 Cordis services (`PersistedSessionDataService`, `SessionStore`, `LlmRuntime`,
  * `SystemPrompt`, `ToolService`, `NativeToolRegistry`, `AgentRegistry`,
  * `AgentPresetRegistry`, `AgentLoop`/`ReactLoopAgent`) together with `agy2dsh`
  * and THREE independent standard-DSH third-party test plugins that have ZERO
@@ -35,7 +35,7 @@ import { createAcmeCompactionEngine } from './fixtures/acme-third-party-compacto
 
 const DSH_ROOT = process.env.AGY2DSH_DSH_DIR
   ? resolve(process.env.AGY2DSH_DSH_DIR, 'node_modules/@deepseek-ai/dsh')
-  : [join(homedir(), '.local/lib/dsh-runtimes/0.3.0-rc.2/app'), join(homedir(), '.cache/agy2dsh-dsh-0.3.0-rc.2')]
+  : [join(homedir(), '.local/lib/dsh-runtimes/0.4.0-rc.1/app'), join(homedir(), '.cache/agy2dsh-dsh-0.4.0-rc.1')]
       .map(dir => join(dir, 'node_modules/@deepseek-ai/dsh'))
       .find(dir => existsSync(join(dir, 'package.json')))
 
@@ -359,8 +359,8 @@ async function bootRealDshContext(mods, { startTransport, adapterConfig = {} }) 
   return { ctx, adapter, workDir }
 }
 
-test('DSH 0.3.0-rc.2 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+test('DSH 0.4.0-rc.1 ecosystem: third-party tools (calc, error, multimodal image, dynamic add/remove, uninstall) work via real McpBridge + ReactLoopAgent', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.4.0-rc.1 not available')
   const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
@@ -519,8 +519,8 @@ test('DSH 0.3.0-rc.2 ecosystem: third-party tools (calc, error, multimodal image
   }
 })
 
-test('DSH 0.3.0-rc.2 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+test('DSH 0.4.0-rc.1 ecosystem: third-party preset inherits custom prompt & tools without Standard contamination, and third-party CompactionEngine coordinates cleanly', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.4.0-rc.1 not available')
   const mods = await loadDshModules()
 
   const { startTransport, observed } = createRealMcpScriptedTransport(
@@ -617,7 +617,7 @@ test('DSH 0.3.0-rc.2 ecosystem: third-party preset inherits custom prompt & tool
       at: boundary, meta: { agentPreset: 'acme-custom-harness' },
     })
     const child = await ctx.agents.createFromData(childData, {
-      mode: 'create', agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      agentOptions: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     try {
       const childSession = ctx.sessions.get(childId)
@@ -639,8 +639,8 @@ test('DSH 0.3.0-rc.2 ecosystem: third-party preset inherits custom prompt & tool
   }
 })
 
-test('DSH 0.3.0-rc.2 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+test('DSH 0.4.0-rc.1 Basic compacts between DSH tool steps and continues the same turn through a fresh ACP conversation', { timeout: 15_000 }, async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.4.0-rc.1 not available')
   const mods = await loadDshModules()
   const oldText = 'Bulk context that should be shadowed. '.repeat(200)
   const summaryText = 'DSH_CHECKPOINT_FROM_SIDE_ROUTE'
@@ -721,7 +721,7 @@ test('DSH 0.3.0-rc.2 Basic compacts between DSH tool steps and continues the sam
 })
 
 test('Explicit deferLoading tools route to dsh-deferred lazy MCP (zero discover_tools, zero restarts) while default tools stay eager across all presets', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  if (!DSH_ROOT) return t.skip('DSH 0.4.0-rc.1 not available')
   const mods = await loadDshModules()
   const executedTools = []
 
@@ -861,7 +861,7 @@ test('Explicit deferLoading tools route to dsh-deferred lazy MCP (zero discover_
 })
 
 test('Pure Provider never calls ctx.agents.setFactory or mutates agentPresets and coexists with third-party custom agent-loop plugins', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+  if (!DSH_ROOT) return t.skip('DSH 0.4.0-rc.1 not available')
   const mods = await loadDshModules()
   const ctx = new mods.Context()
   const workDir = mkdtempSync(join(tmpdir(), 'agy2dsh-coexist-'))
@@ -906,15 +906,13 @@ test('Pure Provider never calls ctx.agents.setFactory or mutates agentPresets an
     // Now a third-party custom agent-loop plugin claims ctx.agents.setFactory freely without conflict!
     const customCreated = []
     const disposeThirdPartyFactory = ctx.agents.setFactory({
-      async createAgent(_agentCtx, opts) {
+      async start(_agentCtx, opts) {
+        assert.equal(opts.kind, 'create')
         customCreated.push(opts)
         return {
           agent: { id: opts.sessionId ?? 'custom-agent', session: { id: opts.sessionId ?? 'custom-agent' }, whenIdle: async () => {} },
           dispose: async () => {},
         }
-      },
-      async resumeAgent() {
-        throw new Error('not used')
       },
     })
     assert.equal(setFactoryCalls, 1)
@@ -935,8 +933,8 @@ test('Pure Provider never calls ctx.agents.setFactory or mutates agentPresets an
   }
 })
 
-test('DSH 0.3.0-rc.2 ReactLoopAgent executes concurrent AGY MCP tools genuinely in parallel and resumes cleanly', async (t) => {
-  if (!DSH_ROOT) return t.skip('DSH 0.3.0-rc.2 not available')
+test('DSH 0.4.0-rc.1 ReactLoopAgent executes concurrent AGY MCP tools genuinely in parallel and resumes cleanly', async (t) => {
+  if (!DSH_ROOT) return t.skip('DSH 0.4.0-rc.1 not available')
   const mods = await loadDshModules()
   let inFlight = 0
   let peakParallel = 0

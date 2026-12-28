@@ -33,7 +33,7 @@ async function main() {
   stage = 'local prerequisites'
   const anchor = join(process.env.DSH_INSTALL_DIR, 'package.json')
   const require = createRequire(anchor)
-  check(require(anchor).version === '0.3.0-rc.2')
+  check(require(anchor).version === '0.4.0-rc.1')
   const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)))
   const origin = nativeTokenPath()
   check(loopback || statSync(origin).isFile())
@@ -100,7 +100,7 @@ async function main() {
 }
 
 export async function mountHost({ load, config, root, cleanup, budget }) {
-  stage = 'rc.2 session services'
+  stage = '0.4 RC1 session services'
   const { Context } = await load('cordis')
   const ctx = new Context()
   cleanup.defer(() => ctx.fiber.dispose())

@@ -1,5 +1,5 @@
 /**
- * agy2dsh — Pure Antigravity ACP LLM Provider plugin for DSH 0.3.0-rc.2/rc.3/rc.4.
+ * agy2dsh — Pure Antigravity ACP LLM Provider plugin for DSH 0.4.0-rc.1.
  *
  * Responsibilities:
  *   - Register the `agy2dsh` host service (runtime preparation, SQLite state
@@ -83,7 +83,7 @@ export function apply(ctx, rawConfig = {}) {
     } finally { stateStore.close() }
   }, 'agy2dsh.stateStore')
   ctx?.on?.('session/created', session => {
-    // Ordinary rc.2 forks omit parentSession. Their immutable event prefix
+    // Ordinary 0.4 RC1 forks omit parentSession. Their immutable event prefix
     // can still contain replay points hidden by the current surface.
     if (!session.header?.isSeeded) return
     const { geminiDir, appDataDir } = current().acp

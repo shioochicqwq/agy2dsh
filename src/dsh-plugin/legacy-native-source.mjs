@@ -65,7 +65,7 @@ export function normalizeLegacyUsageEvents(events) {
 }
 
 // 0.3.0 wrote Native assistant messages with the selected route but omitted
-// kind. rc.2 rejects them before agent construction, even if a checkpoint
+// kind. 0.4 RC1 rejects them before agent construction, even if a checkpoint
 // shadows the event. Never edit the journal, resurrect a node or infer a route.
 export async function legacyNativeView(bytes, id, compression) {
   const plain = compression === 'zstd' ? await decompress(bytes) : bytes
@@ -93,12 +93,12 @@ export async function legacyNativeView(bytes, id, compression) {
   }
   if (!changed) return
   if (compression === 'none') return Buffer.from(lines.join('\n'))
-  // rc.2 uses a dedicated header frame followed by event batches.
+  // 0.4 RC1 uses a dedicated header frame followed by event batches.
   const header = await compress(lines.shift() + '\n')
   return Buffer.concat([header, await compress(lines.join('\n'))])
 }
 
-// Pinned rc.2 JSONL seam. Preserve the host's original stable byte snapshot,
+// Pinned 0.4 RC1 JSONL seam. Preserve the host's original stable byte snapshot,
 // revision, writer lease, cache and all event validation. Only retry the exact
 // source refusal. A torn tail must never acquire offsets in a re-encoded file.
 export function installLegacyNativeSource(ctx, store) {

@@ -1,5 +1,5 @@
 /**
- * First-class DSH 0.3.0-rc.2/rc.3/rc.4 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
+ * First-class DSH 0.4.0-rc.1 `LlmAdapter` for `antigravity-acp` (`ctx.llm`).
  *
  * Pure LLM Provider powering ANY built-in or third-party DSH preset, agent loop,
  * tool plugin, and compactor whenever an `antigravity-acp` model is selected.
@@ -622,7 +622,7 @@ export function createAgyLlmAdapter(
     if (typeof llm?.stream !== 'function') {
       throw new Error('No LLM service is available for the configured compaction fallback model')
     }
-    // rc.2 removes developer messages on routes without compatible tool
+    // 0.4 RC1 removes developer messages on routes without compatible tool
     // history. Keep each selected update in its original position as labelled
     // historical data. Do not make its tools executable on the summary route.
     const messages = options.messages.map(message => {
@@ -646,16 +646,12 @@ export function createAgyLlmAdapter(
   }
 
   function resolveSessionCwd(sessionId) {
-    const sessions = getService('sessions')
-    if (sessionId && typeof sessions?.get === 'function') {
-      const session = sessions.get(sessionId)
-      if (typeof session?.header?.cwd === 'string' && session.header.cwd) {
-        return session.header.cwd
-      }
-    }
-    const wd = getService('workingDirectory')?.current?.()
-    if (typeof wd === 'string' && wd) return wd
-    return process.cwd()
+    const wd = getService('workingDirectory')
+    const session = sessionId && getService('sessions')?.get?.(sessionId)
+    // Header cwd is immutable, even after a host moves the session.
+    const cwd = session && (wd?.get?.(session) ?? session.header?.cwd)
+    if (typeof cwd === 'string' && cwd) return cwd
+    return wd?.defaultDirectory || process.cwd()
   }
 
   function resolveDeferredToolNamesFromRegistry(sessionId) {
@@ -669,9 +665,7 @@ export function createAgyLlmAdapter(
       scopeKey = agent?.scope ? agent : undefined
     }
     try {
-      const schemas = typeof tools.getAll === 'function'
-        ? tools.getAll(scopeKey)
-        : (typeof tools.getSchemas === 'function' ? tools.getSchemas(scopeKey) : [])
+      const schemas = tools.getAll(scopeKey)
       for (const tool of schemas ?? []) {
         if (typeof tool?.name === 'string' && tool.deferLoading === true) {
           deferred.add(tool.name)
@@ -686,7 +680,7 @@ export function createAgyLlmAdapter(
   function projectToolsForSession(options) {
     const config = readConfig()
     if (!Array.isArray(options?.tools) || options.tools.length === 0) return options
-    // DSH 0.3.0's `projectToolUpdates` strips `deferLoading: true` before
+    // DSH's `projectToolUpdates` strips `deferLoading: true` before
     // invoking adapters whose `model.toolUpdate` is undefined (so active tool lists
     // reflect removals immediately). Rehydrate any explicit `deferLoading: true`
     // declared on registered DSH / third-party tools so AGY's native lazy MCP
@@ -810,7 +804,7 @@ export function createAgyLlmAdapter(
     async discoverModels(request, signal) {
       if (request?.provider !== AGY_PROVIDER_ID) throw new Error('AGY discovery requires the antigravity-acp route')
       const { models, issue } = await catalog.resolve({ refresh: true, signal })
-      // rc.2 drops badges from discovery results. Only an ACP response can be
+      // 0.4 RC1 drops badges from discovery results. Only an ACP response can be
       // advertised here. The selector can still show marked offline entries.
       if (issue) throw new Error(`AGY model discovery failed (${issue})`)
       return models.map(model => {
